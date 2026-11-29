@@ -66,6 +66,9 @@ AGENTS_FILES: list[tuple[str, str]] = [
     ("core/skills/next/SKILL.md", ".agents/skills/next/SKILL.md"),
     ("core/skills/next-all/SKILL.md", ".agents/skills/next-all/SKILL.md"),
     ("core/skills/full-auto/SKILL.md", ".agents/skills/full-auto/SKILL.md"),
+    ("core/skills/architect/SKILL.md", ".agents/skills/architect/SKILL.md"),
+    ("core/skills/frontend-design/SKILL.md", ".agents/skills/frontend-design/SKILL.md"),
+    ("core/skills/research/SKILL.md", ".agents/skills/research/SKILL.md"),
     ("core/skills/retro/SKILL.md", ".agents/skills/retro/SKILL.md"),
     ("core/skills/handoff/SKILL.md", ".agents/skills/handoff/SKILL.md"),
     (".claude/hooks/kb.py", ".agents/kb.py"),
@@ -80,6 +83,9 @@ CLAUDE_FILES: list[tuple[str, str]] = [
     ("core/skills/next/SKILL.md", ".claude/skills/next/SKILL.md"),
     ("core/skills/next-all/SKILL.md", ".claude/skills/next-all/SKILL.md"),
     ("core/skills/full-auto/SKILL.md", ".claude/skills/full-auto/SKILL.md"),
+    ("core/skills/architect/SKILL.md", ".claude/skills/architect/SKILL.md"),
+    ("core/skills/frontend-design/SKILL.md", ".claude/skills/frontend-design/SKILL.md"),
+    ("core/skills/research/SKILL.md", ".claude/skills/research/SKILL.md"),
     ("core/skills/retro/SKILL.md", ".claude/skills/retro/SKILL.md"),
     ("core/skills/handoff/SKILL.md", ".claude/skills/handoff/SKILL.md"),
     (".claude/hooks/gtq.py", ".claude/hooks/gtq.py"),
@@ -370,7 +376,17 @@ def check_readiness(target: Path) -> list[tuple[str, str]]:
 
 def link_user_skills(*, dry: bool = False) -> list[str]:
     """Symlink canonical agency skills into Claude Code, Antigravity, and Codex (standalone helper)."""
-    skill_names = ("spec", "next", "next-all", "full-auto", "retro", "handoff")
+    skill_names = (
+        "spec",
+        "next",
+        "next-all",
+        "full-auto",
+        "architect",
+        "frontend-design",
+        "research",
+        "retro",
+        "handoff",
+    )
     skill_dirs = (
         Path.home() / ".claude" / "skills",
         Path.home() / ".gemini" / "antigravity" / "skills",

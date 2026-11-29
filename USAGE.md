@@ -41,8 +41,21 @@ With Groundhog installed, `agency-install` automatically uses `agent-git`/`agent
 | `/next [N]` | Claims up to `N` (default 2, max 3) unblocked, file-disjoint `ready-for-agent` tickets → spawns `implementer`s in isolated worktrees → fresh-context `reviewer` grades each diff → logs verdict → ships PR. |
 | `/next-all [max]` | Runs `/next` continuously batch-by-batch (default cap 10) until the backlog is drained, a blocker or human-review cap (3 draft PRs) is hit, or context/usage limits trigger. |
 | `/full-auto <idea>` | Opt-in one-shot mode (user-invoked only): consults KB + scouts repo, writes spec + `ready-for-agent` tickets without pausing, drains them with `/next-all`, and finishes with `/retro`. |
+| `/architect [path]` | Surveys git-churn hotspots to find shallow modules, leaky abstractions, and deepening refactor candidates (never edits code directly). |
+| `/frontend-design <brief>` | Vendor-agnostic anti-slop UI, typography, layout, and mandatory screenshot self-verification rules. |
+| `/research <question>` | Budgeted (8–12 steps/track) parallel primary-source research with straggler cancellation before `/spec`. |
 | `/retro [scope]` | Reviews recent PRs and `.agency/verdicts.csv`, distils reusable patterns, library notes, and pitfalls into `~/.agency-kb/`, and suggests `AGENTS.md` updates. |
 | `/handoff` | Rewrites `STATUS.md` (≤40 lines), prints today's spend, and resets cleanly for a fresh session. |
+
+### Recommended Vendor-Agnostic Model Tiering
+
+Map the three agency tiers onto whichever AI vendor you're running:
+
+| Tier | Roles | Claude Code | Antigravity | Codex |
+|---|---|---|---|---|
+| **Tier 1 (Reasoning)** | Orchestrator, `/spec`, `reviewer`, `/architect`, `/retro` | Sonnet 5.5 + Opus 5.5 `advisorModel` | Orchestrator: Gemini 4 Neon / Carbon (`High`/`xHigh`) | Top reasoning model |
+| **Tier 2 (Executor)** | `implementer` (TDD, edits, builds, tests) | Sonnet (`medium`) | Executor: Gemini 4 Hydrogen | Fast coder |
+| **Tier 3 (Scout)** | `scout` (`file:line` lookups) | Haiku (`low`) | `flash_lite` / Hydrogen | Fast lightweight model |
 
 ---
 
