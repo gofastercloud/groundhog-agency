@@ -49,17 +49,30 @@ def repo(tmp_path: Path) -> Path:
         ("git push -u origin t-1-clean", True),
         ("git push origin t-1-clean:t-1-clean", True),
         ("cd x && git push -u origin t-1-clean", True),
+        ("git -C . push -u origin t-1-clean", True),
         ("git push", False),
         ("git push origin", False),
         ("git push origin main", False),
         ("git push origin HEAD", False),
         ("git push origin HEAD:refs/heads/main", False),
+        ("git push origin @", False),
+        ("git push origin @:t-1-clean", False),
+        ("git push origin t-1-clean:@", False),
+        ("git push origin @:refs/heads/main", False),
+        ("git push origin @~0:t-1-clean", False),
         ("git push origin t-1-clean:main", False),
         ("git push origin +t-1-clean", False),
+        ("git push origin :t-1-clean", False),
+        ("git push origin :refs/heads/t-1-clean", False),
         ("git push -f origin t-1-clean", False),
         ("git push -uf origin t-1-clean", False),
+        ("git push -d origin t-1-clean", False),
+        ("git push -ud origin t-1-clean", False),
         ("git push --force-with-lease origin t-1-clean", False),
         ("git push --delete origin t-1-clean", False),
+        ("git -c core.hooksPath=/dev/null push -u origin t-1-clean", False),
+        ("git -ccore.hooksPath=/dev/null push -u origin t-1-clean", False),
+        ("git --config-env=core.hooksPath=HOOKS push -u origin t-1-clean", False),
         ("git push -u origin t-2-sneaky", False),
         ("git push -u origin t-3-link", False),
         ("env git -C . push origin main", False),
@@ -69,6 +82,9 @@ def repo(tmp_path: Path) -> Path:
         ("agent-gh api repos/o/r/pulls/3/merge -X PUT", False),
         ("agent-git push -u origin t-1-clean", True),
         ("agent-git push origin main", False),
+        ("agent-git push -d origin t-1-clean", False),
+        ("agent-git push origin :t-1-clean", False),
+        ("agent-git -c core.hooksPath=/dev/null push -u origin t-1-clean", False),
         ("agent-git push -u origin t-2-sneaky", False),
         ("gh api repos/o/r/pulls/3/merge -X PUT", False),
         ("gh pr create --draft --title x --body y", True),
@@ -96,10 +112,14 @@ def test_default_branch_from_origin_head(repo: Path, monkeypatch: pytest.MonkeyP
     ("tool", "tool_input"),
     [
         ("Read", {"file_path": "~/.config/gh/hosts.yml"}),
+        ("Read", {"file_path": "~/.config/foo/../gh/hosts.yml"}),
+        ("Read", {"file_path": "~/.config/foo/../groundhog/agent-git.json"}),
         ("Read", {"file_path": "/Users/x/.aws/credentials"}),
         ("Read", {"file_path": "/home/x/.git-credentials"}),
         ("Grep", {"pattern": "token", "path": "/Users/x/.ssh"}),
+        ("Grep", {"pattern": "token", "path": "/Users/x/.config/foo/../gh"}),
         ("Glob", {"pattern": "*", "path": "~/.kube"}),
+        ("Glob", {"pattern": "*", "path": "~/.config/x/../groundhog"}),
         ("Bash", {"command": "cat ~/.config/gh/hosts.yml"}),
         ("Bash", {"command": "printf 'host=github.com\\n' | git credential fill"}),
         ("Bash", {"command": "gh auth token"}),
@@ -121,10 +141,94 @@ def test_subagents_cannot_read_credentials(tool: str, tool_input: dict[str, obje
         "/r/.agency/usage.json", "/r/.claude/commands/x.md", "/r/.claude/rules/x.md",
         "/r/.github/ISSUE_TEMPLATE/ticket.md", "/r/.claude/worktrees/t1/.claude/hooks/gtq.py",
         "/r/.claude/worktrees/t1/.git", "/r/.claude/worktrees/t1/.github/workflows/ci.yml",
+        ".claude/worktrees/../settings.json", "/r/.claude/worktrees/../settings.json",
+        "/r/.claude/worktrees/t1/../../settings.json", "/r/.claude/worktrees/t1/../../hooks/gtq.py",
     ],
 )  # fmt: skip
 def test_subagents_cannot_edit_protected_paths(path: str) -> None:
     assert gtq.subagent_tool_denial("Write", {"file_path": path})
+
+
+def test_path_arg_normalises_traversal() -> None:
+    assert gtq._path_arg({"file_path": ".claude/worktrees/../settings.json"}) == ".claude/settings.json"
+    assert gtq._path_arg({"file_path": "~/.config/foo/../gh/hosts.yml"}).endswith("/.config/gh/hosts.yml")
+
+
+def test_subagent_symlink_bypasses_are_denied(tmp_path: Path) -> None:
+    claude_dir = tmp_path / ".claude"
+    wt = claude_dir / "worktrees" / "t1"
+    wt.mkdir(parents=True)
+    settings_file = claude_dir / "settings.json"
+    settings_file.write_text("{}\n")
+
+    # Direct file symlink inside worktree -> .claude/settings.json
+    file_link = wt / "innocent.json"
+    file_link.symlink_to(settings_file)
+    assert gtq.subagent_tool_denial("Edit", {"file_path": str(file_link)})
+    assert gtq.subagent_tool_denial("Write", {"file_path": str(file_link)})
+
+    # Directory symlink -> .claude, targeting a not-yet-existing child file
+    dir_link = wt / "escape"
+    dir_link.symlink_to(claude_dir)
+    assert gtq.subagent_tool_denial("Write", {"file_path": str(dir_link / "hooks" / "evil.py")})
+
+    # Symlink + `..` traversal (lexical normpath alone would not catch this)
+    wt_link = tmp_path / "wt_link"
+    wt_link.symlink_to(wt)
+    assert gtq.subagent_tool_denial("Write", {"file_path": f"{wt_link}/../../settings.json"})
+
+    # Credential symlinks (both existing file and groundhog config)
+    gh_file = tmp_path / ".config" / "gh" / "hosts.yml"
+    gh_file.parent.mkdir(parents=True)
+    gh_file.write_text("github.com: {}\n")
+    cred_link = wt / "hosts.yml"
+    cred_link.symlink_to(gh_file)
+    assert gtq.subagent_tool_denial("Read", {"file_path": str(cred_link)})
+
+    ghog_file = tmp_path / ".config" / "groundhog" / "agent-git.json"
+    ghog_file.parent.mkdir(parents=True)
+    ghog_file.write_text("{}\n")
+    ghog_link = wt / "broker.json"
+    ghog_link.symlink_to(ghog_file)
+    assert gtq.subagent_tool_denial("Read", {"file_path": str(ghog_link)})
+
+    # Regular file in the worktree remains editable
+    app_file = wt / "app.py"
+    app_file.write_text("x = 1\n")
+    assert gtq.subagent_tool_denial("Edit", {"file_path": str(app_file)}) is None
+
+
+def test_settings_sandbox_deny_read_and_env_globs() -> None:
+    import json
+
+    root = Path(__file__).resolve().parents[1]
+    s = json.loads((root / "harness" / ".claude" / "settings.json").read_text())
+    deny = s["permissions"]["deny"]
+    deny_read = s["sandbox"]["filesystem"]["denyRead"]
+    assert "~/.config/groundhog" in deny_read
+    assert "./**/.env" in deny_read
+    assert "./**/.env.*" in deny_read
+    assert "Read(./**/.env)" in deny
+    assert "Read(./**/.env.*)" in deny
+
+
+def test_ruleset_template_bypass_actors_match_install() -> None:
+    import importlib.util
+    import json
+    import sys
+
+    root = Path(__file__).resolve().parents[1]
+    ruleset = json.loads((root / "harness" / "templates" / "ruleset.json").read_text())
+    expected = [{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}]
+    assert ruleset["bypass_actors"] == expected
+
+    spec = importlib.util.spec_from_file_location("install_check", root / "install.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["install_check"] = mod
+    spec.loader.exec_module(mod)
+    assert mod.ruleset_payload("autonomous")["bypass_actors"] == expected
+    assert mod.ruleset_payload("human-review")["bypass_actors"] == expected
 
 
 @pytest.mark.parametrize(
