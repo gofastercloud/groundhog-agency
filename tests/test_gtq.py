@@ -1,4 +1,4 @@
-"""Tests for the groupthinQ cost tooling (harness/.claude/hooks/gtq.py)."""
+"""Tests for the groundhog-agency cost tooling (harness/.claude/hooks/gtq.py)."""
 
 from __future__ import annotations
 
@@ -458,3 +458,28 @@ def test_cmd_pretool_only_guards_subagents(
 def test_guard_ignores_missing_transcript(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
     assert gtq.main(["guard"]) == 0
+
+
+def test_user_facing_messages_use_groundhog_agency_branding(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for ctx, idle_s in ((160_000, 0), (300_000, 0), (300_000, 2 * 3600)):
+        _, msg = gtq.guard_decision(
+            gtq.MainState(ctx, 1_000_000.0, "claude-opus-5-5"), 1_000_000.0 + idle_s, False
+        )
+        assert "groundhog-agency" in msg and "groupthinQ" not in msg
+    assert gtq.FALLBACK_BRIEF.startswith("[groundhog-agency]")
+    push = {"tool_name": "Bash", "tool_input": {"command": "git push"}, "agent_type": "implementer"}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(push)))
+    gtq.main(["pretool"])
+    reason = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["permissionDecisionReason"]
+    assert reason.startswith("groundhog-agency: ") and "groupthinQ" not in reason
+
+
+def test_build_brief_prefers_groundhog_agency_and_falls_back_to_legacy_groupthinq(tmp_path: Path) -> None:
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "groupthinq.md").write_text("legacy orchestrator rules")
+    assert "legacy orchestrator rules" in gtq.build_brief(tmp_path)
+    (tmp_path / ".claude" / "groundhog-agency.md").write_text("current orchestrator rules")
+    brief = gtq.build_brief(tmp_path)
+    assert "current orchestrator rules" in brief and "legacy orchestrator rules" not in brief

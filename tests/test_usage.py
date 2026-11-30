@@ -156,11 +156,13 @@ def test_guard_blocks_prompts_while_paused_and_override_lifts_it(
     snapshot(project, five_hour=(91, time.time() + HOUR))
     out = run(monkeypatch, capsys, "guard", {"prompt": "next"})
     assert isinstance(out, dict) and out["decision"] == "block" and "override:" in str(out["reason"])
+    assert str(out["reason"]).startswith("groundhog-agency: ")
     for not_override in ("!override fix it", "overrideXYZ: x", "please override: x"):
         out = run(monkeypatch, capsys, "guard", {"prompt": not_override})
         assert isinstance(out, dict) and out.get("decision") == "block", not_override
     out = run(monkeypatch, capsys, "guard", {"prompt": "override: fix the typo", "session_id": "s9"})
     assert isinstance(out, dict) and "overrode" in json.dumps(out)
+    assert "[groundhog-agency]" in json.dumps(out)
     assert "s9" in (project / ".agency" / gtq.OVERRIDE_LOG).read_text()
     assert denial(run(monkeypatch, capsys, "pretool", {"tool_name": "Read", "tool_input": {}})) is None
     assert run(monkeypatch, capsys, "guard", {"prompt": "carry on"}) == {}
@@ -197,7 +199,7 @@ def test_statusline_records_usage_and_prints(
 def test_statusline_without_subscription(
     project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert run(monkeypatch, capsys, "statusline", {}) == "groupthinQ"
+    assert run(monkeypatch, capsys, "statusline", {}) == "groundhog-agency"
     assert gtq.load_usage(project) is None
 
 
@@ -299,7 +301,7 @@ def test_pretool_fails_closed_on_unexpected_error(
 
     monkeypatch.setattr(gtq, "usage_gate_tool", boom)
     reason = denial(run(monkeypatch, capsys, "pretool", {"tool_name": "Read", "tool_input": {}}))
-    assert reason and "pretool hook failed" in reason
+    assert reason and reason.startswith("groundhog-agency: ") and "pretool hook failed" in reason
 
 
 @pytest.mark.parametrize("name", ["gtq.py", "dash.py"])
