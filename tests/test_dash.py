@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import re
@@ -145,3 +146,12 @@ def test_code_mode_launch_needs_a_recent_claude(
     if expected is None:
         assert "claude update" in capsys.readouterr().out
     assert dash.claude_command(False) == "claude"
+
+
+def test_dash_branding_and_python39_syntax(tmp_path: Path) -> None:
+    doc = dash.__doc__ or ""
+    assert "groundhog-agency" in doc
+    assert "groupthinq" not in doc.lower()
+    header = dash.render(make_snapshot(tmp_path))[0]
+    assert header.startswith("groundhog-agency · ")
+    ast.parse(DASH_PATH.read_text(encoding="utf-8"), filename=str(DASH_PATH), feature_version=(3, 9))

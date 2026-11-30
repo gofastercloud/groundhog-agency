@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import sys
@@ -127,3 +128,96 @@ def test_verdict_logging_and_metrics(tmp_path: Path, capsys: pytest.CaptureFixtu
     assert m["retry_pass"] == 1
     assert m["escalated"] == 1
     assert m["first_pass_rate"] == pytest.approx(0.333, abs=0.002)
+
+
+def test_kb_add_note_sanitises_tags_and_frontmatter(tmp_path: Path) -> None:
+    path = kb.add_note(
+        tmp_path,
+        kind="pattern",
+        title="Safe title --- line1\nline2",
+        tags=["python", "evil]\n---\nkind: retro", "bad\"tag'[x]", "\r\n---", "a---b"],
+        project="proj\r\n---",
+        body="Body text stays intact.",
+    )
+    raw = path.read_text(encoding="utf-8")
+    # Frontmatter has exactly two `---` delimiter lines.
+    assert raw.startswith("---\n")
+    parts = raw.split("---\n", 2)
+    assert len(parts) == 3
+    fm_lines = parts[1].splitlines()
+    tags_line = next(line for line in fm_lines if line.startswith("tags: "))
+    assert tags_line.startswith("tags: [") and tags_line.endswith("]")
+    inner = tags_line[len("tags: [") : -1]
+    assert not any(ch in inner for ch in ("\n", "\r", "[", "]", '"', "'"))
+    assert "---" not in inner
+    assert not any(line.startswith("kind: retro") for line in fm_lines)
+
+    notes = kb.load_notes(tmp_path)
+    assert len(notes) == 1
+    note = notes[0]
+    assert note.kind == "pattern"
+    assert "python" in note.tags
+    assert "a-b" in note.tags
+    assert note.body == "Body text stays intact."
+
+
+def test_kb_add_note_refuses_symlink_targets(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    # Symlinked KB root.
+    sym_root = tmp_path / "sym-root"
+    sym_root.symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        kb.add_note(sym_root, kind="pattern", title="Blocked", body="nope")
+    assert list(outside.iterdir()) == []
+
+    # Symlinked kind subfolder.
+    root = tmp_path / "kb"
+    root.mkdir()
+    (root / "patterns").symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        kb.add_note(root, kind="pattern", title="Blocked", body="nope")
+    assert list(outside.iterdir()) == []
+
+    # Symlinked note destination (both existing target and dangling symlink).
+    clean_root = tmp_path / "kb-clean"
+    patterns_dir = clean_root / "patterns"
+    patterns_dir.mkdir(parents=True)
+    stamp = kb.datetime.now().strftime("%Y-%m-%d")
+    victim = outside / "victim.md"
+    victim.write_text("keep", encoding="utf-8")
+    (patterns_dir / f"{stamp}-target-note.md").symlink_to(victim)
+    with pytest.raises(ValueError, match="symlink"):
+        kb.add_note(clean_root, kind="pattern", title="Target Note", body="overwrite")
+    assert victim.read_text(encoding="utf-8") == "keep"
+
+    dangling_target = outside / "dangling.md"
+    (patterns_dir / f"{stamp}-dangling-note.md").symlink_to(dangling_target)
+    with pytest.raises(ValueError, match="symlink"):
+        kb.add_note(clean_root, kind="pattern", title="Dangling Note", body="escape")
+    assert not dangling_target.exists()
+
+
+def test_kb_add_note_writes_atomically(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+    real_mkstemp = kb.tempfile.mkstemp
+    real_replace = kb.os.replace
+
+    def spy_mkstemp(*args: object, **kwargs: object) -> tuple[int, str]:
+        events.append("mkstemp")
+        return real_mkstemp(*args, **kwargs)  # type: ignore[arg-type]
+
+    def spy_replace(src: object, dst: object) -> None:
+        events.append("replace")
+        real_replace(src, dst)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(kb.tempfile, "mkstemp", spy_mkstemp)
+    monkeypatch.setattr(kb.os, "replace", spy_replace)
+    note_path = kb.add_note(tmp_path, kind="library", title="Atomic Write", body="Safe write.")
+    assert events == ["mkstemp", "replace"]
+    assert list((tmp_path / "librarys").iterdir()) == [note_path]
+
+
+def test_kb_parses_with_python39_syntax() -> None:
+    ast.parse(KB_PATH.read_text(encoding="utf-8"), filename=str(KB_PATH), feature_version=(3, 9))

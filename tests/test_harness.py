@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -535,3 +537,160 @@ def test_ship_install_pr_surfaces_full_hook_error(tmp_path: Path, monkeypatch: p
     msg = str(exc_info.value)
     assert "eslint: AGENTS.md formatting error" in msg
     assert "husky - pre-commit script failed (code 2)" in msg
+
+
+def test_ship_install_pr_stages_only_written_paths_in_real_git_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    real_run = subprocess.run
+
+    def git(*args: str) -> str:
+        proc = real_run(["git", *args], cwd=repo, capture_output=True, text=True, check=True)
+        return proc.stdout.rstrip("\r\n")
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Test User")
+    git("config", "user.email", "test@example.com")
+    git("config", "commit.gpgsign", "false")
+    (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+    (repo / "unrelated.txt").write_text("clean\n", encoding="utf-8")
+    git("add", "README.md", "unrelated.txt")
+    git("commit", "-m", "initial")
+
+    # Dirty tracked file and untracked scratch file that must never be staged or committed.
+    (repo / "unrelated.txt").write_text("dirty local edits\n", encoding="utf-8")
+    (repo / "scratch.tmp").write_text("untracked\n", encoding="utf-8")
+
+    res = installer.install(repo, owner="@octo-cat")
+    assert "AGENTS.md" in res.paths
+    assert ".gitignore" in res.paths
+    assert ".github/CODEOWNERS" in res.paths
+    assert all("(" not in p for p in res.paths)
+
+    recorded_cmds: list[list[str]] = []
+
+    def fake_which(name: str) -> str | None:
+        if name == "git":
+            return "/usr/bin/git"
+        if name == "gh":
+            return "/usr/bin/gh"
+        return None
+
+    def intercept_run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(cmd)
+        if cmd[0] == "/usr/bin/git" and cmd[1] == "push":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[0] == "/usr/bin/gh":
+            return subprocess.CompletedProcess(cmd, 0, "https://github.com/org/repo/pull/1\n", "")
+        return real_run(cmd, **kw)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(installer.shutil, "which", fake_which)
+    monkeypatch.setattr(installer.subprocess, "run", intercept_run)
+
+    summary = installer.ship_install_pr(repo, "human-review", paths=res.paths)
+    assert "opened draft PR" in summary
+    assert not any(c[1:3] == ["add", "-A"] for c in recorded_cmds)
+
+    committed = set(git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines())
+    assert committed == set(res.paths)
+    assert "unrelated.txt" not in committed
+    assert "scratch.tmp" not in committed
+
+    porcelain = git("status", "--porcelain")
+    assert " M unrelated.txt" in porcelain
+    assert "?? scratch.tmp" in porcelain
+
+
+def test_ship_install_pr_returns_nothing_for_empty_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = make_repo(tmp_path)
+    called = False
+
+    def boom(*_: object, **__: object) -> object:
+        nonlocal called
+        called = True
+        raise AssertionError("subprocess.run should not be called when paths is empty")
+
+    monkeypatch.setattr(installer.subprocess, "run", boom)
+    assert installer.ship_install_pr(repo, "autonomous", paths=[]) == "nothing new to commit"
+    assert not called
+
+
+def test_detect_default_branch_and_ship_switches_to_master(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = make_repo(tmp_path)
+    cmds: list[list[str]] = []
+
+    def fake_which(name: str) -> str | None:
+        return f"/usr/local/bin/{name}" if name in {"agent-git", "agent-gh"} else None
+
+    def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        cmds.append(cmd)
+        if cmd[1] == "status":
+            return subprocess.CompletedProcess(cmd, 0, "A  AGENTS.md\n", "")
+        if cmd[1] == "symbolic-ref":
+            return subprocess.CompletedProcess(cmd, 0, "origin/master\n", "")
+        if cmd[1:3] == ["pr", "create"]:
+            return subprocess.CompletedProcess(cmd, 0, "https://github.com/org/repo/pull/9\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(installer.shutil, "which", fake_which)
+    monkeypatch.setattr(installer.subprocess, "run", fake_run)
+
+    assert installer.detect_default_branch(repo, "/usr/local/bin/agent-git") == "master"
+    result = installer.ship_install_pr(repo, "autonomous", paths=["AGENTS.md"])
+    assert "merged harness PR" in result
+    assert ["/usr/local/bin/agent-git", "switch", "master"] in cmds
+    assert ["/usr/local/bin/agent-git", "switch", "main"] not in cmds
+
+    # Fallback to main when origin/HEAD is unavailable.
+    monkeypatch.setattr(
+        installer.subprocess,
+        "run",
+        lambda cmd, **_: subprocess.CompletedProcess(cmd, 128, "", "fatal: ref is not a symbolic ref"),
+    )
+    assert installer.detect_default_branch(repo) == "main"
+
+
+def test_link_user_skills_refuses_real_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    existing_dir = tmp_path / ".claude" / "skills" / "agency-spec"
+    existing_dir.mkdir(parents=True)
+    sentinel = existing_dir / "keep.txt"
+    sentinel.write_text("important", encoding="utf-8")
+
+    with pytest.raises(installer.UnsafePath, match="directory"):
+        installer.link_user_skills()
+    assert sentinel.read_text(encoding="utf-8") == "important"
+
+    assert installer.main(["--link-skills"]) == 1
+    assert "refusing to link skills" in capsys.readouterr().err
+
+
+def test_link_user_skills_refuses_symlinked_parent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (home / ".claude").mkdir()
+    (home / ".claude" / "skills").symlink_to(outside)
+    monkeypatch.setattr(Path, "home", lambda: home)
+
+    with pytest.raises(installer.UnsafePath, match="symlink"):
+        installer.link_user_skills()
+    assert list(outside.iterdir()) == []
+
+
+def test_hooks_and_installer_parse_with_python39_syntax() -> None:
+    targets = [ROOT / "install.py", *sorted((HARNESS / ".claude" / "hooks").glob("*.py"))]
+    assert targets
+    for path in targets:
+        ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 9))

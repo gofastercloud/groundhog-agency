@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -102,6 +103,7 @@ CREATE_IF_MISSING: list[tuple[str, str]] = [("templates/STATUS.md", "STATUS.md")
 @dataclass
 class Result:
     written: list[str] = field(default_factory=list)
+    paths: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     unmerged: bool = False
@@ -148,6 +150,7 @@ def _copy(src: Path, dst: Path, rel: str, force: bool, dry: bool, res: Result, t
         _write_atomic(dst, src.read_bytes())
         shutil.copymode(src, dst)
     res.written.append(rel)
+    res.paths.append(rel)
 
 
 def _append_block(target: Path, rel: str, template: str, label: str, dry: bool, res: Result) -> None:
@@ -160,6 +163,7 @@ def _append_block(target: Path, rel: str, template: str, label: str, dry: bool, 
             text = existing.rstrip() + "\n" + block if existing else block.lstrip()
             _write_atomic(dst, text.encode("utf-8"))
         res.written.append(f"{rel} ({label})")
+        res.paths.append(rel)
 
 
 def parse_vendors(raw: str | None) -> tuple[str, ...]:
@@ -374,6 +378,17 @@ def check_readiness(target: Path) -> list[tuple[str, str]]:
     return checks
 
 
+def _check_skill_dir(home: Path, base: Path) -> None:
+    """Refuse a skill directory that is, or sits under, a symlink, or resolves outside home."""
+    p = base
+    while p != home and p != p.parent:
+        if p.is_symlink():
+            raise UnsafePath(f"{p} is a symlink")
+        p = p.parent
+    if not base.resolve().is_relative_to(home.resolve()):
+        raise UnsafePath(f"{base} resolves outside {home}")
+
+
 def link_user_skills(*, dry: bool = False) -> list[str]:
     """Symlink canonical agency skills into Claude Code, Antigravity, and Codex (standalone helper)."""
     skill_names = (
@@ -387,12 +402,19 @@ def link_user_skills(*, dry: bool = False) -> list[str]:
         "retro",
         "handoff",
     )
+    home = Path.home()
     skill_dirs = (
-        Path.home() / ".claude" / "skills",
-        Path.home() / ".gemini" / "antigravity" / "skills",
-        Path.home() / ".gemini" / "config" / "skills",
-        Path.home() / ".codex" / "skills",
+        home / ".claude" / "skills",
+        home / ".gemini" / "antigravity" / "skills",
+        home / ".gemini" / "config" / "skills",
+        home / ".codex" / "skills",
     )
+    for base in skill_dirs:
+        _check_skill_dir(home, base)
+        for name in skill_names:
+            dst = base / f"agency-{name}"
+            if dst.is_dir() and not dst.is_symlink():
+                raise UnsafePath(f"{dst} is an existing directory (refusing to replace it with a symlink)")
     linked: list[str] = []
     for base in skill_dirs:
         if not dry:
@@ -408,13 +430,59 @@ def link_user_skills(*, dry: bool = False) -> list[str]:
     return linked
 
 
-def ship_install_pr(target: Path, policy: str, *, dry: bool = False) -> str:
+def _managed_paths() -> list[str]:
+    ordered = [
+        *(dst for _, dst in FILES),
+        *(dst for _, dst in CREATE_IF_MISSING),
+        ".claude/settings.json",
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".github/CODEOWNERS",
+        ".gitignore",
+    ]
+    return list(dict.fromkeys(ordered))
+
+
+def detect_default_branch(target: Path, git_bin: str = "git") -> str:
+    """Return the repository's default branch from origin/HEAD, falling back to 'main'."""
+    try:
+        proc = subprocess.run(
+            [git_bin, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+            cwd=target,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "main"
+    if proc.returncode == 0:
+        ref = proc.stdout.strip().removeprefix("origin/")
+        if ref:
+            return ref
+    return "main"
+
+
+def ship_install_pr(
+    target: Path,
+    policy: str,
+    *,
+    dry: bool = False,
+    paths: Sequence[str] | None = None,
+) -> str:
     """Commit, push, open PR (and squash-merge on autonomous repos) via agent-git/agent-gh or git/gh."""
     branch = "agent/setup/groundhog-agency"
     git_bin = shutil.which("agent-git") or shutil.which("git")
     gh_bin = shutil.which("agent-gh") or shutil.which("gh")
     using_agent_broker = bool(shutil.which("agent-git") and shutil.which("agent-gh"))
     effective_policy = policy if using_agent_broker else "human-review"
+    if paths is not None:
+        stage_paths = list(dict.fromkeys(paths))
+        if not stage_paths:
+            return "nothing new to commit"
+    else:
+        existing = [p for p in _managed_paths() if (target / p).exists()]
+        stage_paths = existing or _managed_paths()
     if dry:
         action = "open draft PR" if effective_policy == "human-review" else "open and squash-merge PR"
         return f"would commit on {branch} and {action}"
@@ -433,11 +501,11 @@ def ship_install_pr(target: Path, policy: str, *, dry: bool = False) -> str:
         return proc.stdout.strip()
 
     _step([git_bin, "switch", "-C", branch])
-    _step([git_bin, "add", "-A"])
-    status = _step([git_bin, "status", "--porcelain"])
+    _step([git_bin, "add", "--", *stage_paths])
+    status = _step([git_bin, "status", "--porcelain", "--", *stage_paths])
     if not status:
         return "nothing new to commit"
-    _step([git_bin, "commit", "-m", "chore: install groundhog-agency harness"])
+    _step([git_bin, "commit", "-m", "chore: install groundhog-agency harness", "--", *stage_paths])
     _step([git_bin, "push", "-u", "origin", branch])
     pr_cmd = [
         gh_bin,
@@ -458,7 +526,8 @@ def ship_install_pr(target: Path, policy: str, *, dry: bool = False) -> str:
     if effective_policy == "human-review":
         return f"opened draft PR for human review: {pr_url}"
     _step([gh_bin, "pr", "merge", "--squash", "--delete-branch"])
-    _step([git_bin, "switch", "main"])
+    default_branch = detect_default_branch(target, git_bin)
+    _step([git_bin, "switch", default_branch])
     _step([git_bin, "pull", "--ff-only", "--prune"])
     return f"merged harness PR: {pr_url}"
 
@@ -528,6 +597,7 @@ def install(
             codeowners.parent.mkdir(parents=True, exist_ok=True)
             _write_atomic(codeowners, text.encode("utf-8"))
         res.written.append(".github/CODEOWNERS")
+        res.paths.append(".github/CODEOWNERS")
 
     gitignore = target / ".gitignore"
     _check_dest(target, gitignore)
@@ -542,6 +612,7 @@ def install(
         if not dry:
             _write_atomic(gitignore, ("\n".join(lines) + "\n").encode("utf-8"))
         res.written.append(f".gitignore ({', '.join(added_ignores)})")
+        res.paths.append(".gitignore")
     return res
 
 
@@ -588,7 +659,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     a = p.parse_args(argv)
     if a.link_skills:
-        links = link_user_skills(dry=a.dry_run)
+        try:
+            links = link_user_skills(dry=a.dry_run)
+        except UnsafePath as exc:
+            print(f"refusing to link skills: {exc}", file=sys.stderr)
+            return 1
         lbl = "would link skill" if a.dry_run else "linked skill"
         for link in links:
             print(f"{lbl}: {link}")
@@ -656,7 +731,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
         try:
-            print(ship_install_pr(target, policy, dry=a.dry_run))
+            print(ship_install_pr(target, policy, dry=a.dry_run, paths=res.paths))
         except RuntimeError as exc:
             print(f"ship failed: {exc}", file=sys.stderr)
             return 1
