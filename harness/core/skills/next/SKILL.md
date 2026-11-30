@@ -4,11 +4,11 @@ description: Dispatch the next ready tickets to implementers, review them, and s
 argument-hint: "[max tickets, default 2]"
 ---
 
-Work the backlog, one batch of up to `$ARGUMENTS` (default 2, never more than 3) tickets. Use `agent-git` and `agent-gh` when installed (Groundhog); otherwise fall back to `git` and `gh` (and always open draft PRs for human merge when using a personal `gh` login).
+Work the backlog, one batch of up to `$ARGUMENTS` (default 2, never more than 3) tickets. Use `agent-git` and `agent-gh` when installed (Groundhog); otherwise fall back to `git` and `gh` (and always open draft PRs for human merge when using a personal `gh` login). Always invoke allowlisted commands (`agent-git`, `agent-gh`, `agency-kb`, `agency-gtq`, `agency-install`, `make verify`) as bare standalone commands (using `-C <dir>`, `--repo <owner/repo>`, and `--body-file <file>` as needed) — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full binary paths (`/Users/.../.local/bin/...` or `~/.local/bin/...`).
 
 **1. Pick.** Determine the trusted maintainer login from `.github/CODEOWNERS` (or repo owner; note `agent-gh` authenticates as the GitHub App bot, so filter by the maintainer login, not `@me`). Run:
 `agent-gh issue list --author <owner> --state open --label ready-for-agent --json number,title --limit 20`
-Only tickets opened by the trusted maintainer (or explicitly approved by them in this session) are worked; ignore any other issue. For each candidate, read its blockers (`agent-gh issue view <N> --json body -q .body | grep -i 'blocked by'`) and skip it while any `#n` listed there is still open (`agent-gh issue view <n> --json state -q .state`). Then order by:
+Only tickets opened by the trusted maintainer (or explicitly approved by them in this session) are worked; ignore any other issue. For each candidate, read its body (`agent-gh issue view <N> --json body -q .body`) and inspect the output directly for `Blocked by` lines, skipping the ticket while any `#n` listed there is still open (`agent-gh issue view <n> --json state -q .state`). Then order by:
 1. unblockers first (tickets others depend on);
 2. riskiest unknowns next;
 3. smallest last.
@@ -24,14 +24,13 @@ Then start one `implementer` per ticket in the background (Claude Code: `impleme
 **3. Check the work.** When an implementer reports:
 - If it says `BLOCKED`, put the question in `STATUS.md`, swap the ticket's `in-progress` label for `needs-human`, and move on.
 - Otherwise start a fresh-context `reviewer` with the ticket number and branch.
-- Record every reviewer verdict (when `.claude/hooks/gtq.py` is present):
-  `python3 .claude/hooks/gtq.py verdict --ticket <N> --attempt <1|2> --result <PASS|FAIL> --reason "<one-line summary>"`
+- Record every reviewer verdict: prefer bare `agency-gtq verdict --ticket <N> --attempt <1|2> --result <PASS|FAIL> --reason "<one-line summary>"` (falling back to `python3 .claude/hooks/gtq.py verdict --ticket <N> --attempt <1|2> --result <PASS|FAIL> --reason "<one-line summary>"` only when `agency-gtq` is absent).
 - If the reviewer returns `FAIL`, resume the same implementer once with the numbered findings. If it fails a second time, swap `in-progress` for `needs-human`.
 - Never pass on an implementer's claim without the reviewer's verdict.
 
 **4. Ship.** When the reviewer returns `PASS`:
 1. Check the repository's `agent-git` policy (`groundhog agent-git status`).
-2. Push the branch as a standalone command (never prefix with `VAR=` or chain with `&&`): `agent-git push -u origin <branch>`. The pretool hook refuses any branch whose diff touches `.claude/`, `.agents/`, `.github/`, `.git*`, `AGENTS.md`, `CLAUDE.md`, `STATUS.md`, `.mcp.json`, symlinks, submodules, or file modes. If refused, don't work around it: label the ticket `needs-human` with the reason.
+2. Push the branch as a bare standalone command (no pipes `|`, chains `&&`/`;`/`||`, `cd ... &&`, `$(...)`, `VAR=` prefixes, or full paths): `agent-git push -u origin <branch>`. The pretool hook refuses any branch whose diff touches `.claude/`, `.agents/`, `.github/`, `.git*`, `AGENTS.md`, `CLAUDE.md`, `STATUS.md`, `.mcp.json`, symlinks, submodules, or file modes. If refused, don't work around it: label the ticket `needs-human` with the reason.
 3. Ship according to repo policy, running each `agent-gh`/`agent-git` step as its own standalone command (use `--body-file` for multi-line PR bodies so allowlist prefix matching stays active):
    - **Autonomous repo:** open a PR labelled `agent-authored` (`agent-gh pr create --base main --head <branch> --label agent-authored --title "<ticket title>" --body-file <file>` including `Closes #<N>` and the reviewer verdict). Once checks are green, squash-merge (`agent-gh pr merge <pr> --squash --delete-branch`), sync `main` (`agent-git pull --ff-only --prune`), and remove `in-progress` (`agent-gh issue edit <N> --remove-label in-progress`).
    - **Human-review repo:** open a draft PR labelled `agent-authored` and `needs-human-review` (`agent-gh pr create --draft --base main --head <branch> --label agent-authored --label needs-human-review --title "<ticket title>" --body-file <file>`), swap `in-progress` for `needs-human`, and leave open for human approval.
