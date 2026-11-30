@@ -7,9 +7,10 @@ argument-hint: "[max tickets, default 10]"
 Run the `/next` workflow continuously in batches (up to 3 disjoint unblocked tickets per batch) until a stop condition is reached. Cap total tickets processed in one run at `$ARGUMENTS` (default `10`).
 
 ## Loop
-1. Follow every rule and step in `/next` (`agent-git`, `agent-gh`, trusted maintainer `--author <owner>`, `implementer` in isolated worktree + offline `agent-box` verify, fresh-context `reviewer`, and per-repo `autonomous` vs `human-review` shipping).
-2. After each batch completes and `STATUS.md` is updated, check **Stop Conditions** before starting the next batch.
-3. Keep orchestrator responses between batches brief (≤4 lines) to preserve context.
+1. Follow every rule and step in `/next` (`agent-git`, `agent-gh`, bare `agency-gtq` (`verdict`, `metrics`, `report`) and `agency-kb` (`search`, `add`, `list`), trusted maintainer `--author <owner>`, `implementer` in isolated worktree + offline `agent-box` verify, fresh-context `reviewer`, and per-repo `autonomous` vs `human-review` shipping).
+2. Always invoke allowlisted commands (`agent-git`, `agent-gh`, `agency-kb`, `agency-gtq`, `agency-install`, `make verify`) as bare standalone commands — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full binary paths (`/Users/.../.local/bin/...` or `~/.local/bin/...`).
+3. After each batch completes and `STATUS.md` is updated, check **Stop Conditions** before starting the next batch.
+4. Keep orchestrator responses between batches brief (≤4 lines) to preserve context.
 
 ## Stop Conditions (halt immediately when ANY triggers)
 1. **Backlog drained:** no open, unblocked `ready-for-agent` tickets remain.

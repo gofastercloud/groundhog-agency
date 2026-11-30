@@ -6,6 +6,7 @@ import ast
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -360,6 +361,138 @@ def test_install_recognises_existing_gitignore_entry(tmp_path: Path, line: str) 
 def test_harness_prompts_avoid_inline_agent_name_prefixes() -> None:
     for f in HARNESS.rglob("*.md"):
         assert "AGENT_NAME=" not in f.read_text(encoding="utf-8"), f
+
+
+_ALLOWLISTED_CLI_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:agent-git|agent-gh|agency-kb|agency-gtq|agency-install|make\s+verify)(?![A-Za-z0-9_-])"
+)
+_FULL_PATH_CLI_RE = re.compile(
+    r"(?:^|\s|[\"'])(?:~|\.\.?|/\S*|\S+)?/(?:agent-git|agent-gh|agency-kb|agency-gtq|agency-install)(?![A-Za-z0-9_-])"
+    r"|(?:/Users/|~/\.local/bin/)"
+)
+_ENV_PREFIX_RE = re.compile(r"(?:^|\s)[A-Za-z_][A-Za-z0-9_]*=")
+_PLACEHOLDER_RE = re.compile(r"<[^<>\s]+>")
+
+
+def _extract_markdown_code_snippets(text: str) -> list[tuple[int, str]]:
+    """Return (1-based lineno, snippet) for every fenced line and inline code span."""
+    snippets: list[tuple[int, str]] = []
+    in_fence = False
+    for lineno, line in enumerate(text.splitlines(), 1):
+        stripped = line.lstrip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            if stripped:
+                snippets.append((lineno, stripped))
+            continue
+        for match in re.finditer(r"(`+)(.+?)\1", line):
+            code = match.group(2).strip()
+            if code:
+                snippets.append((lineno, code))
+    return snippets
+
+
+def _allowlist_cli_violations(snippet: str) -> list[str]:
+    cli_match = _ALLOWLISTED_CLI_RE.search(snippet)
+    if not cli_match:
+        return []
+    violations: list[str] = []
+    if _ENV_PREFIX_RE.search(snippet[: cli_match.start()]):
+        violations.append("VAR= prefix")
+    if "&&" in snippet or "||" in snippet or ";" in snippet:
+        violations.append("command chain (&&, ||, or ;)")
+    if "|" in _PLACEHOLDER_RE.sub("", snippet).replace("||", ""):
+        violations.append("pipe (|)")
+    if "$(" in snippet:
+        violations.append("command substitution $(...)")
+    if _FULL_PATH_CLI_RE.search(snippet):
+        violations.append("full path prefix")
+    return violations
+
+
+def test_allowlist_cli_violation_detector() -> None:
+    assert _allowlist_cli_violations("FOO=1 agent-git status") == ["VAR= prefix"]
+    assert _allowlist_cli_violations("cd repo && agent-git status") == ["command chain (&&, ||, or ;)"]
+    assert _allowlist_cli_violations("agent-git add a; agent-git commit -m x") == [
+        "command chain (&&, ||, or ;)"
+    ]
+    assert _allowlist_cli_violations("agent-gh issue view 1 | grep -i blocked") == ["pipe (|)"]
+    assert _allowlist_cli_violations("make verify | tail -50") == ["pipe (|)"]
+    assert _allowlist_cli_violations('agent-gh pr create --body "$(cat f)"') == [
+        "command substitution $(...)"
+    ]
+    assert _allowlist_cli_violations("/Users/someone/.local/bin/agent-git status") == ["full path prefix"]
+    assert _allowlist_cli_violations("~/.local/bin/agency-kb search foo") == ["full path prefix"]
+    assert _allowlist_cli_violations("/usr/local/bin/agency-install .") == ["full path prefix"]
+    assert _allowlist_cli_violations("~/.local/bin/agency-gtq metrics") == ["full path prefix"]
+    assert _allowlist_cli_violations("/agent-git status") == ["full path prefix"]
+
+    # Valid bare allowlist-friendly commands (including <A|B> placeholders and --flag=val).
+    assert _allowlist_cli_violations("agent-git -C .worktrees/t-1 status") == []
+    assert _allowlist_cli_violations("agent-gh issue view <N> --json body -q .body") == []
+    assert (
+        _allowlist_cli_violations(
+            'agency-gtq verdict --ticket <N> --attempt <1|2> --result <PASS|FAIL> --reason "<summary>"'
+        )
+        == []
+    )
+    assert _allowlist_cli_violations('agency-kb search "<keywords>" --top 5') == []
+    assert _allowlist_cli_violations("agency-install --offline .") == []
+    assert _allowlist_cli_violations("make verify") == []
+
+
+def test_harness_cli_commands_are_allowlist_friendly() -> None:
+    targets = sorted(
+        {
+            *(HARNESS / "core").rglob("*.md"),
+            *(HARNESS / ".claude" / "agents").glob("*.md"),
+            HARNESS / "templates" / "agents-block.md",
+        }
+    )
+    assert targets
+    failures: list[str] = []
+    for path in targets:
+        rel = path.relative_to(ROOT)
+        for lineno, snippet in _extract_markdown_code_snippets(path.read_text(encoding="utf-8")):
+            violations = _allowlist_cli_violations(snippet)
+            if violations:
+                failures.append(f"{rel}:{lineno}: {', '.join(violations)} -> `{snippet}`")
+    assert not failures, "Non-allowlist-friendly CLI commands found:\n" + "\n".join(failures)
+
+
+def test_roles_and_skills_enforce_bare_allowlist_clis() -> None:
+    next_skill = (HARNESS / "core" / "skills" / "next" / "SKILL.md").read_text(encoding="utf-8")
+    assert "agent-gh issue view <N> --json body -q .body" in next_skill
+    assert "| grep" not in next_skill
+    assert "agency-gtq verdict" in next_skill
+
+    retro_skill = (HARNESS / "core" / "skills" / "retro" / "SKILL.md").read_text(encoding="utf-8")
+    assert "agency-gtq metrics" in retro_skill and "agency-kb add" in retro_skill
+
+    handoff_skill = (HARNESS / "core" / "skills" / "handoff" / "SKILL.md").read_text(encoding="utf-8")
+    assert "agency-gtq report" in handoff_skill
+
+    full_auto = (HARNESS / "core" / "skills" / "full-auto" / "SKILL.md").read_text(encoding="utf-8")
+    assert "agency-gtq verdict" in full_auto and "agency-gtq metrics" in full_auto
+    assert "agency-kb search" in full_auto
+
+    orchestrator = (HARNESS / "core" / "orchestrator.md").read_text(encoding="utf-8")
+    assert "agency-gtq" in orchestrator and "agency-kb" in orchestrator and "agency-install" in orchestrator
+
+    agents_block = (HARNESS / "templates" / "agents-block.md").read_text(encoding="utf-8")
+    assert "agency-gtq" in agents_block and "agency-kb" in agents_block and "agency-install" in agents_block
+
+    role_files = [
+        *(HARNESS / "core" / "roles").glob("*.md"),
+        *(HARNESS / ".claude" / "agents").glob("*.md"),
+    ]
+    assert len(role_files) == 6
+    for path in role_files:
+        text = path.read_text(encoding="utf-8")
+        assert "| tail -50" not in text, path
+        assert "-C <dir>" in text and "--repo <owner/repo>" in text and "--body-file <file>" in text, path
 
 
 def test_install_refuses_symlinked_destination(tmp_path: Path) -> None:

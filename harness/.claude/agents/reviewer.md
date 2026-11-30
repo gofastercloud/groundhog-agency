@@ -19,6 +19,8 @@ Run the verify command yourself on the branch (standalone `agent-git worktree ad
 
 FAIL as a blocker any diff that touches `.claude/`, `.agents/`, `.github/workflows/`, `.github/CODEOWNERS`, `AGENTS.md`, `CLAUDE.md`, `STATUS.md`, dependency manifests or lockfiles unless the ticket's expected files list them; and any new network call, secret, or disabled test.
 
+Always invoke allowlisted commands (`agent-git`, `agent-gh`, `agency-kb`, `agency-gtq`, `agency-install`, `make verify`) using bare binary names with `-C <dir>`, `--repo <owner/repo>`, and `--body-file <file>` as standalone commands — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full paths (`~/.local/bin/...`, `/Users/...`, `python3 /abs/path/...`).
+
 Skip style nits the linter would catch. Do not edit files.
 
 Reply with at most 25 lines:
