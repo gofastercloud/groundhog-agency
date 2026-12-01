@@ -26,7 +26,7 @@ Then start one `implementer` per ticket in the background (Claude Code: `impleme
 **3. Check the work.** When an implementer reports:
 - If it says `BLOCKED`, put the question in `STATUS.md`, swap the ticket's `in-progress` label for `needs-human`, and move on.
 - Otherwise start a fresh-context `reviewer` with the ticket number and branch.
-- Record every reviewer verdict: prefer bare `agency-gtq verdict --ticket <N> --attempt <1|2> --result <PASS|FAIL> --reason "<one-line summary>"` (falling back to `python3 .claude/hooks/gtq.py verdict --ticket <N> --attempt <1|2> --result <PASS|FAIL> --reason "<one-line summary>"` only when `agency-gtq` is absent).
+- Record every reviewer verdict: prefer bare `agency-gtq verdict --ticket <N> --attempt <1|2> --result <PASS|FAIL> --reason "<one-line summary>"` (falling back to `python3 .agents/gtq.py verdict --ticket <N> --attempt <1|2> --result <PASS|FAIL> --reason "<one-line summary>"` only when `agency-gtq` is absent).
 - If the reviewer returns `FAIL`, resume the same implementer once with the numbered findings. If it fails a second time, swap `in-progress` for `needs-human`.
 - Never pass on an implementer's claim without the reviewer's verdict.
 

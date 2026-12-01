@@ -278,6 +278,7 @@ def test_install_fresh_repo(tmp_path: Path) -> None:
         ".agents/skills/research/SKILL.md",
         ".agents/skills/retro/SKILL.md",
         ".agents/kb.py",
+        ".agents/gtq.py",
         ".claude/agents/implementer.md",
         ".claude/skills/next/SKILL.md",
         ".claude/skills/next-all/SKILL.md",
@@ -308,6 +309,80 @@ def test_install_vendor_subset(tmp_path: Path) -> None:
     assert (repo / "AGENTS.md").exists()
     assert not (repo / ".claude").exists()
     assert not (repo / "CLAUDE.md").exists()
+
+
+@pytest.mark.parametrize("vendor", ["codex", "antigravity"])
+def test_install_non_claude_vendors_include_agents_tools(tmp_path: Path, vendor: str) -> None:
+    repo = make_repo(tmp_path)
+    installer.install(repo, vendors=(vendor,))
+    assert (repo / ".agents" / "kb.py").is_file()
+    assert (repo / ".agents" / "gtq.py").is_file()
+    assert not (repo / ".claude" / "hooks").exists()
+    assert not (repo / ".claude").exists()
+
+
+def test_agents_gtq_verdict_metrics_report_work_without_claude_dir(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    installer.install(repo, vendors=("codex",))
+    agents_gtq = repo / ".agents" / "gtq.py"
+    canonical_gtq = HARNESS / ".claude" / "hooks" / "gtq.py"
+    assert agents_gtq.read_text(encoding="utf-8") == canonical_gtq.read_text(encoding="utf-8")
+
+    # Python 3.9 syntax compatibility for shipped .agents/gtq.py.
+    ast.parse(agents_gtq.read_text(encoding="utf-8"), filename=str(agents_gtq), feature_version=(3, 9))
+
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    verdict_cmd = [
+        sys.executable,
+        str(agents_gtq),
+        "verdict",
+        "--ticket",
+        "28",
+        "--attempt",
+        "1",
+        "--result",
+        "PASS",
+        "--reason",
+        "ok",
+    ]
+    v_res = subprocess.run(verdict_cmd, cwd=repo, env=env, capture_output=True, text=True, check=True)
+    assert "recorded: #28 attempt 1 -> PASS" in v_res.stdout
+
+    m_res = subprocess.run(
+        [sys.executable, str(agents_gtq), "metrics", "--json"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    metrics = json.loads(m_res.stdout)
+    assert metrics["tickets_reviewed"] == 1
+    assert metrics["first_pass"] == 1
+
+    ledger = repo / ".agency" / "ledger.csv"
+    ended = gtq.datetime.now().isoformat(timespec="seconds")
+    gtq.append_ledger(
+        ledger, [{"ended_at": ended, "session": "s1", "chain": "main", "agent_type": "main", "usd": 1.5}]
+    )
+    r_agents = subprocess.run(
+        [sys.executable, str(agents_gtq), "report", "--ledger", str(ledger), "--days", "1"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    r_canon = subprocess.run(
+        [sys.executable, str(canonical_gtq), "report", "--ledger", str(ledger), "--days", "1"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert r_agents.stdout == r_canon.stdout
+    assert "main" in r_agents.stdout
 
 
 def test_install_is_idempotent(tmp_path: Path) -> None:
@@ -522,6 +597,36 @@ def test_roles_and_skills_enforce_bare_allowlist_clis() -> None:
         text = path.read_text(encoding="utf-8")
         assert "| tail -50" not in text, path
         assert "-C <dir>" in text and "--repo <owner/repo>" in text and "--body-file <file>" in text, path
+
+
+def test_shared_skills_do_not_hardcode_claude_hooks() -> None:
+    skill_files = sorted((HARNESS / "core" / "skills").glob("*/SKILL.md"))
+    assert skill_files
+    for path in skill_files:
+        text = path.read_text(encoding="utf-8")
+        assert ".claude/hooks/" not in text, f"{path.relative_to(ROOT)} still references .claude/hooks/"
+
+    expectations: dict[str, tuple[str, ...]] = {
+        "spec": ("agency-kb", "python3 .agents/kb.py"),
+        "next": ("agency-gtq verdict", "python3 .agents/gtq.py verdict"),
+        "full-auto": (
+            "agency-kb",
+            "python3 .agents/kb.py",
+            "agency-gtq verdict",
+            "python3 .agents/gtq.py verdict",
+        ),
+        "retro": (
+            "agency-gtq metrics",
+            "python3 .agents/gtq.py metrics",
+            "agency-kb",
+            "python3 .agents/kb.py",
+        ),
+        "handoff": ("agency-gtq report", "python3 .agents/gtq.py report"),
+    }
+    for name, markers in expectations.items():
+        text = (HARNESS / "core" / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+        for marker in markers:
+            assert marker in text, f"{name}/SKILL.md missing {marker!r}"
 
 
 def test_frontend_design_skill_is_auto_applied_on_ui_work() -> None:
