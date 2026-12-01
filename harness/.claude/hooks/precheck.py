@@ -122,6 +122,24 @@ _AGENT_BOX_INFRA_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"Unable to find image|groundhog-agent-box|OCI runtime|container runtime", re.IGNORECASE),
         "container image or runtime unavailable",
     ),
+    (
+        re.compile(
+            r"Network connectivity is disabled"
+            r"|not found in the cache|wasn't found in the cache"
+            r"|because you are offline|in offline mode",
+            re.IGNORECASE,
+        ),
+        "offline package cache miss",
+    ),
+    (
+        re.compile(
+            r"(?:^|\b(?:sh|bash|zsh|make):\s*(?:\d+:\s*)?)\S+:\s*command not found\b"
+            r"|^/bin/(?:sh|bash|dash):\s*\d+:\s*\S+:\s*not found\s*$"
+            r"|^make:\s*\S+:\s*No such file or directory\s*$",
+            re.IGNORECASE | re.MULTILINE,
+        ),
+        "toolchain unavailable in container",
+    ),
     (re.compile(r"^agent-box:", re.MULTILINE), "agent-box launcher error"),
 )
 
