@@ -30,7 +30,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 HARNESS = HERE / "harness"
 MARKER = "<!-- groundhog-agency:start -->"
+END_MARKER = "<!-- groundhog-agency:end -->"
 LEGACY_MARKER = "<!-- groupthinQ:start -->"
+LEGACY_END_MARKER = "<!-- groupthinQ:end -->"
+_MANAGED_BLOCK_RE = re.compile(
+    rf"(?:{re.escape(MARKER)}|{re.escape(LEGACY_MARKER)}).*?(?:{re.escape(END_MARKER)}|{re.escape(LEGACY_END_MARKER)})",
+    re.DOTALL,
+)
 OWNER_RE = re.compile(r"@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:/[A-Za-z0-9._-]+)?")
 ALL_VENDORS = ("claude", "antigravity", "codex")
 DEFAULT_AGY_PLUGINS_DIR = "~/.gemini/plugins-stash"
@@ -147,6 +153,9 @@ CLAUDE_FILES: list[tuple[str, str]] = [
     ("core/orchestrator.md", ".claude/groundhog-agency.md"),
 ]
 
+# Obsolete Claude Code files removed in newer harness versions.
+OBSOLETE_CLAUDE_FILES: tuple[str, ...] = (".claude/hooks/agy_hooks.py",)
+
 # Backwards-compatible aggregate list for callers/tests inspecting FILES.
 FILES: list[tuple[str, str]] = [*SHARED_FILES, *AGENTS_FILES, *CLAUDE_FILES]
 CREATE_IF_MISSING: list[tuple[str, str]] = [("templates/STATUS.md", "STATUS.md")]
@@ -220,12 +229,21 @@ def _ensure_ignore_entries(path: Path, entries: tuple[str, ...], *, dry: bool) -
     return added
 
 
-def _append_block(target: Path, rel: str, template: str, label: str, dry: bool, res: Result) -> None:
+def _expected_block(template: str, outside_text: str) -> str:
+    block = (HARNESS / "templates" / template).read_text(encoding="utf-8").strip()
+    if re.search(r"^@AGENTS\.md\s*$", outside_text, re.M):
+        block = re.sub(r"^@AGENTS\.md\n\n?", "", block, flags=re.M)
+    return block
+
+
+def _append_block(
+    target: Path, rel: str, template: str, label: str, dry: bool, res: Result, *, force: bool = False
+) -> None:
     dst = target / rel
     _check_dest(target, dst)
-    block = (HARNESS / "templates" / template).read_text(encoding="utf-8")
     existing = dst.read_text(encoding="utf-8") if dst.exists() else ""
     if MARKER not in existing and LEGACY_MARKER not in existing:
+        block = (HARNESS / "templates" / template).read_text(encoding="utf-8")
         if re.search(r"^@AGENTS\.md\s*$", existing, re.M):
             block = re.sub(r"^@AGENTS\.md\n\n?", "", block, flags=re.M)
         if not dry:
@@ -233,6 +251,23 @@ def _append_block(target: Path, rel: str, template: str, label: str, dry: bool, 
             _write_atomic(dst, text.encode("utf-8"))
         res.written.append(f"{rel} ({label})")
         res.paths.append(rel)
+        return
+    m = _MANAGED_BLOCK_RE.search(existing)
+    if m is None:
+        res.skipped.append(f"{rel} (unclosed harness block; fix manually)")
+        return
+    outside = existing[: m.start()] + existing[m.end() :]
+    expected = _expected_block(template, outside)
+    if m.group(0) == expected:
+        return
+    if not force:
+        res.skipped.append(f"{rel} (harness block differs; --force to overwrite)")
+        return
+    if not dry:
+        updated = existing[: m.start()] + expected + existing[m.end() :]
+        _write_atomic(dst, updated.encode("utf-8"))
+    res.written.append(f"{rel} ({label})")
+    res.paths.append(rel)
 
 
 def parse_vendors(raw: str | None) -> tuple[str, ...]:
@@ -826,6 +861,17 @@ def install(
     if want_claude:
         for src_rel, dst_rel in CLAUDE_FILES:
             _copy(HARNESS / src_rel, target / dst_rel, dst_rel, force, dry, res, target)
+        for rel in OBSOLETE_CLAUDE_FILES:
+            dst = target / rel
+            _check_dest(target, dst)
+            if dst.is_file():
+                if force:
+                    if not dry:
+                        dst.unlink()
+                    res.written.append(f"{rel} (removed obsolete)")
+                    res.paths.append(rel)
+                else:
+                    res.skipped.append(f"{rel} (obsolete; --force to remove)")
     for src_rel, dst_rel in CREATE_IF_MISSING:
         _copy(HARNESS / src_rel, target / dst_rel, dst_rel, False, dry, res, target)
 
@@ -867,9 +913,13 @@ def install(
             res.written.append(rel)
             res.paths.append(rel)
 
-    _append_block(target, "AGENTS.md", "agents-block.md", "vendor-agnostic agency workflow", dry, res)
+    _append_block(
+        target, "AGENTS.md", "agents-block.md", "vendor-agnostic agency workflow", dry, res, force=force
+    )
     if want_claude:
-        _append_block(target, "CLAUDE.md", "claude-block.md", "compact instructions block", dry, res)
+        _append_block(
+            target, "CLAUDE.md", "claude-block.md", "compact instructions block", dry, res, force=force
+        )
 
     codeowners = target / ".github" / "CODEOWNERS"
     _check_dest(target, codeowners)
@@ -898,6 +948,7 @@ def install(
         res.paths.append(".github/CODEOWNERS")
 
     ignore_entries = (".agency/", ".worktrees/")
+    exclude_entries = (*ignore_entries, ".agents/__pycache__/")
     gitignore = target / ".gitignore"
     _check_dest(target, gitignore)
     added_ignores = _ensure_ignore_entries(gitignore, ignore_entries, dry=dry)
@@ -909,7 +960,7 @@ def install(
     if git_dir.is_dir():
         exclude = git_dir / "info" / "exclude"
         _check_dest(target, exclude)
-        added_exclude = _ensure_ignore_entries(exclude, ignore_entries, dry=dry)
+        added_exclude = _ensure_ignore_entries(exclude, exclude_entries, dry=dry)
         if added_exclude:
             res.written.append(f".git/info/exclude ({', '.join(added_exclude)})")
     if agy_plugins is not None:
@@ -948,9 +999,16 @@ def check_drift(target: Path, vendors: tuple[str, ...] = ALL_VENDORS) -> list[st
             drifts.append(".claude/settings.json (missing)")
         elif settings_dst.read_bytes() not in ours:
             drifts.append(".claude/settings.json (differs)")
+        for rel in OBSOLETE_CLAUDE_FILES:
+            dst = target / rel
+            _check_dest(target, dst)
+            if dst.exists():
+                drifts.append(f"{rel} (obsolete; --force to remove)")
 
-    block_files = ["AGENTS.md", *(["CLAUDE.md"] if want_claude else [])]
-    for rel in block_files:
+    block_files: list[tuple[str, str]] = [("AGENTS.md", "agents-block.md")]
+    if want_claude:
+        block_files.append(("CLAUDE.md", "claude-block.md"))
+    for rel, template in block_files:
         dst = target / rel
         _check_dest(target, dst)
         if not dst.exists():
@@ -959,6 +1017,14 @@ def check_drift(target: Path, vendors: tuple[str, ...] = ALL_VENDORS) -> list[st
             text = dst.read_text(encoding="utf-8")
             if MARKER not in text and LEGACY_MARKER not in text:
                 drifts.append(f"{rel} (missing harness block)")
+            else:
+                m = _MANAGED_BLOCK_RE.search(text)
+                if m is None:
+                    drifts.append(f"{rel} (unclosed harness block)")
+                else:
+                    outside = text[: m.start()] + text[m.end() :]
+                    if m.group(0) != _expected_block(template, outside):
+                        drifts.append(f"{rel} (harness block differs)")
     return drifts
 
 
