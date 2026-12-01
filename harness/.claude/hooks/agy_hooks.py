@@ -66,7 +66,8 @@ _TRIM_BARE_COMMANDS = frozenset({"ruff", "pyright", "ty"})
 _TRIM_UV_RUN_COMMANDS = frozenset({"pytest", "ruff", "pyright", "ty"})
 _TRIM_GIT_SUBCOMMANDS = frozenset({"diff", "status", "log", "show"})
 _WORKTREE_MARKER_RE = re.compile(
-    r"(?:^|/)(?:\.gemini/antigravity/worktrees|\.claude/worktrees|\.worktrees)(?:/|$)|(?:^|/)subagent-"
+    r"(?:^|/)(?:\.gemini/antigravity/worktrees|\.claude/worktrees|\.worktrees)(?:/|$)"
+    r"|(?:^|/)\.ws/t-\d+(?:/|$)|(?:^|/)subagent-"
 )
 
 
@@ -825,7 +826,7 @@ def handle_posttool_read(data: dict[str, object]) -> dict[str, object]:
     return {}
 
 
-_WORKTREE_REL_PREFIX_RE = re.compile(r"^(?:\.worktrees|\.claude/worktrees)/[^/]+/(.+)$")
+_WORKTREE_REL_PREFIX_RE = re.compile(r"^(?:\.worktrees|\.claude/worktrees|\.ws)/[^/]+/(.+)$")
 
 
 def _project_roots(project: Path) -> tuple[Path, ...]:

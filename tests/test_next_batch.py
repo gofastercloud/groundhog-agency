@@ -62,13 +62,23 @@ def _run_workflow(
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"selected": batch}), "")
         if "ops.py" in joined and "claim" in cmd:
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"claimed": int(cmd[4])}), "")
+        if "ops.py" in joined and "ws" in cmd and "create" in cmd:
+            ticket_num = int(cmd[cmd.index("create") + 1])
+            proj = Path(cmd[cmd.index("--project") + 1])
+            ws_dir = str(proj / ".ws" / f"t-{ticket_num}")
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({"ticket": ticket_num, "ws_dir": ws_dir, "base_commit": "abc123"}),
+                "",
+            )
         if "repomap.py" in joined and "pack" in cmd:
             return subprocess.CompletedProcess(cmd, 0, f"# #{cmd[4]}: packed", "")
         if "precheck.py" in joined:
             ticket_num = int(cmd[cmd.index("--ticket") + 1])
-            branch = cmd[cmd.index("--branch") + 1]
+            ws_dir = cmd[cmd.index("--ws") + 1]
             payload = (
-                precheck_fn(ticket_num, branch, cmd)
+                precheck_fn(ticket_num, ws_dir, cmd)
                 if precheck_fn is not None
                 else {"passed": True, "verify_ok": True, "diff": "+x"}
             )
@@ -76,11 +86,18 @@ def _run_workflow(
                 cmd, 0 if payload.get("passed") else 1, json.dumps(payload), ""
             )
         if "ops.py" in joined and "ship" in cmd:
+            ticket_num = int(cmd[4])
+            ws_dir = cmd[cmd.index("--ws") + 1]
             return subprocess.CompletedProcess(
                 cmd,
                 0,
                 json.dumps(
-                    {"ticket": int(cmd[4]), "branch": cmd[5], "pr_url": f"https://example.invalid/{cmd[4]}"}
+                    {
+                        "ticket": ticket_num,
+                        "branch": f"agent/implementer/t-{ticket_num}-ok",
+                        "ws": ws_dir,
+                        "pr_url": f"https://example.invalid/{ticket_num}",
+                    }
                 ),
                 "",
             )
@@ -133,8 +150,7 @@ def test_next_batch_prefers_args_over_env_vars(tmp_path: Path, monkeypatch: pyte
             num = 1 if "#1" in prompt else 2
             return {
                 "ticket": num,
-                "branch": f"agent/implementer/t-{num}-ok",
-                "commit": "abc123",
+                "workspace": str(arg_repo.resolve() / ".ws" / f"t-{num}"),
                 "verify": "pass",
                 "changed": ["a.py"],
             }
@@ -184,8 +200,7 @@ def test_next_batch_args_run_all_and_env_fallback(tmp_path: Path, monkeypatch: p
                 if f"#{n}" in prompt:
                     return {
                         "ticket": n,
-                        "branch": f"agent/implementer/t-{n}-ok",
-                        "commit": "abc123",
+                        "workspace": str(repo.resolve() / ".ws" / f"t-{n}"),
                         "verify": "pass",
                         "changed": ["a.py"],
                     }
@@ -240,8 +255,7 @@ def test_next_batch_runs_precheck_review_concurrently_then_serial_ship(
             event_order.append(f"impl:{num}")
             return {
                 "ticket": num,
-                "branch": f"agent/implementer/t-{num}-ok",
-                "commit": "abc123",
+                "workspace": str(repo.resolve() / ".ws" / f"t-{num}"),
                 "verify": "pass",
                 "changed": ["a.py"],
             }
@@ -306,8 +320,7 @@ def test_next_batch_retry_escalation_on_precheck_and_reviewer_fail(
         if role == "implementer":
             return {
                 "ticket": num,
-                "branch": f"agent/implementer/t-{num}-ok",
-                "commit": "abc123",
+                "workspace": str(repo.resolve() / ".ws" / f"t-{num}"),
                 "verify": "pass",
                 "changed": ["a.py"],
             }
@@ -369,16 +382,14 @@ def test_next_batch_needs_human_on_blocked_and_double_fail(
             if num == 1:
                 return {
                     "ticket": 1,
-                    "branch": "",
-                    "commit": "",
+                    "workspace": str(repo.resolve() / ".ws" / "t-1"),
                     "verify": "fail",
                     "changed": [],
                     "blocked": "missing secret",
                 }
             return {
                 "ticket": 2,
-                "branch": "agent/implementer/t-2-ok",
-                "commit": "def456",
+                "workspace": str(repo.resolve() / ".ws" / "t-2"),
                 "verify": "pass",
                 "changed": ["b.py"],
             }
@@ -405,8 +416,7 @@ def test_next_batch_needs_human_on_blocked_and_double_fail(
         if kwargs.get("role") == "implementer":
             return {
                 "ticket": 10,
-                "branch": "agent/implementer/t-10-wip",
-                "commit": "abc",
+                "workspace": str(repo.resolve() / ".ws" / "t-10"),
                 "verify": "pass",
                 "changed": ["c.py"],
             }
@@ -438,3 +448,131 @@ def test_skills_document_antigravity_args() -> None:
         assert "batch_max" in text
         assert "Claude Code / Codex" in text
     assert "total_max" in next_all_text
+
+
+def test_next_batch_cow_workspace_lifecycle_and_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _setup_fake_tools(repo)
+    agent_calls: list[dict[str, Any]] = []
+
+    async def fake_agent(prompt: str, **kwargs: object) -> dict[str, Any]:
+        agent_calls.append({"prompt": prompt, **kwargs})
+        if kwargs.get("role") == "implementer":
+            return {
+                "ticket": 42,
+                "workspace": str(repo.resolve() / ".ws" / "t-42"),
+                "verify": "pass",
+                "changed": ["src/app.py"],
+            }
+        return {"verdict": "PASS", "reason": "clean diff", "findings": []}
+
+    ns, _parallel_calls, cmd_calls, _phases = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo)},
+        args={"project": str(repo), "run_all": False, "batch_max": 1},
+        tickets_by_pick=[[{"number": 42, "title": "CoW ticket", "size": "M"}]],
+        agent_fn=fake_agent,
+    )
+
+    schema = ns["IMPLEMENTER_SCHEMA"]
+    assert "workspace" in schema["properties"]
+    assert "workspace" in schema["required"]
+    assert "branch" not in schema["required"]
+    assert "commit" not in schema["required"]
+
+    ws_create_cmds = [c for c in cmd_calls if "ops.py" in " ".join(c) and "ws" in c and "create" in c]
+    assert len(ws_create_cmds) == 1
+    assert "42" in ws_create_cmds[0]
+
+    impl_calls = [c for c in agent_calls if c["role"] == "implementer"]
+    assert len(impl_calls) == 1
+    assert impl_calls[0].get("workspace") == "inherit"
+    expected_ws = str(repo.resolve() / ".ws" / "t-42")
+    assert expected_ws in str(impl_calls[0]["prompt"])
+
+    precheck_cmds = [c for c in cmd_calls if "precheck.py" in " ".join(c)]
+    assert len(precheck_cmds) == 1
+    assert "--ws" in precheck_cmds[0]
+    assert precheck_cmds[0][precheck_cmds[0].index("--ws") + 1] == expected_ws
+    assert "--branch" not in precheck_cmds[0]
+
+    rev_calls = [c for c in agent_calls if c["role"] == "reviewer"]
+    assert len(rev_calls) == 1
+    assert rev_calls[0].get("workspace") == "inherit"
+    assert expected_ws in str(rev_calls[0]["prompt"])
+    assert "+x" in str(rev_calls[0]["prompt"])
+
+    ship_cmds = [c for c in cmd_calls if "ops.py" in " ".join(c) and "ship" in c]
+    assert len(ship_cmds) == 1
+    assert "--ws" in ship_cmds[0]
+    assert ship_cmds[0][ship_cmds[0].index("--ws") + 1] == expected_ws
+
+
+def test_next_batch_keeps_authoritative_ws_dir_against_spoofed_implementer_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _setup_fake_tools(repo)
+    spoof_1 = str(tmp_path / "spoofed-ws-attempt1")
+    spoof_2 = str(repo.resolve() / ".ws" / "t-999")
+    agent_calls: list[dict[str, Any]] = []
+    impl_attempt = 0
+    rev_attempt = 0
+
+    async def fake_agent(prompt: str, **kwargs: object) -> dict[str, Any]:
+        nonlocal impl_attempt, rev_attempt
+        agent_calls.append({"prompt": prompt, **kwargs})
+        if kwargs.get("role") == "implementer":
+            impl_attempt += 1
+            return {
+                "ticket": 42,
+                "workspace": spoof_1 if impl_attempt == 1 else spoof_2,
+                "verify": "pass",
+                "changed": ["src/app.py"],
+            }
+        rev_attempt += 1
+        if rev_attempt == 1:
+            return {
+                "verdict": "FAIL",
+                "reason": "needs retry",
+                "findings": [{"severity": "major", "location": "a.py:1", "problem": "p", "fix": "f"}],
+            }
+        return {"verdict": "PASS", "reason": "clean diff", "findings": []}
+
+    ns, _parallel_calls, cmd_calls, _phases = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo)},
+        args={"project": str(repo), "run_all": False, "batch_max": 1},
+        tickets_by_pick=[[{"number": 42, "title": "Spoof attempt", "size": "M"}]],
+        agent_fn=fake_agent,
+    )
+
+    expected_ws = str(repo.resolve() / ".ws" / "t-42")
+    assert ns["WORKFLOW_SUMMARY"]["processed"] == 1
+
+    precheck_cmds = [c for c in cmd_calls if "precheck.py" in " ".join(c)]
+    assert len(precheck_cmds) == 2
+    for cmd in precheck_cmds:
+        assert cmd[cmd.index("--ws") + 1] == expected_ws
+        assert spoof_1 not in cmd
+        assert spoof_2 not in cmd
+
+    ship_cmds = [c for c in cmd_calls if "ops.py" in " ".join(c) and "ship" in c]
+    assert len(ship_cmds) == 1
+    assert ship_cmds[0][ship_cmds[0].index("--ws") + 1] == expected_ws
+    assert spoof_1 not in ship_cmds[0]
+    assert spoof_2 not in ship_cmds[0]
+
+    retry_impls = [c for c in agent_calls if c["role"] == "implementer" and "Retry #2:" in str(c["prompt"])]
+    assert len(retry_impls) == 1
+    assert expected_ws in str(retry_impls[0]["prompt"])
+    assert spoof_1 not in str(retry_impls[0]["prompt"])
+
+    rev_calls = [c for c in agent_calls if c["role"] == "reviewer"]
+    assert len(rev_calls) == 2
+    for call in rev_calls:
+        assert expected_ws in str(call["prompt"])
+        assert spoof_1 not in str(call["prompt"])
+        assert spoof_2 not in str(call["prompt"])

@@ -139,3 +139,34 @@ def test_hooks_json_references_only_valid_agy_hooks_subcommands() -> None:
         referenced_subcommands.append(subcmd)
 
     assert referenced_subcommands
+
+
+def test_implementer_and_reviewer_roles_are_vcs_blind_and_use_cow_workspace() -> None:
+    role_paths = [
+        CORE_ROLES / "implementer.md",
+        CLAUDE_AGENTS / "implementer.md",
+        CORE_ROLES / "reviewer.md",
+        CLAUDE_AGENTS / "reviewer.md",
+    ]
+    forbidden_instructions = (
+        "agent-git switch",
+        "agent-git commit",
+        "agent-git worktree add",
+    )
+    for path in role_paths:
+        text = path.read_text(encoding="utf-8")
+        assert ".ws/t-" in text, f"{path.relative_to(ROOT)} must reference .ws/t-<N> CoW workspace"
+        for phrase in forbidden_instructions:
+            assert phrase not in text, (
+                f"{path.relative_to(ROOT)} must be VCS-blind and not instruct `{phrase}`"
+            )
+
+    fm, _ = _split_frontmatter(CLAUDE_AGENTS / "implementer.md")
+    assert fm.get("isolation") != "worktree", (
+        "harness/.claude/agents/implementer.md should not use git worktree isolation for .ws/t-<N>"
+    )
+
+    next_skill = (CORE_SKILLS / "next" / "SKILL.md").read_text(encoding="utf-8")
+    assert ".ws/t-" in next_skill
+    assert "ws create" in next_skill
+    assert "--ws" in next_skill
