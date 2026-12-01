@@ -5,7 +5,7 @@ disable-model-invocation: true
 argument-hint: "<one-line idea>"
 ---
 
-Turn `$ARGUMENTS` into tickets an `implementer` can finish in one fresh session. Use `agent-gh` when installed (Groundhog), otherwise fall back to `gh`. Always invoke allowlisted commands (`agent-gh`, `agent-git`, `agency-kb`, `agency-gtq`, `agency-install`, `agency-ops`, `make verify`) as bare standalone commands (using `--repo <owner/repo>` and `--body-file <file>` for multi-line issue bodies) — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full binary paths (`/Users/.../.local/bin/...` or `~/.local/bin/...`).
+Turn `$ARGUMENTS` into tickets an `implementer` can finish in one fresh session. Use `agent-gh` when installed (Groundhog), otherwise fall back to `gh`. Always invoke allowlisted commands (`agent-gh`, `agent-git`, `agency-kb`, `agency-gtq`, `agency-install`, `agency-ops`, `make verify`) as bare standalone commands (using `--repo <owner/repo>` and `--body-file <file>` for multi-line issue bodies) — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full binary paths (`/abs/path/.local/bin/...` or `~/.local/bin/...`).
 
 ## Routing by runtime
 
