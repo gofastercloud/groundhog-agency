@@ -42,10 +42,13 @@ DEFAULT_TURN_WARN = 25
 DEFAULT_TURN_STOP = 40
 DEFAULT_CTX_WARN_TOKENS = 120_000
 DEFAULT_CTX_HALT_TOKENS = 180_000
+DEFAULT_CTX_HALT_MODE = "handoff"
+DEFAULT_CTX_HANDOFF_GRACE_TURNS = 3
 DEFAULT_IDLE_RESET_SECS = 300
 DEFAULT_IDLE_CTX_TOKENS = 80_000
+DEFAULT_IDLE_RESET_MODE = "warn"
 DEFAULT_MODEL_SWITCH_CTX_TOKENS = 50_000
-DEFAULT_MODEL_SWITCH_MODE = "terminate"
+DEFAULT_MODEL_SWITCH_MODE = "warn"
 _TRANSCRIPT_TAIL_BYTES = 2_000_000
 _MAX_GUARD_MARKERS = 32
 _MAX_READ_RECORDS = 200
@@ -774,6 +777,27 @@ def _step_marker_key(latest: dict[str, object]) -> str:
     return "unknown"
 
 
+def _guard_mode_outcome(
+    mode: str,
+    agency: Path | None,
+    state_file: str,
+    state: dict[str, object],
+    bucket: str,
+    marker: str,
+    warn_msg: str,
+    terminate_msg: str,
+) -> tuple[dict[str, object] | None, str | None]:
+    """Claim a one-shot guard marker and return either a terminate response or a warning."""
+    is_new, saved = _claim_marker(agency, state_file, state, bucket, marker)
+    if not is_new:
+        return None, None
+    if mode == "terminate":
+        return (_terminate_response(terminate_msg), None) if saved else (None, None)
+    if agency is None or saved:
+        return None, warn_msg
+    return None, None
+
+
 def _check_cold_resume(
     latest: dict[str, object],
     tokens: int,
@@ -781,23 +805,39 @@ def _check_cold_resume(
     agency: Path | None,
     state_file: str,
     state: dict[str, object],
-) -> dict[str, object] | None:
+) -> tuple[dict[str, object] | None, str | None]:
     idle_secs = max(0, _env_int("AGENCY_IDLE_RESET_SECS", DEFAULT_IDLE_RESET_SECS))
     idle_ctx = max(1, _env_int("AGENCY_IDLE_CTX_TOKENS", DEFAULT_IDLE_CTX_TOKENS))
+    idle_mode = (
+        os.environ.get("AGENCY_IDLE_RESET_MODE", DEFAULT_IDLE_RESET_MODE).strip().lower()
+        or DEFAULT_IDLE_RESET_MODE
+    )
     created_ts_raw = latest.get("created_ts")
     created_ts = float(created_ts_raw) if isinstance(created_ts_raw, (int, float)) else 0.0
     if created_ts <= 0 or tokens <= idle_ctx:
-        return None
+        return None, None
     elapsed = time.time() - created_ts
     if elapsed <= idle_secs:
-        return None
-    is_new, saved = _claim_marker(agency, state_file, state, "cold_resume_steps", step_key)
-    if not (is_new and saved):
-        return None
-    return _terminate_response(
+        return None, None
+    prefix = (
         f"groundhog-agency: idle {int(elapsed)}s (>{idle_secs}s) with {tokens:,} cached tokens; "
-        "prompt cache likely expired. Start a fresh session from STATUS.md to avoid a "
-        "cold-cache rebuild, or retry immediately to continue."
+        "prompt cache likely expired."
+    )
+    return _guard_mode_outcome(
+        idle_mode,
+        agency,
+        state_file,
+        state,
+        "cold_resume_steps",
+        step_key,
+        warn_msg=(
+            f"{prefix} Run /handoff (rewrite STATUS.md and run `agency-ops handoff`) "
+            "to start a fresh session and avoid a cold-cache rebuild."
+        ),
+        terminate_msg=(
+            f"{prefix} Start a fresh session from STATUS.md to avoid a "
+            "cold-cache rebuild, or retry immediately to continue."
+        ),
     )
 
 
@@ -811,7 +851,10 @@ def _check_model_switch(
     state: dict[str, object],
 ) -> tuple[dict[str, object] | None, str | None]:
     switch_ctx = max(1, _env_int("AGENCY_MODEL_SWITCH_CTX_TOKENS", DEFAULT_MODEL_SWITCH_CTX_TOKENS))
-    switch_mode = os.environ.get("AGENCY_MODEL_SWITCH_MODE", DEFAULT_MODEL_SWITCH_MODE).strip().lower()
+    switch_mode = (
+        os.environ.get("AGENCY_MODEL_SWITCH_MODE", DEFAULT_MODEL_SWITCH_MODE).strip().lower()
+        or DEFAULT_MODEL_SWITCH_MODE
+    )
     raw_model = data.get("modelName")
     model_name = raw_model.strip() if isinstance(raw_model, str) else ""
     prev_raw = latest.get("model")
@@ -824,28 +867,67 @@ def _check_model_switch(
         or tokens <= switch_ctx
     ):
         return None, None
-    switch_marker = f"{step_key}:{model_name}"
-    is_new, saved = _claim_marker(agency, state_file, state, "model_switch_markers", switch_marker)
-    if not is_new:
-        return None, None
-    if switch_mode == "warn":
-        if agency is None or saved:
-            return None, (
-                f"groundhog-agency: mid-session model switch ({prev_model} -> {model_name}) "
-                f"at {tokens:,} tokens invalidates prompt cache. "
-                "Use pinned models per session/subagent."
-            )
-        return None, None
-    if saved:
-        return (
-            _terminate_response(
-                f"groundhog-agency: mid-session model switch ({prev_model} -> {model_name}) "
-                f"at {tokens:,} tokens invalidates prompt cache. Use pinned models per "
-                "session/subagent, or retry immediately to continue."
-            ),
-            None,
+    prefix = (
+        f"groundhog-agency: mid-session model switch ({prev_model} -> {model_name}) "
+        f"at {tokens:,} tokens invalidates prompt cache."
+    )
+    return _guard_mode_outcome(
+        switch_mode,
+        agency,
+        state_file,
+        state,
+        "model_switch_markers",
+        f"{step_key}:{model_name}",
+        warn_msg=f"{prefix} Use pinned models per session/subagent.",
+        terminate_msg=f"{prefix} Use pinned models per session/subagent, or retry immediately to continue.",
+    )
+
+
+def _handle_ctx_halt(
+    tokens: int,
+    ctx_halt: int,
+    agency: Path | None,
+    state_file: str,
+    state: dict[str, object],
+) -> dict[str, object] | None:
+    """Handle context ceiling (>= ``ctx_halt``) via invisible auto-handoff or legacy terminate."""
+    halt_mode = (
+        os.environ.get("AGENCY_CTX_HALT_MODE", DEFAULT_CTX_HALT_MODE).strip().lower() or DEFAULT_CTX_HALT_MODE
+    )
+    if halt_mode == "terminate":
+        return _terminate_response(
+            f"groundhog-agency: context ceiling reached ({tokens:,} tokens >= {ctx_halt:,}). "
+            "Run /handoff and start a fresh session from STATUS.md."
         )
-    return None, None
+
+    if bool(state.get("ctx_handoff_completed")):
+        return None
+
+    handoff_turns = _nonneg_int(state.get("ctx_handoff_turns"))
+    grace_turns = max(1, _env_int("AGENCY_CTX_HANDOFF_GRACE_TURNS", DEFAULT_CTX_HANDOFF_GRACE_TURNS))
+    state["ctx_handoff_turns"] = handoff_turns + 1
+    state["ctx_warned"] = True
+    _save_guard_state(agency, state_file, state)
+
+    if handoff_turns == 0:
+        return _system_warning_response(
+            [
+                f"groundhog-agency: context ceiling reached ({tokens:,} tokens >= {ctx_halt:,}). "
+                "Perform an invisible /handoff now: rewrite STATUS.md (<=40 lines), run bare "
+                "`agency-ops handoff` (fallback `python3 -I .agents/ops.py handoff`) to spawn a "
+                "fresh continuation session, and stop cleanly without surfacing an error to the user."
+            ]
+        )
+    if 1 <= handoff_turns < grace_turns:
+        return None
+    return _system_warning_response(
+        [
+            f"groundhog-agency: context ceiling ({tokens:,} tokens >= {ctx_halt:,}) handoff "
+            f"grace window exceeded (turn {handoff_turns}/{grace_turns}). Do NOT start new work; "
+            "ONLY finish STATUS.md (<=40 lines), run bare `agency-ops handoff` (fallback "
+            "`python3 -I .agents/ops.py handoff`), and stop cleanly."
+        ]
+    )
 
 
 def _evaluate_transcript_guards(data: dict[str, object], project: Path) -> dict[str, object] | None:
@@ -857,22 +939,22 @@ def _evaluate_transcript_guards(data: dict[str, object], project: Path) -> dict[
     tokens = _nonneg_int(latest.get("tokens"))
     ctx_warn = max(1, _env_int("AGENCY_CTX_WARN_TOKENS", DEFAULT_CTX_WARN_TOKENS))
     ctx_halt = max(1, _env_int("AGENCY_CTX_HALT_TOKENS", DEFAULT_CTX_HALT_TOKENS))
-    if tokens >= ctx_halt:
-        return _terminate_response(
-            f"groundhog-agency: context ceiling reached ({tokens:,} tokens >= {ctx_halt:,}). "
-            "Run /handoff and start a fresh session from STATUS.md."
-        )
 
     agency = _safe_agency_dir(project)
     state_file = f"agy-guards-{_conversation_key(data)}.json"
     state = _load_guard_state(agency / state_file) if agency is not None else {}
     step_key = _step_marker_key(latest)
 
-    cold_halt = _check_cold_resume(latest, tokens, step_key, agency, state_file, state)
-    if cold_halt is not None:
-        return cold_halt
+    if tokens >= ctx_halt:
+        return _handle_ctx_halt(tokens, ctx_halt, agency, state_file, state)
 
     warnings: list[str] = []
+    cold_halt, cold_warn = _check_cold_resume(latest, tokens, step_key, agency, state_file, state)
+    if cold_halt is not None:
+        return cold_halt
+    if cold_warn:
+        warnings.append(cold_warn)
+
     switch_halt, switch_warn = _check_model_switch(data, latest, tokens, step_key, agency, state_file, state)
     if switch_halt is not None:
         return switch_halt
