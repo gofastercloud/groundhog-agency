@@ -334,6 +334,17 @@ def test_pretool_command_detects_antigravity_worktree_as_subagent(tmp_path: Path
         "git status",
         "git status --short",
         "agent-git status",
+        "ruff check .",
+        "uv run ruff check .",
+        "pyright",
+        "uv run pyright src/",
+        "ty check",
+        "uv run ty check",
+        "npm test",
+        "git log -n 20 --oneline",
+        "git show HEAD",
+        "agent-git log -n 10",
+        "agent-git show HEAD --stat",
     ],
 )
 def test_pretool_command_wraps_verbose_commands_via_overwrite(repo: Path, cmd: str) -> None:
@@ -358,11 +369,14 @@ def test_pretool_command_wraps_verbose_commands_via_overwrite(repo: Path, cmd: s
     ("cmd", "agent_type"),
     [
         ("echo hello", "implementer"),
-        ("ruff check .", "implementer"),
+        ("ls -la", "implementer"),
         ("agency-trim -- pytest -q", "implementer"),
         ("python3 -I .agents/trim.py -- pytest -q", None),
         ("git diff | head -n 5", "implementer"),
         ("pytest -q && echo ok", "implementer"),
+        ("ruff check . | head -n 10", "implementer"),
+        ("git log > /tmp/log.txt", "implementer"),
+        ("npm test && echo done", "implementer"),
     ],
 )
 def test_pretool_command_does_not_wrap_non_verbose_or_chained_commands(

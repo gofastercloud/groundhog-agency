@@ -62,6 +62,9 @@ _MAX_RUFF_CHARS = 1500
 
 _SHELL_OPERATORS = frozenset({";", "|", "||", "&", "&&", ">", ">>", "<", "<<", "(", ")"})
 _GIT_VAL_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"})
+_TRIM_BARE_COMMANDS = frozenset({"ruff", "pyright", "ty"})
+_TRIM_UV_RUN_COMMANDS = frozenset({"pytest", "ruff", "pyright", "ty"})
+_TRIM_GIT_SUBCOMMANDS = frozenset({"diff", "status", "log", "show"})
 _WORKTREE_MARKER_RE = re.compile(
     r"(?:^|/)(?:\.gemini/antigravity/worktrees|\.claude/worktrees|\.worktrees)(?:/|$)|(?:^|/)subagent-"
 )
@@ -269,13 +272,22 @@ def _should_wrap_trim(cmd: str) -> bool:
     head = Path(tokens[0]).name
     if head == "pytest" or head.startswith("pytest-"):
         return True
-    if head == "uv" and tokens[1:3] == ["run", "pytest"]:
+    if head in _TRIM_BARE_COMMANDS:
+        return True
+    if (
+        head == "uv"
+        and len(tokens) >= 3
+        and tokens[1] == "run"
+        and Path(tokens[2]).name in _TRIM_UV_RUN_COMMANDS
+    ):
         return True
     if head.startswith("python") and tokens[1:3] == ["-m", "pytest"]:
         return True
     if head == "make" and "verify" in tokens[1:]:
         return True
-    return _git_subcommand(tokens) in {"diff", "status"}
+    if head == "npm" and len(tokens) >= 2 and tokens[1] == "test":
+        return True
+    return _git_subcommand(tokens) in _TRIM_GIT_SUBCOMMANDS
 
 
 def _trim_script_ref(project: Path) -> str:

@@ -391,3 +391,83 @@ def test_cli_subprocess_invocation_and_error_exit_codes() -> None:
         check=False,
     )
     assert no_cmd.returncode == 2
+
+
+def test_diagnostic_lines_preserved_and_capped_for_ruff_pyright_ty_and_npm_test() -> None:
+    trim = _load_trim()
+    noise = "\n".join(f"checking module {i:04d} " + ("." * 60) for i in range(120))
+    half = len(noise) // 2
+
+    ruff_raw = (
+        f"{noise[:half]}\n"
+        "src/app.py:12:5: F401 [*] `os` imported but unused\n"
+        "E501 Line too long (125 > 100)\n"
+        " --> src/app.py:44:101\n"
+        f"{noise[half:]}\n"
+        "Found 2 errors.\n"
+    )
+    ruff_out = trim.compress_output(ruff_raw, ["ruff", "check", "."], returncode=1)
+    assert len(ruff_out) <= 4000
+    assert "src/app.py:12:5: F401" in ruff_out
+    assert "E501 Line too long" in ruff_out
+    assert "--> src/app.py:44:101" in ruff_out
+    assert "Found 2 errors." in ruff_out
+
+    pyright_raw = (
+        f"{noise[:half]}\n"
+        '  src/app.py:42:10 - error: Argument of type "str" cannot be assigned '
+        'to parameter "x" (reportArgumentType)\n'
+        f"{noise[half:]}\n"
+        "1 error, 0 warnings, 0 informations\n"
+    )
+    pyright_out = trim.compress_output(pyright_raw, ["pyright"], returncode=1)
+    assert len(pyright_out) <= 4000
+    assert "src/app.py:42:10 - error:" in pyright_out
+    assert "1 error, 0 warnings" in pyright_out
+
+    ty_raw = (
+        f"{noise[:half]}\n"
+        "error[invalid-assignment]: Object of type `str` is not assignable to `int`\n"
+        " --> src/app.py:19:5\n"
+        f"{noise[half:]}\n"
+        "Found 1 diagnostic\n"
+    )
+    ty_out = trim.compress_output(ty_raw, ["ty", "check"], returncode=1)
+    assert len(ty_out) <= 4000
+    assert "error[invalid-assignment]:" in ty_out
+    assert "--> src/app.py:19:5" in ty_out
+    assert "Found 1 diagnostic" in ty_out
+
+    npm_raw = (
+        f"{noise[:half]}\n"
+        "FAIL src/widget.test.ts\n"
+        "  ● Widget > renders label\n"
+        "    AssertionError: expected 'foo' to equal 'bar'\n"
+        f"{noise[half:]}\n"
+        "Tests:       1 failed, 14 passed, 15 total\n"
+        "npm ERR! Test failed.\n"
+    )
+    npm_out = trim.compress_output(npm_raw, ["npm", "test"], returncode=1)
+    assert len(npm_out) <= 4000
+    assert "FAIL src/widget.test.ts" in npm_out
+    assert "● Widget > renders label" in npm_out
+    assert "AssertionError:" in npm_out
+    assert "Tests:       1 failed" in npm_out
+    assert "npm ERR! Test failed." in npm_out
+
+
+def test_many_diagnostic_lines_still_capped_at_4000_chars() -> None:
+    trim = _load_trim()
+    many_diags = (
+        "\n".join(
+            f"src/mod_{i:03d}.py:{i + 1}:1: F401 `unused_{i:03d}` imported but unused in module"
+            for i in range(150)
+        )
+        + "\nFound 150 errors.\n"
+    )
+    assert len(many_diags) > 8000
+
+    out = trim.compress_output(many_diags, ["uv", "run", "ruff", "check", "."], returncode=1)
+    assert len(out) <= 4000
+    assert "src/mod_000.py:1:1: F401" in out
+    assert "Found 150 errors." in out
