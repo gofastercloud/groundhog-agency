@@ -1081,6 +1081,7 @@ def _git_cmd(
     *,
     git_bin: str = "git",
     timeout: int = 15,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [git_bin, *args],
@@ -1089,6 +1090,7 @@ def _git_cmd(
         text=True,
         timeout=timeout,
         check=False,
+        env=env,
     )
 
 
@@ -1221,10 +1223,162 @@ def _detect_migration_default_branch(
     return detect_default_branch(target, git_bin=git_bin)
 
 
+def _list_local_branches(target: Path, *, git_bin: str = "git") -> dict[str, tuple[str, str]]:
+    """Return ``{branch: (head_oid, upstream_track)}`` for all local branches."""
+    git_env = os.environ.copy()
+    git_env.pop("LC_ALL", None)
+    git_env["LC_MESSAGES"] = "C"
+    proc = _git_cmd(
+        target,
+        ["for-each-ref", "--format=%(refname:short)%09%(objectname)%09%(upstream:track)", "refs/heads"],
+        git_bin=git_bin,
+        env=git_env,
+    )
+    if proc.returncode != 0:
+        return {}
+    branches: dict[str, tuple[str, str]] = {}
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.rstrip("\r\n")
+        if not line.strip():
+            continue
+        parts = line.split("\t", 2)
+        branch = parts[0].strip()
+        if not branch:
+            continue
+        oid = parts[1].strip() if len(parts) > 1 else ""
+        track = parts[2].strip() if len(parts) > 2 else ""
+        branches[branch] = (oid, track)
+    return branches
+
+
+def _is_track_gone(track: str) -> bool:
+    return track == "[gone]" or track.endswith(": gone]")
+
+
+def _merged_pr_heads(target: Path, repo_slug: str) -> dict[str, set[str]]:
+    """Return ``{headRefName: {headRefOid, ...}}`` for merged PRs via agent-gh/gh."""
+    gh_bin = shutil.which("agent-gh") or shutil.which("gh")
+    if gh_bin is None:
+        return {}
+    try:
+        proc = subprocess.run(
+            [
+                gh_bin,
+                "pr",
+                "list",
+                "--repo",
+                repo_slug,
+                "--state",
+                "merged",
+                "--limit",
+                "200",
+                "--json",
+                "headRefName,headRefOid",
+            ],
+            cwd=target,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if proc.returncode != 0:
+        return {}
+    try:
+        parsed = json.loads(proc.stdout)
+    except ValueError:
+        return {}
+    if not isinstance(parsed, list):
+        return {}
+    heads: dict[str, set[str]] = {}
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("headRefName") or "").strip()
+        if not name:
+            continue
+        oid = str(item.get("headRefOid") or "").strip()
+        heads.setdefault(name, set()).add(oid)
+    return heads
+
+
+def _is_merged_via_pr(branch: str, oid: str, merged_prs: dict[str, set[str]]) -> bool:
+    pr_oids = merged_prs.get(branch)
+    if not pr_oids:
+        return False
+    return "" in pr_oids or (bool(oid) and oid in pr_oids)
+
+
+def _prune_agency_branches(
+    target: Path,
+    branch_info: dict[str, tuple[str, str]],
+    default_branch: str,
+    protected: set[str],
+    *,
+    dry: bool,
+    offline: bool,
+    repo_slug: str | None,
+    git_bin: str,
+    res: MigrationResult,
+) -> None:
+    has_default = default_branch in branch_info
+    if not has_default:
+        res.notes.append(
+            f"Default branch {default_branch!r} not found locally; preserving all agency branches."
+        )
+
+    candidates: list[str] = []
+    for branch in sorted(branch_info):
+        if branch in protected or not branch.startswith(_AGENCY_BRANCH_PREFIXES):
+            continue
+        if not has_default:
+            res.branches_preserved.append(branch)
+            continue
+        candidates.append(branch)
+
+    merged_branches: set[str] = set()
+    unresolved: list[tuple[str, str]] = []
+    for branch in candidates:
+        oid, track = branch_info[branch]
+        if _is_track_gone(track):
+            merged_branches.add(branch)
+            continue
+        merged_proc = _git_cmd(
+            target,
+            ["merge-base", "--is-ancestor", f"refs/heads/{branch}", f"refs/heads/{default_branch}"],
+            git_bin=git_bin,
+        )
+        if merged_proc.returncode == 0:
+            merged_branches.add(branch)
+        else:
+            unresolved.append((branch, oid))
+
+    if unresolved and not offline and repo_slug:
+        merged_prs = _merged_pr_heads(target, repo_slug)
+        for branch, oid in unresolved:
+            if _is_merged_via_pr(branch, oid, merged_prs):
+                merged_branches.add(branch)
+
+    for branch in candidates:
+        if branch not in merged_branches:
+            res.branches_preserved.append(branch)
+            continue
+        if not dry:
+            del_proc = _git_cmd(target, ["branch", "-D", branch], git_bin=git_bin)
+            if del_proc.returncode != 0:
+                detail = (del_proc.stderr or del_proc.stdout).strip()
+                res.notes.append(f"Failed to delete branch {branch}: {detail}")
+                res.branches_preserved.append(branch)
+                continue
+        res.branches_deleted.append(branch)
+
+
 def migrate_workspaces(
     target: Path,
     *,
     dry: bool = False,
+    offline: bool = False,
     antigravity_worktrees_root: Path | None = None,
     agency_dir: Path | None = None,
     repo_slug: str | None = None,
@@ -1268,16 +1422,8 @@ def migrate_workspaces(
     else:
         res.worktrees_pruned = bool(res.worktrees_removed)
 
-    branches_proc = _git_cmd(
-        resolved_target,
-        ["for-each-ref", "--format=%(refname:short)", "refs/heads"],
-        git_bin=git_bin,
-    )
-    local_branches = (
-        sorted(line.strip() for line in branches_proc.stdout.splitlines() if line.strip())
-        if branches_proc.returncode == 0
-        else []
-    )
+    branch_info = _list_local_branches(resolved_target, git_bin=git_bin)
+    local_branches = sorted(branch_info)
     default_branch = _detect_migration_default_branch(resolved_target, local_branches, git_bin=git_bin)
     res.default_branch = default_branch
 
@@ -1288,36 +1434,20 @@ def migrate_workspaces(
     if current_branch:
         protected.add(current_branch)
 
-    has_default = default_branch in local_branches
-    if not has_default:
-        res.notes.append(
-            f"Default branch {default_branch!r} not found locally; preserving all agency branches."
-        )
-
-    for branch in local_branches:
-        if branch in protected:
-            continue
-        if not branch.startswith(_AGENCY_BRANCH_PREFIXES):
-            continue
-        if not has_default:
-            res.branches_preserved.append(branch)
-            continue
-        merged_proc = _git_cmd(
-            resolved_target,
-            ["merge-base", "--is-ancestor", f"refs/heads/{branch}", f"refs/heads/{default_branch}"],
-            git_bin=git_bin,
-        )
-        if merged_proc.returncode == 0:
-            if not dry:
-                del_proc = _git_cmd(resolved_target, ["branch", "-D", branch], git_bin=git_bin)
-                if del_proc.returncode != 0:
-                    detail = (del_proc.stderr or del_proc.stdout).strip()
-                    res.notes.append(f"Failed to delete branch {branch}: {detail}")
-                    res.branches_preserved.append(branch)
-                    continue
-            res.branches_deleted.append(branch)
-        else:
-            res.branches_preserved.append(branch)
+    effective_slug = (
+        repo_slug if repo_slug is not None else (None if offline else detect_github_repo(resolved_target))
+    )
+    _prune_agency_branches(
+        resolved_target,
+        branch_info,
+        default_branch,
+        protected,
+        dry=dry,
+        offline=offline,
+        repo_slug=effective_slug,
+        git_bin=git_bin,
+        res=res,
+    )
 
     git_dir = resolved_target / ".git"
     if git_dir.is_dir():
@@ -1457,6 +1587,7 @@ def main(argv: list[str] | None = None) -> int:
             mres = migrate_workspaces(
                 target,
                 dry=a.dry_run,
+                offline=a.offline,
                 repo_slug=slug,
                 repo_policy=policy,
             )

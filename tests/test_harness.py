@@ -2092,3 +2092,185 @@ def test_migrate_workspaces_prunes_deleted_worktree_and_refuses_symlinked_exclud
             agency_dir=agency_dir,
         )
     assert outside.read_text(encoding="utf-8") == "keep\n"
+
+
+def test_migrate_workspaces_prunes_squash_merged_gone_branches_and_preserves_unmerged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bare_remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_remote)], check=True, capture_output=True)
+
+    repo = _init_git_repo(tmp_path / "repo")
+    _git_out(repo, "remote", "add", "origin", str(bare_remote))
+    _git_out(repo, "push", "-u", "origin", "main")
+
+    agy_root = tmp_path / "agy-worktrees"
+    agency_dir = tmp_path / "agency-home"
+
+    # Squash-merged agency branches whose remote tracking branch is deleted ([gone]).
+    gone_branches = (
+        ("agent/implementer/squash-1", "s1.txt"),
+        ("workflow-self-squash2", "s2.txt"),
+        ("subagent-squash3", "s3.txt"),
+    )
+    for branch, filename in gone_branches:
+        _git_out(repo, "checkout", "-b", branch, "main")
+        (repo / filename).write_text("squash feature\n", encoding="utf-8")
+        _git_out(repo, "add", filename)
+        _git_out(repo, "commit", "-m", f"feat: {branch}")
+        _git_out(repo, "push", "-u", "origin", branch)
+        _git_out(repo, "checkout", "main")
+        _git_out(repo, "merge", "--squash", branch)
+        _git_out(repo, "commit", "-m", f"squash {branch}")
+        _git_out(repo, "push", "origin", f":{branch}")
+
+    # Non-agency branch with a [gone] upstream must never be deleted.
+    _git_out(repo, "checkout", "-b", "feat/human-gone", "main")
+    (repo / "human.txt").write_text("human work\n", encoding="utf-8")
+    _git_out(repo, "add", "human.txt")
+    _git_out(repo, "commit", "-m", "human wip")
+    _git_out(repo, "push", "-u", "origin", "feat/human-gone")
+    _git_out(repo, "checkout", "main")
+    _git_out(repo, "push", "origin", ":feat/human-gone")
+
+    # Truly unmerged agency branches: one local-only, one whose remote still exists.
+    _git_out(repo, "checkout", "-b", "agent/implementer/local-wip", "main")
+    (repo / "local-wip.txt").write_text("wip\n", encoding="utf-8")
+    _git_out(repo, "add", "local-wip.txt")
+    _git_out(repo, "commit", "-m", "local wip")
+
+    _git_out(repo, "checkout", "-b", "agent/implementer/open-pr", "main")
+    (repo / "open-pr.txt").write_text("open\n", encoding="utf-8")
+    _git_out(repo, "add", "open-pr.txt")
+    _git_out(repo, "commit", "-m", "open pr")
+    _git_out(repo, "push", "-u", "origin", "agent/implementer/open-pr")
+
+    _git_out(repo, "checkout", "main")
+    _git_out(repo, "fetch", "--prune")
+
+    monkeypatch.setenv("AGENCY_HOME", str(agency_dir))
+    monkeypatch.setattr(installer, "DEFAULT_ANTIGRAVITY_WORKTREES_DIR", agy_root)
+
+    # Dry-run previews deleting [gone] agency branches while preserving unmerged & human branches.
+    rc_dry = installer.main(["--migrate-workspaces", "--dry-run", str(repo)])
+    assert rc_dry == 0
+    dry_out = capsys.readouterr().out
+    for branch, _ in gone_branches:
+        assert f"would delete branch: {branch}" in dry_out
+    assert "preserved unmerged branch: agent/implementer/local-wip" in dry_out
+    assert "preserved unmerged branch: agent/implementer/open-pr" in dry_out
+    assert "feat/human-gone" not in dry_out
+    for branch, _ in gone_branches:
+        assert branch in _local_branches(repo)
+
+    # Live run deletes [gone] squash-merged agency branches and preserves unmerged & human branches.
+    rc_live = installer.main(["--migrate-workspaces", str(repo)])
+    assert rc_live == 0
+    live_out = capsys.readouterr().out
+    for branch, _ in gone_branches:
+        assert f"deleted branch: {branch}" in live_out
+    assert "preserved unmerged branch: agent/implementer/local-wip" in live_out
+    assert "preserved unmerged branch: agent/implementer/open-pr" in live_out
+    assert "feat/human-gone" not in live_out
+
+    remaining = _local_branches(repo)
+    for branch, _ in gone_branches:
+        assert branch not in remaining
+    assert {
+        "main",
+        "feat/human-gone",
+        "agent/implementer/local-wip",
+        "agent/implementer/open-pr",
+    } == remaining
+
+    # Idempotent repeat run preserves remaining unmerged branches and deletes nothing else.
+    res_repeat = installer.migrate_workspaces(
+        repo,
+        dry=False,
+        antigravity_worktrees_root=agy_root,
+        agency_dir=agency_dir,
+    )
+    assert res_repeat.branches_deleted == []
+    assert res_repeat.branches_preserved == [
+        "agent/implementer/local-wip",
+        "agent/implementer/open-pr",
+    ]
+
+
+def test_migrate_workspaces_detects_merged_prs_unless_offline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _init_git_repo(tmp_path / "repo")
+    _git_out(repo, "remote", "add", "origin", "https://github.com/org/repo.git")
+    agy_root = tmp_path / "agy-worktrees"
+    agency_dir = tmp_path / "agency-home"
+
+    # Branch matching a merged PR head SHA (even without [gone] upstream).
+    _git_out(repo, "checkout", "-b", "agent/implementer/pr-merged", "main")
+    (repo / "pr1.txt").write_text("merged via pr\n", encoding="utf-8")
+    _git_out(repo, "add", "pr1.txt")
+    _git_out(repo, "commit", "-m", "pr merged")
+    pr_merged_sha = _git_out(repo, "rev-parse", "HEAD")
+
+    # Branch with same name as an older merged PR, but with newer local commits (SHA mismatch -> keep).
+    _git_out(repo, "checkout", "-b", "agent/implementer/pr-reused", "main")
+    (repo / "pr2.txt").write_text("reused branch\n", encoding="utf-8")
+    _git_out(repo, "add", "pr2.txt")
+    _git_out(repo, "commit", "-m", "new work on reused name")
+
+    # Truly unmerged branch with no merged PR.
+    _git_out(repo, "checkout", "-b", "agent/implementer/unmerged-no-pr", "main")
+    (repo / "pr3.txt").write_text("no pr\n", encoding="utf-8")
+    _git_out(repo, "add", "pr3.txt")
+    _git_out(repo, "commit", "-m", "no pr")
+    _git_out(repo, "checkout", "main")
+
+    gh_calls: list[list[str]] = []
+    real_which = installer.shutil.which
+    real_run = installer.subprocess.run
+
+    def fake_which(name: str) -> str | None:
+        return "/usr/local/bin/agent-gh" if name == "agent-gh" else real_which(name)
+
+    def fake_run(cmd: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "/usr/local/bin/agent-gh":
+            gh_calls.append(cmd)
+            payload = json.dumps(
+                [
+                    {"headRefName": "agent/implementer/pr-merged", "headRefOid": pr_merged_sha},
+                    {"headRefName": "agent/implementer/pr-reused", "headRefOid": "0" * 40},
+                ]
+            )
+            return subprocess.CompletedProcess(cmd, 0, payload, "")
+        return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setenv("AGENCY_HOME", str(agency_dir))
+    monkeypatch.setattr(installer, "DEFAULT_ANTIGRAVITY_WORKTREES_DIR", agy_root)
+    monkeypatch.setattr(installer.shutil, "which", fake_which)
+    monkeypatch.setattr(installer.subprocess, "run", fake_run)
+
+    # Offline skips PR lookup and preserves pr-merged since it has no [gone] upstream.
+    rc_off = installer.main(["--migrate-workspaces", "--dry-run", "--offline", str(repo)])
+    assert rc_off == 0
+    off_out = capsys.readouterr().out
+    assert gh_calls == []
+    assert "preserved unmerged branch: agent/implementer/pr-merged" in off_out
+
+    # Online queries merged PRs: pr-merged is pruned, while pr-reused (SHA mismatch) & unmerged-no-pr stay.
+    rc_live = installer.main(["--migrate-workspaces", str(repo)])
+    assert rc_live == 0
+    live_out = capsys.readouterr().out
+    assert len(gh_calls) == 1
+    assert "--state" in gh_calls[0] and "merged" in gh_calls[0]
+    assert "deleted branch: agent/implementer/pr-merged" in live_out
+    assert "preserved unmerged branch: agent/implementer/pr-reused" in live_out
+    assert "preserved unmerged branch: agent/implementer/unmerged-no-pr" in live_out
+    assert {
+        "main",
+        "agent/implementer/pr-reused",
+        "agent/implementer/unmerged-no-pr",
+    } == _local_branches(repo)
