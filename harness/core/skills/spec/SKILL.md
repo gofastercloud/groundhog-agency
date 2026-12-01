@@ -19,7 +19,7 @@ Turn `$ARGUMENTS` into tickets an `implementer` can finish in one fresh session.
 3. **Tickets.** Slice into vertical slices: each one is a demonstrable behaviour that touches every layer it needs. One issue per slice, using `.github/ISSUE_TEMPLATE/ticket.md`:
    - acceptance criteria, testable;
    - the verify command;
-   - the files it is expected to touch;
+   - the files it is expected to touch (including expected test files);
    - `Blocked by #n` lines;
    - a size of S or M. Anything bigger is two tickets. "Phase 1 of 3" means the slice is too big.
    - for any UI, styling, HTML/CSS/JS front-end, or rendered media ticket, tag the ticket body with a `frontend-design` note (`.agents/skills/frontend-design/SKILL.md` / `.claude/skills/frontend-design/SKILL.md`, using the "UI / frontend-design" section) and include rendered desktop + mobile screenshot checks in the acceptance criteria.
