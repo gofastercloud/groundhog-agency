@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import UTC
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -556,3 +557,489 @@ def test_cli_isolated_mode_and_fail_closed_on_bad_json(repo: Path) -> None:
     )
     assert inv_proc.returncode == 0
     assert json.loads(inv_proc.stdout) == {"decision": "allow"}
+
+
+# ------------------------------------------------------------------ PreInvocation: transcript guards
+
+
+def _write_transcript(path: Path, entries: list[dict[str, Any] | str]) -> Path:
+    lines = [e if isinstance(e, str) else json.dumps(e) for e in entries]
+    path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return path
+
+
+def _iso_ago(now: float, seconds_ago: float) -> str:
+    from datetime import datetime
+
+    return datetime.fromtimestamp(now - seconds_ago, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_read_latest_planner_response_parses_latest_and_fails_open(tmp_path: Path) -> None:
+    agy = _load()
+
+    assert agy.read_latest_planner_response(None) == {}
+    assert agy.read_latest_planner_response("") == {}
+    assert agy.read_latest_planner_response(tmp_path / "missing.jsonl") == {}
+    assert agy.read_latest_planner_response(tmp_path) == {}
+
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    assert agy.read_latest_planner_response(empty) == {}
+
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text('{corrupt\n[1,2,3]\n{"type":"GENERIC"}\n', encoding="utf-8")
+    assert agy.read_latest_planner_response(bad) == {}
+
+    tr = _write_transcript(
+        tmp_path / "transcript.jsonl",
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-01T08:00:00Z",
+                "model": "gemini-4-hydrogen-medium",
+                "input_tokens": 1000,
+                "cache_read_tokens": 2000,
+            },
+            {
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-01T08:01:00Z",
+                "model": "gemini-4-hydrogen-high",
+                "input_tokens": 2500,
+                "cache_read_tokens": 90000,
+            },
+            {"step_index": 5, "type": "GENERIC", "content": "tool output"},
+            "{partial trailing line",
+        ],
+    )
+    info = agy.read_latest_planner_response(tr)
+    assert info["tokens"] == 92500
+    assert info["input_tokens"] == 2500
+    assert info["cache_read_tokens"] == 90000
+    assert info["created_at"] == "2026-12-01T08:01:00Z"
+    assert info["model"] == "gemini-4-hydrogen-high"
+    assert info["step_index"] == 4
+
+
+def test_read_latest_planner_response_tail_window_and_null_tokens(tmp_path: Path) -> None:
+    agy = _load()
+    padding = "x" * 600
+    tr = _write_transcript(
+        tmp_path / "big.jsonl",
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-01T08:00:00Z",
+                "model": "old-model",
+                "input_tokens": 999,
+                "cache_read_tokens": 999,
+            },
+            {"step_index": 2, "type": "GENERIC", "content": padding},
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "not-a-timestamp",
+                "model": "new-model",
+                "input_tokens": None,
+                "cache_read_tokens": True,
+            },
+        ],
+    )
+    info = agy.read_latest_planner_response(tr, max_bytes=400)
+    assert info["step_index"] == 3
+    assert info["model"] == "new-model"
+    assert info["tokens"] == 0
+    assert info["created_ts"] == 0.0
+
+
+def test_preinvocation_context_ceiling_warns_once_and_hard_halts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agy = _load()
+    now = 1_800_000_000.0
+    monkeypatch.setattr(agy.time, "time", lambda: now)
+
+    tr = _write_transcript(
+        tmp_path / "tr.jsonl",
+        [
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 10),
+                "model": "gemini-4-hydrogen-medium",
+                "input_tokens": 5_000,
+                "cache_read_tokens": 114_999,
+            }
+        ],
+    )
+    payload = {
+        "hookEventName": "PreInvocation",
+        "cwd": str(tmp_path),
+        "conversationId": "conv-ctx",
+        "transcriptPath": str(tr),
+        "modelName": "gemini-4-hydrogen-medium",
+    }
+    assert agy.handle_preinvocation(payload) == {"decision": "allow"}
+
+    # Cross 120_000 -> warn once via injected systemMessage advising /handoff.
+    _write_transcript(
+        tr,
+        [
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 10),
+                "model": "gemini-4-hydrogen-medium",
+                "input_tokens": 5_000,
+                "cache_read_tokens": 115_000,
+            }
+        ],
+    )
+    warn = agy.handle_preinvocation(payload)
+    assert warn.get("terminationBehavior", "") == ""
+    steps = warn.get("injectSteps")
+    assert isinstance(steps, list) and len(steps) == 1
+    sys_msg = steps[0]["systemMessage"]["systemMessage"]
+    assert "/handoff" in sys_msg
+
+    # Second call in same conversation does not re-warn.
+    assert agy.handle_preinvocation(payload) == {"decision": "allow"}
+
+    # Different conversation still gets warned once.
+    other_warn = agy.handle_preinvocation(payload | {"conversationId": "conv-ctx-2"})
+    assert "/handoff" in other_warn["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    # Cross 180_000 -> hard-halt every time via terminationBehavior: terminate + errorMessage.
+    _write_transcript(
+        tr,
+        [
+            {
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 10),
+                "model": "gemini-4-hydrogen-medium",
+                "input_tokens": 10_000,
+                "cache_read_tokens": 170_000,
+            }
+        ],
+    )
+    for _ in range(2):
+        halt = agy.handle_preinvocation(payload)
+        assert halt.get("terminationBehavior") == "terminate"
+        err_msg = halt["injectSteps"][0]["errorMessage"]["userMessage"]
+        assert "/handoff" in err_msg and "STATUS.md" in err_msg
+
+
+def test_preinvocation_context_ceiling_env_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agy = _load()
+    now = 1_800_000_000.0
+    monkeypatch.setattr(agy.time, "time", lambda: now)
+    monkeypatch.setenv("AGENCY_CTX_WARN_TOKENS", "1000")
+    monkeypatch.setenv("AGENCY_CTX_HALT_TOKENS", "2000")
+
+    tr = _write_transcript(
+        tmp_path / "tr.jsonl",
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 5),
+                "model": "m",
+                "input_tokens": 400,
+                "cache_read_tokens": 600,
+            }
+        ],
+    )
+    payload = {"cwd": str(tmp_path), "conversationId": "env-ctx", "transcriptPath": str(tr)}
+    warn = agy.handle_preinvocation(payload)
+    assert "/handoff" in warn["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    _write_transcript(
+        tr,
+        [
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 5),
+                "model": "m",
+                "input_tokens": 1000,
+                "cache_read_tokens": 1000,
+            }
+        ],
+    )
+    halt = agy.handle_preinvocation(payload)
+    assert halt["terminationBehavior"] == "terminate"
+
+
+def test_preinvocation_cold_resume_terminates_once_per_step_and_allows_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agy = _load()
+    now = 1_800_000_000.0
+    monkeypatch.setattr(agy.time, "time", lambda: now)
+
+    tr = _write_transcript(
+        tmp_path / "tr.jsonl",
+        [
+            {
+                "step_index": 10,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 301),
+                "model": "gemini-4-hydrogen-medium",
+                "input_tokens": 1_000,
+                "cache_read_tokens": 80_000,
+            }
+        ],
+    )
+    payload = {
+        "hookEventName": "PreInvocation",
+        "cwd": str(tmp_path),
+        "conversationId": "conv-idle",
+        "transcriptPath": str(tr),
+        "modelName": "gemini-4-hydrogen-medium",
+    }
+
+    first = agy.handle_preinvocation(payload)
+    assert first.get("terminationBehavior") == "terminate"
+    err = first["injectSteps"][0]["errorMessage"]["userMessage"]
+    assert "STATUS.md" in err
+
+    # Immediate retry on same (conversationId, step_index) proceeds without looping.
+    assert agy.handle_preinvocation(payload) == {"decision": "allow"}
+
+    # Next step_index going idle again triggers once more.
+    _write_transcript(
+        tr,
+        [
+            {
+                "step_index": 12,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 350),
+                "model": "gemini-4-hydrogen-medium",
+                "input_tokens": 1_000,
+                "cache_read_tokens": 85_000,
+            }
+        ],
+    )
+    second = agy.handle_preinvocation(payload)
+    assert second.get("terminationBehavior") == "terminate"
+    assert agy.handle_preinvocation(payload) == {"decision": "allow"}
+
+
+def test_preinvocation_cold_resume_thresholds_and_env_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agy = _load()
+    now = 1_800_000_000.0
+    monkeypatch.setattr(agy.time, "time", lambda: now)
+
+    # Under default thresholds (elapsed == 300 or tokens == 80_000) -> allow.
+    tr = _write_transcript(
+        tmp_path / "tr.jsonl",
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 300),
+                "model": "m",
+                "input_tokens": 5_000,
+                "cache_read_tokens": 76_000,
+            }
+        ],
+    )
+    payload = {"cwd": str(tmp_path), "conversationId": "c-idle-edge", "transcriptPath": str(tr)}
+    assert agy.handle_preinvocation(payload) == {"decision": "allow"}
+
+    # Env override lowers thresholds.
+    monkeypatch.setenv("AGENCY_IDLE_RESET_SECS", "10")
+    monkeypatch.setenv("AGENCY_IDLE_CTX_TOKENS", "500")
+    res = agy.handle_preinvocation(payload)
+    assert res.get("terminationBehavior") == "terminate"
+
+
+def test_preinvocation_model_switch_terminate_and_warn_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agy = _load()
+    now = 1_800_000_000.0
+    monkeypatch.setattr(agy.time, "time", lambda: now)
+
+    tr = _write_transcript(
+        tmp_path / "tr.jsonl",
+        [
+            {
+                "step_index": 7,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 15),
+                "model": "gemini-4-hydrogen-high",
+                "input_tokens": 1_000,
+                "cache_read_tokens": 50_000,
+            }
+        ],
+    )
+    base = {
+        "hookEventName": "PreInvocation",
+        "cwd": str(tmp_path),
+        "conversationId": "conv-switch",
+        "transcriptPath": str(tr),
+    }
+
+    # Ignored when modelName is empty or "auto", or matches prev model.
+    assert agy.handle_preinvocation(base | {"modelName": ""}) == {"decision": "allow"}
+    assert agy.handle_preinvocation(base | {"modelName": "auto"}) == {"decision": "allow"}
+    assert agy.handle_preinvocation(base | {"modelName": "gemini-4-hydrogen-high"}) == {"decision": "allow"}
+
+    # Default mode terminates once on switch above 50_000 tokens, then retry proceeds.
+    switched = base | {"modelName": "claude-sonnet-5-5"}
+    halt = agy.handle_preinvocation(switched)
+    assert halt.get("terminationBehavior") == "terminate"
+    err = halt["injectSteps"][0]["errorMessage"]["userMessage"]
+    assert "pinned" in err.lower()
+    assert agy.handle_preinvocation(switched) == {"decision": "allow"}
+
+    # Warn mode injects systemMessage instead of terminating.
+    monkeypatch.setenv("AGENCY_MODEL_SWITCH_MODE", "warn")
+    monkeypatch.setenv("AGENCY_MODEL_SWITCH_CTX_TOKENS", "1000")
+    _write_transcript(
+        tr,
+        [
+            {
+                "step_index": 8,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 15),
+                "model": "claude-sonnet-5-5",
+                "input_tokens": 500,
+                "cache_read_tokens": 600,
+            }
+        ],
+    )
+    warn = agy.handle_preinvocation(base | {"modelName": "gemini-4-hydrogen-medium"})
+    assert warn.get("terminationBehavior", "") == ""
+    msg = warn["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "pinned" in msg.lower()
+
+
+def test_preinvocation_cold_resume_does_not_swallow_ctx_warning_on_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agy = _load()
+    now = 1_800_000_000.0
+    monkeypatch.setattr(agy.time, "time", lambda: now)
+
+    tr = _write_transcript(
+        tmp_path / "tr.jsonl",
+        [
+            {
+                "step_index": 20,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 400),
+                "model": "gemini-4-hydrogen-medium",
+                "input_tokens": 5_000,
+                "cache_read_tokens": 125_000,
+            }
+        ],
+    )
+    payload = {
+        "cwd": str(tmp_path),
+        "conversationId": "conv-both",
+        "transcriptPath": str(tr),
+        "modelName": "gemini-4-hydrogen-medium",
+    }
+    first = agy.handle_preinvocation(payload)
+    assert first.get("terminationBehavior") == "terminate"
+    assert "STATUS.md" in first["injectSteps"][0]["errorMessage"]["userMessage"]
+
+    # Immediate retry bypasses cold-resume and still surfaces the 120k /handoff warning once.
+    retry = agy.handle_preinvocation(payload)
+    assert retry.get("terminationBehavior", "") == ""
+    assert "/handoff" in retry["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert agy.handle_preinvocation(payload) == {"decision": "allow"}
+
+
+def test_preinvocation_guard_edge_cases_and_cli_fail_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agy = _load()
+    now = 1_800_000_000.0
+    monkeypatch.setattr(agy.time, "time", lambda: now)
+
+    # Bad created_at fails open for cold-resume; tokens == 50_000 fails open for model switch.
+    tr = _write_transcript(
+        tmp_path / "edge.jsonl",
+        [
+            {
+                "type": "PLANNER_RESPONSE",
+                "created_at": "bad-date",
+                "model": "gemini-4-hydrogen-high",
+                "input_tokens": 10_000,
+                "cache_read_tokens": 40_000,
+            }
+        ],
+    )
+    payload = {
+        "cwd": str(tmp_path),
+        "conversationId": "conv-edge",
+        "transcriptPath": str(tr),
+        "modelName": "claude-sonnet-5-5",
+    }
+    assert agy.handle_preinvocation(payload) == {"decision": "allow"}
+
+    # Combined warnings: >=120k + model switch in warn mode emits both systemMessages.
+    monkeypatch.setenv("AGENCY_MODEL_SWITCH_MODE", "warn")
+    _write_transcript(
+        tr,
+        [
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 10),
+                "model": "gemini-4-hydrogen-high",
+                "input_tokens": 5_000,
+                "cache_read_tokens": 115_000,
+            }
+        ],
+    )
+    combined = agy.handle_preinvocation(payload)
+    assert len(combined["injectSteps"]) == 2
+    joined = " ".join(s["systemMessage"]["systemMessage"] for s in combined["injectSteps"])
+    assert "pinned" in joined.lower() and "/handoff" in joined
+
+    # CLI isolated mode: bad JSON fails open ({}), >=180k transcript halts via terminationBehavior.
+    bad_cli = subprocess.run(
+        [sys.executable, "-I", str(AGY_HOOKS_PATH), "preinvocation"],
+        input="{bad json",
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_cli.returncode == 0
+    assert json.loads(bad_cli.stdout) == {}
+
+    _write_transcript(
+        tr,
+        [
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 10),
+                "model": "gemini-4-hydrogen-high",
+                "input_tokens": 10_000,
+                "cache_read_tokens": 175_000,
+            }
+        ],
+    )
+    halt_cli = subprocess.run(
+        [sys.executable, "-I", str(AGY_HOOKS_PATH), "preinvocation"],
+        input=json.dumps({"cwd": str(tmp_path), "conversationId": "cli-halt", "transcriptPath": str(tr)}),
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert halt_cli.returncode == 0
+    halt_out = json.loads(halt_cli.stdout)
+    assert halt_out["terminationBehavior"] == "terminate"
+    assert "/handoff" in halt_out["injectSteps"][0]["errorMessage"]["userMessage"]
