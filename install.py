@@ -76,6 +76,8 @@ AUTONOMOUS_ALLOW: tuple[str, ...] = (
     "Bash(agency-ops pick *)",
     "Bash(agency-ops claim *)",
     "Bash(agency-ops ship *)",
+    "Bash(agency-ops handoff)",
+    "Bash(agency-ops handoff *)",
 )
 # Mirrors the plain-gh polling denies for the broker.
 AUTONOMOUS_DENY: tuple[str, ...] = ("Bash(agent-gh pr checks --watch*)", "Bash(agent-gh run watch*)")
