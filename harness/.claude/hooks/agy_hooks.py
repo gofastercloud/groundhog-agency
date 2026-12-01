@@ -335,10 +335,11 @@ def _path_candidates(raw_path: str, project: Path) -> list[str]:
         norm = os.path.normpath(str(base))
         if norm not in candidates:
             candidates.append(norm)
-        with suppress(OSError, ValueError):
-            real = os.path.realpath(base)
-            if real not in candidates:
-                candidates.append(real)
+        if base.is_absolute():
+            with suppress(OSError, ValueError):
+                real = os.path.realpath(base)
+                if real not in candidates:
+                    candidates.append(real)
     return candidates
 
 
@@ -728,6 +729,56 @@ def handle_posttool_read(data: dict[str, object]) -> dict[str, object]:
     return {}
 
 
+_WORKTREE_REL_PREFIX_RE = re.compile(r"^(?:\.worktrees|\.claude/worktrees)/[^/]+/(.+)$")
+
+
+def _project_roots(project: Path) -> tuple[Path, ...]:
+    roots: list[Path] = [Path(os.path.normpath(str(project)))]
+    with suppress(OSError, ValueError):
+        real = Path(os.path.realpath(project))
+        if real not in roots:
+            roots.append(real)
+    return tuple(roots)
+
+
+def _is_protected_write_path(cand: str, project_roots: tuple[Path, ...]) -> bool:
+    """Return True if ``cand`` targets a protected path, anchored to ``project_roots``.
+
+    Paths inside the project (including nested ``.worktrees/<name>/`` or
+    ``.claude/worktrees/<name>/`` worktrees) are matched repo-relatively against
+    ``gtq.DIFF_PROTECTED_PATH`` so template files like ``harness/.claude/hooks/*.py``
+    remain editable while root harness/CI/git/instruction paths stay protected.
+    Paths outside the project fall back to ``gtq.PROTECTED_PATH``.
+    """
+    p = Path(cand)
+    if not p.is_absolute():
+        rel_posix = cand.replace("\\", "/")
+        while rel_posix.startswith("./"):
+            rel_posix = rel_posix[2:]
+        if rel_posix and rel_posix != "." and not rel_posix.startswith(".."):
+            if gtq.DIFF_PROTECTED_PATH.search(rel_posix):
+                return True
+            wt = _WORKTREE_REL_PREFIX_RE.match(rel_posix)
+            return bool(wt and gtq.DIFF_PROTECTED_PATH.search(wt.group(1)))
+        return bool(gtq.PROTECTED_PATH.search(cand))
+
+    for root in project_roots:
+        try:
+            rel_posix = p.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        if rel_posix == ".":
+            continue
+        if gtq.DIFF_PROTECTED_PATH.search(rel_posix):
+            return True
+        wt = _WORKTREE_REL_PREFIX_RE.match(rel_posix)
+        if wt and gtq.DIFF_PROTECTED_PATH.search(wt.group(1)):
+            return True
+        return False
+
+    return bool(gtq.PROTECTED_PATH.search(cand))
+
+
 def handle_pretool_write(data: dict[str, object]) -> dict[str, object]:
     """Handle Antigravity PreToolUse on ``edit_file`` and ``write_file``."""
     _name, args = _extract_tool_call(data)
@@ -748,8 +799,9 @@ def handle_pretool_write(data: dict[str, object]) -> dict[str, object]:
             }
 
     if is_agy_subagent(data):
+        project_roots = _project_roots(project)
         for cand in candidates:
-            if gtq.PROTECTED_PATH.search(cand):
+            if _is_protected_write_path(cand, project_roots):
                 return {
                     "decision": "deny",
                     "reason": (
