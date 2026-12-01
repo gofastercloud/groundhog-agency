@@ -2,6 +2,8 @@
 
 `groundhog-agency` works **standalone on any macOS or Linux machine** (only Python 3.9+, `git`, and `gh` required) and optionally upgrades to **Groundhog**'s scoped GitHub App broker (`agent-git`/`agent-gh`) and offline `agent-box` containers when present.
 
+For the full layered security architecture — OS sandbox, fail-closed `PreToolUse` hooks, GitHub App broker vs standalone `gh` residual risk, offline `agent-box`, Branch Rulesets, and prompt-injection boundaries — see **[SECURITY.md](SECURITY.md)**.
+
 ---
 
 ## 1. Installation
@@ -11,14 +13,21 @@
 ```bash
 git clone https://github.com/gofastercloud/groundhog-agency.git ~/groundhog-agency
 
-# Optional: install personal agency-* skills for Claude Code, Antigravity, and Codex
+# Optional: install personal agency-* skill copies for Claude Code, Antigravity, and Codex
 python3 ~/groundhog-agency/install.py --link-skills
 
-# Onboard a target repository (writes harness, checks readiness, creates labels & ruleset)
+# Onboard a target repository (writes harness, checks readiness, creates labels & ruleset, ships PR)
 python3 ~/groundhog-agency/install.py /path/to/your/repo --ship
 ```
 
-In standalone mode (`git` + `gh` with your personal login), `--ship` opens a **draft PR** for human review.
+- `--link-skills` installs prefixed `agency-<name>` **copies** (with `name: agency-<name>` in `SKILL.md` and a `.groundhog-agency` marker) into the 3 global skill directories each tool actually reads:
+  - `~/.claude/skills` (Claude Code)
+  - `~/.gemini/config/skills` (Antigravity)
+  - `~/.agents/skills` (Codex)
+  Using prefixed copies ensures personal skills never shadow a repository's own `/spec` etc. and a `git pull` does not silently alter active skills (re-run `--link-skills` to update). It refuses to replace an existing real directory, foreign symlink, or traverse a symlinked parent, and removes legacy symlinks left by earlier versions in `~/.codex/skills` and `~/.gemini/antigravity/skills`.
+- `--ship` creates `agent/setup/groundhog-agency`, **selectively stages and commits only the files written or managed by the installer** (never `git add -A`, leaving unrelated dirty or untracked files untouched), and auto-detects the repository's default branch from `origin/HEAD` (falling back to `main`).
+- In standalone mode (`git` + `gh` with your personal login), `--ship` automatically enforces `human-review` mode and opens a **draft PR** for human review and merge (see [SECURITY.md](SECURITY.md#3-groundhog-broker-vs-standalone-gh-mode)).
+- When installing Claude Code support, `CLAUDE.md` automatically imports `@AGENTS.md` so Claude Code continues to read shared repository rules alongside compact instructions.
 
 ### With Groundhog (recommended hardened setup)
 
@@ -26,79 +35,122 @@ Enable `agent_git_enabled: true` and `agency_enabled: true` in Groundhog's `cust
 
 ```nu
 ./groundhog ansible --tags "dev-tools,agent-git,agency"
-agency-install /path/to/your/repo --ship
+agency-install /path/to/your/repo --required-check verify --ship
 ```
 
-With Groundhog installed, `agency-install` automatically uses `agent-git`/`agent-gh` (1-hour single-repo GitHub App tokens + dedicated signing-only SSH key), detects `autonomous` vs `human-review` repo policies, backs `~/.agency-kb` in `custom/agency-kb/` for cross-Mac sync, and `implementer`/`reviewer` default to offline `agent-box` containers.
+With Groundhog installed, `agency-install` automatically uses `agent-git`/`agent-gh` (1-hour single-repo GitHub App tokens + dedicated signing-only SSH key), detects `autonomous` vs `human-review` repo policies, backs `~/.agency-kb` in `custom/agency-kb/` for cross-Mac sync, and `implementer`/`reviewer` default to offline `agent-box` containers. Passing `--required-check <CI check>` (e.g. `verify` from `.github/workflows/verify.yml`) on an `autonomous` broker repo turns on `allow_auto_merge` and writes narrow trailing-wildcard `AUTONOMOUS_ALLOW` rules into `.claude/settings.json`.
 
 ---
 
-## 2. Core Workflow
+## 2. Core Workflow (All 9 Skills)
 
-| Command | What it does |
+| Skill | What it does |
 |---|---|
-| `/spec <idea>` | Consults `~/.agency-kb` for past patterns/pitfalls, grills you (≤10 Qs), creates a `spec` issue + small vertical-slice tickets (`S`/`M`, acceptance criteria, expected files, blockers). |
-| `/next [N]` | Claims up to `N` (default 2, max 3) unblocked, file-disjoint `ready-for-agent` tickets → spawns `implementer`s in isolated worktrees → fresh-context `reviewer` grades each diff → logs verdict → ships PR. |
+| `/spec <idea>` | Consults `~/.agency-kb` for past patterns and pitfalls, grills you (≤10 Qs), creates a `spec` issue + small vertical-slice tickets (`S`/`M`, acceptance criteria, expected files, blockers), and links all tickets from the spec issue via `agent-gh issue comment` (user-invoked only; Codex `allow_implicit_invocation: false`). |
+| `/next [N]` | Syncs `main` (`agent-git pull --ff-only --prune`), inspects open `agent-authored` PRs for failed CI checks (labelling failed tickets `needs-human`), then claims up to `N` (default 2, max 3) unblocked, file-disjoint `ready-for-agent` tickets authored by the trusted maintainer → spawns `implementer`s in isolated worktrees → fresh-context `reviewer` grades each diff → logs verdict → ships PR (and queues `agent-gh pr merge --squash --auto --delete-branch` on autonomous repos). |
 | `/next-all [max]` | Runs `/next` continuously batch-by-batch (default cap 10) until the backlog is drained, a blocker or human-review cap (3 draft PRs) is hit, or context/usage limits trigger. |
-| `/full-auto <idea>` | Opt-in one-shot mode (user-invoked only): consults KB + scouts repo, writes spec + `ready-for-agent` tickets without pausing, drains them with `/next-all`, and finishes with `/retro`. |
-| `/architect [path]` | Surveys git-churn hotspots to find shallow modules, leaky abstractions, and deepening refactor candidates (never edits code directly). |
-| `/frontend-design <brief>` | Vendor-agnostic anti-slop UI, typography, layout, and mandatory screenshot self-verification rules. |
-| `/research <question>` | Budgeted (8–12 steps/track) parallel primary-source research with straggler cancellation before `/spec`. |
+| `/full-auto <idea>` | Opt-in one-shot mode (user-invoked only; Codex `allow_implicit_invocation: false`): consults KB + scouts repo, writes spec + `ready-for-agent` tickets without pausing, links tickets via `agent-gh issue comment`, drains them with `/next-all`, and finishes with `/retro`. |
+| `/architect [path]` | Surveys git-churn hotspots to find shallow modules, leaky abstractions, and deepening refactor candidates (never edits code directly; user-invoked only; Codex `allow_implicit_invocation: false`). |
+| `/frontend-design <brief>` | Vendor-agnostic anti-slop UI, typography, layout, and mandatory desktop + mobile screenshot self-verification rules (derived from Google DeepMind `demolab` guidance; **mandatory and auto-applied** on every UI, styling, or rendered-media ticket). |
+| `/research <question>` | Budgeted (8–12 steps/track) parallel primary-source research using `researcher` (`WebSearch`/`WebFetch`, read-only, no `Bash`) and `scout`, with straggler cancellation before `/spec`. |
 | `/retro [scope]` | Reviews recent PRs and `.agency/verdicts.csv`, distils reusable patterns, library notes, and pitfalls into `~/.agency-kb/`, and suggests `AGENTS.md` updates. |
 | `/handoff` | Rewrites `STATUS.md` (≤40 lines), prints today's spend, and resets cleanly for a fresh session. |
 
+### Reviewer & Visual Acceptance Checks
+
+Every ticket branch is graded by a fresh-context, read-only `reviewer` with no build history:
+
+- **Spec & standards**: checks the diff against every acceptance criterion, repository conventions (`AGENTS.md` / `CLAUDE.md`), security boundaries, and test quality, then runs the verify command independently (inside offline `agent-box` by default when available).
+- **Visual acceptance check (UI / layout / media tickets)**: whenever a diff changes visible UI, styling, or rendered media, `implementer` must apply `/frontend-design` and attach desktop + mobile screenshot paths/notes, and `reviewer` inspects the rendered screenshots or clips directly (layout, contrast, alignment, overflow, font/scale caps, anti-slop clutter, hero composition) and returns `FAIL` on violations or missing visual verification.
+- **Protected-path blocker**: any unexpected edit to `.claude/`, `.agents/`, `.github/workflows/`, `.github/CODEOWNERS`, `AGENTS.md`, `CLAUDE.md`, `STATUS.md`, dependency manifests, or lockfiles is an automatic `FAIL`.
+
 ### Recommended Vendor-Agnostic Model Tiering
 
-Map the three agency tiers onto whichever AI vendor you're running:
+Map the three agency tiers onto whichever AI vendor you are running:
 
 | Tier | Roles | Claude Code | Antigravity | Codex |
 |---|---|---|---|---|
 | **Tier 1 (Reasoning)** | Orchestrator, `/spec`, `reviewer`, `/architect`, `/retro` | Sonnet 5.5 + Opus 5.5 `advisorModel` | Orchestrator: Gemini 4 Neon / Carbon (`High`/`xHigh`) | Top reasoning model |
-| **Tier 2 (Executor)** | `implementer` (TDD, edits, builds, tests) | Sonnet (`medium`) | Executor: Gemini 4 Hydrogen | Fast coder |
+| **Tier 2 (Executor)** | `implementer` (TDD, edits, builds, tests), `researcher` | Sonnet (`medium`; `researcher`: `low`) | Executor: Gemini 4 Hydrogen | Fast coder |
 | **Tier 3 (Scout)** | `scout` (`file:line` lookups) | Haiku (`low`) | `flash_lite` / Hydrogen | Fast lightweight model |
 
 ---
 
-## 3. Cross-Project Knowledge Base ("Second Brain")
+## 3. Allowlist-Friendly CLI Wrappers
 
-Learnings live as plain, git-friendly Markdown files with YAML frontmatter in `~/.agency-kb/` (override with `AGENCY_KB_DIR`), searchable offline via Okapi BM25 (`kb.py` — zero vector DB, zero API keys):
+Coding agents match persistent "always allow" rules by command prefix (the binary name and subcommand). Shell wrappers, pipes, chains, inline environment assignments, or full paths disable prefix matching and force repeated manual approval prompts.
+
+Prefer these bare, standalone commands whenever Groundhog or the harness is installed:
+
+| Wrapper | Purpose |
+|---|---|
+| `agent-git` | Repo-scoped git operations with dedicated signing key |
+| `agent-gh` | Repo-scoped GitHub CLI via 1-hour GitHub App tokens |
+| `agency-kb` | Cross-project BM25 knowledge-base search and note creation |
+| `agency-gtq` | Verdict logging, factory quality metrics, and spend reports |
+| `agency-install` | Repository harness onboarding (`install.py` wrapper) |
+| `make verify` | Repository lint, type-check, and test verification target |
+
+**Invoke each command standalone:**
+
+- Put the bare binary first (no `/usr/local/bin/...` or `python3 /abs/path/...` where a wrapper exists).
+- Avoid pipes (`|`), command chains (`&&`, `;`), command substitutions (`$(...)`), and inline `VAR=` prefixes (rely on Groundhog's default author config rather than prefixing `AGENT_NAME=...`).
+- Use `--body-file <file>` for multi-line PR or issue bodies.
 
 ```bash
-# Search before starting a feature (also done automatically by /spec)
-python3 .claude/hooks/kb.py search "ffmpeg sidechain ducking" --top 5
+# Recommended (prefix-matchable, no unnecessary approval prompts)
+agent-git commit -m "feat: add parser (#12)"
+agent-git push -u origin agent/implementer/t-12-parser
+agent-gh pr create --base main --head agent/implementer/t-12-parser --label agent-authored --title "Add parser" --body-file /tmp/pr-body.md
+agency-kb search "bm25 tokeniser" --top 5
+agency-gtq metrics
+agency-install /path/to/repo --ship
+make verify
 
-# Add a learning manually (or let /retro do it after a build)
-python3 .claude/hooks/kb.py add \
+# Avoid (breaks prefix matching and triggers re-prompts)
+AGENT_NAME="Bot" agent-git commit -m "feat: ..." && agent-git push -u origin ...
+/usr/local/bin/agent-gh issue list | head -20
+```
+
+---
+
+## 4. Cross-Project Knowledge Base ("Second Brain")
+
+Learnings live as plain, git-friendly Markdown files with YAML frontmatter in `~/.agency-kb/` (override with `AGENCY_KB_DIR`), searchable offline via Okapi BM25 (`kb.py` — zero vector DB, zero API keys). Shared skills use bare `agency-kb` and fall back to `.agents/kb.py` (so Codex-only and Antigravity-only installs work without `.claude/hooks/`):
+
+```bash
+# With Groundhog's bare wrapper (or `python3 .agents/kb.py` standalone)
+agency-kb search "ffmpeg sidechain ducking" --top 5
+
+agency-kb add \
   --kind library \
   --title "vhs Catppuccin Mocha terminal recordings" \
   --tags "cli,video,vhs" \
   --project demo-builder \
   --body "Use Set Theme Catppuccin Mocha and Sleep 500ms after Enter for clean pacing."
 
-# List recent notes
-python3 .claude/hooks/kb.py list --kind pitfall
+agency-kb list --kind pitfall
 ```
 
 Categories: `pattern`, `library`, `pitfall`, `retro`. You can `git init ~/.agency-kb` and sync it to a private repo if you want your second brain across machines.
 
 ---
 
-## 4. Factory Quality Metrics & Spend Reports
+## 5. Factory Quality Metrics & Spend Reports
 
-Every reviewer verdict is logged to `.agency/verdicts.csv`, and Claude Code session spend is logged to `.agency/ledger.csv`:
+Every reviewer verdict is logged to `.agency/verdicts.csv`, and Claude Code session spend is logged to `.agency/ledger.csv`. Shared skills use bare `agency-gtq` and fall back to `.agents/gtq.py` (no `.claude/hooks/` dependency for Codex or Antigravity):
 
 ```bash
-# First-pass reviewer rate, retry recovery, escalations, and avg cost per ticket
-python3 .claude/hooks/gtq.py metrics
-
-# Token & API-equivalent spend breakdown
-python3 .claude/hooks/gtq.py report --days 7 --by agent_type
-python3 .claude/hooks/gtq.py report --ledger .agency/ledger.csv --by ticket
+# With Groundhog's bare wrapper (or `python3 .agents/gtq.py` standalone)
+agency-gtq verdict --ticket 12 --attempt 1 --result PASS --reason "all criteria met"
+agency-gtq metrics
+agency-gtq report --days 7 --by agent_type
+agency-gtq report --ledger .agency/ledger.csv --by ticket
 ```
 
 ---
 
-## 5. Live Terminal Dashboard
+## 6. Live Terminal Dashboard
 
 ```bash
 python3 .claude/hooks/dash.py up --vendor claude             # tmux: Claude Code left, dashboard right
@@ -107,16 +159,26 @@ python3 .claude/hooks/dash.py up --vendor codex              # tmux: Codex left,
 python3 .claude/hooks/dash.py --once                         # one snapshot
 ```
 
+(When Groundhog is installed, `agency-dash` is also available as a bare wrapper.)
+
 ---
 
-## 6. Installer Flags Reference
+## 7. Installer Flags Reference
 
 - `--dry-run`: preview files, readiness checks, labels, ruleset, and PR without changing anything.
 - `--offline`: file-only install (no GitHub API calls).
-- `--vendors all|claude,antigravity,codex`: install only selected vendor adapters.
-- `--owner @user`: explicit CODEOWNERS handle (auto-detected from `origin` when omitted).
-- `--human-review`: force 1 required approval + CODEOWNERS review + `needs-human-review` label.
-- `--required-check NAME` (repeatable): add a required CI status check to the default-branch ruleset. On an `autonomous` repo using `agent-git`/`agent-gh`, it also turns on the repo's auto-merge setting and writes narrow allow rules into `.claude/settings.json` so the orchestrator can queue `agent-gh pr merge --squash --auto` without prompting; GitHub then merges only after those checks pass. Without it, autonomous merges ask each time. Personal `gh` logins never get these rules.
+- `--force`: overwrite harness files that differ (never touches an existing `.claude/settings.json`; writes `.claude/settings.groundhog-agency.json` beside it and exits `2` so `--ship` halts until merged).
+- `--vendors all|claude,antigravity,codex`: install only selected vendor adapters (Codex/Antigravity installs include `.agents/kb.py` and `.agents/gtq.py` with no `.claude/` directory).
+- `--owner @user`: explicit `CODEOWNERS` handle (auto-detected from `origin` when omitted).
+- `--human-review`: force 1 required approval + `CODEOWNERS` review + `needs-human-review` label.
+- `--required-check NAME` (repeatable): add a required CI status check to the default-branch ruleset (e.g. `--required-check verify` matching `.github/workflows/verify.yml`). On an `autonomous` repo using `agent-git`/`agent-gh`, it also turns on `allow_auto_merge` and writes narrow trailing-wildcard `AUTONOMOUS_ALLOW` + `AUTONOMOUS_DENY` rules into `.claude/settings.json` so `/next` can queue `agent-gh pr merge --squash --auto --delete-branch` without prompting; GitHub merges only after those checks pass. Without it, autonomous merges ask each time. Personal `gh` logins never get these rules.
 - `--no-labels` / `--no-ruleset`: skip individual GitHub setup steps.
-- `--link-skills`: install personal `agency-<name>` skill copies into `~/.claude/skills/` (Claude Code), `~/.gemini/config/skills/` (Antigravity) and `~/.agents/skills/` (Codex), so they never shadow a repo's own `/spec` etc. Re-run to update after pulling this repo. Removes links earlier versions left in `~/.codex/skills/` and `~/.gemini/antigravity/skills/`.
-- `--ship`: commit, push, and open (or squash-merge on autonomous repos) the install PR.
+- `--link-skills`: install personal `agency-<name>` skill copies (marked with `.groundhog-agency`) into `~/.claude/skills/` (Claude Code), `~/.gemini/config/skills/` (Antigravity), and `~/.agents/skills/` (Codex), so they never shadow a repo's own `/spec` etc. Re-run to update after pulling this repo. Removes legacy links left in `~/.codex/skills/` and `~/.gemini/antigravity/skills/`.
+- `--ship`: selectively stage and commit only installer-written/managed paths (never `git add -A`), push `agent/setup/groundhog-agency`, open a draft PR (standalone or `human-review`) or squash-merge (`autonomous` with `agent-git`/`agent-gh`), and switch back to the auto-detected default branch (`origin/HEAD`, falling back to `main`).
+
+---
+
+## 8. Security & Legacy Compatibility
+
+- Read **[SECURITY.md](SECURITY.md)** before enabling autonomous merges on any repository.
+- Existing repositories that still carry a legacy `.claude/groupthinq.md` orchestrator file or `<!-- groupthinQ:start -->` marker remain recognised by `gtq.py` and `install.py` for smooth upgrades; new installations use `.claude/groundhog-agency.md` and `<!-- groundhog-agency:start -->`.
