@@ -7,6 +7,7 @@ import csv
 import importlib.util
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -367,7 +368,6 @@ def test_cmd_guard_blocks_once(
 def test_cmd_guard_rearms_after_a_new_idle_gap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    import os
     import time as _time
 
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
@@ -505,14 +505,33 @@ def test_append_verdict_inserts_missing_trailing_newline(tmp_path: Path) -> None
         ("42", "1", "PASS", "ok"),
         ("43", "2", "FAIL", "retry"),
     ]
+    assert [(r["ticket"], r["attempt"], r["result"], r["reason"]) for r in gtq.read_verdicts(tmp_path)] == [
+        ("41", "1", "FAIL", "missing test"),
+        ("42", "1", "PASS", "ok"),
+        ("43", "2", "FAIL", "retry"),
+    ]
     assert b"\r\n\r\n" not in verdicts.read_bytes()
     assert b"\n\n" not in verdicts.read_bytes()
+
+    lf_proj = tmp_path / "lf_proj"
+    lf_agency = lf_proj / ".agency"
+    lf_agency.mkdir(parents=True, mode=0o700)
+    lf_verdicts = lf_agency / "verdicts.csv"
+    lf_verdicts.write_text(f"{header}\n2026-11-18T00:00:00,50,1,FAIL,prior\n", encoding="utf-8")
+    assert gtq.main(["verdict", "--project", str(lf_proj), "--ticket", "51", "--result", "PASS"]) == 0
+    assert [(r["ticket"], r["result"]) for r in gtq.read_verdicts(lf_proj)] == [
+        ("50", "FAIL"),
+        ("51", "PASS"),
+    ]
+    assert b"\n\n" not in lf_verdicts.read_bytes()
+    assert b"\r\n\r\n" not in lf_verdicts.read_bytes()
 
 
 def test_report_project_scopes_to_target_repo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(gtq, "PROJECTS_DIR", tmp_path / "projects")
+    projects_dir = tmp_path / "projects"
+    monkeypatch.setattr(gtq, "PROJECTS_DIR", projects_dir)
     proj_a = tmp_path / "repo_a"
     proj_b = tmp_path / "repo_b"
     proj_a.mkdir()
@@ -541,14 +560,40 @@ def test_report_project_scopes_to_target_repo(
     assert "claude-opus-5-5" in out_rel
     assert "claude-sonnet-5-5" not in out_rel
 
+    gtq.append_ledger(
+        proj_b / ".agency" / "ledger.csv",
+        [
+            {
+                "ended_at": gtq.datetime.now().isoformat(timespec="seconds"),
+                "session": "s-b",
+                "chain": "main",
+                "agent_type": "reviewer",
+                "usd": 0.5,
+            }
+        ],
+    )
+    assert gtq.main(["report", "--project", str(proj_b), "--ledger", ".agency/ledger.csv"]) == 0
+    assert "reviewer" in capsys.readouterr().out
+
+    cli_proc = subprocess.run(
+        [sys.executable, str(GTQ_PATH), "report", "--project", str(proj_b)],
+        cwd=proj_a,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GTQ_PROJECTS_DIR": str(projects_dir)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_proc.returncode == 0, cli_proc.stderr
+    assert "implementer" in cli_proc.stdout
+
 
 def test_gtq_py312_ruff_and_py39_compat() -> None:
     src = GTQ_PATH.read_text(encoding="utf-8")
     ast.parse(src, filename=str(GTQ_PATH), feature_version=(3, 9))
 
-    ruff = shutil.which("ruff") or str(Path(sys.executable).with_name("ruff"))
-    if not Path(ruff).exists():
-        pytest.skip("ruff not available")
+    sibling_ruff = Path(sys.executable).with_name("ruff")
+    ruff = str(sibling_ruff) if sibling_ruff.is_file() else shutil.which("ruff")
+    assert ruff is not None, "ruff executable must be available"
     proc = subprocess.run(
         [
             ruff,
