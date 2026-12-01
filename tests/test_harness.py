@@ -126,6 +126,44 @@ def test_agent_frontmatter(path: Path) -> None:
     assert "Agent" not in fm["tools"], "no nested spawning"
 
 
+def test_ticket_template_has_optional_fast_verify() -> None:
+    ticket_tpl = (HARNESS / "templates" / "ticket.md").read_text(encoding="utf-8")
+    assert "## Verify" in ticket_tpl
+    assert "## Fast verify" in ticket_tpl
+    assert "optional" in ticket_tpl.lower()
+
+
+def test_implementer_roles_use_two_tier_verify_and_lower_turn_limit() -> None:
+    claude_fm = frontmatter(HARNESS / ".claude" / "agents" / "implementer.md")
+    assert claude_fm["maxTurns"] == "20"
+    for rel in ("core/roles/implementer.md", ".claude/agents/implementer.md"):
+        text = (HARNESS / rel).read_text(encoding="utf-8")
+        assert "Fast verify" in text, rel
+        assert "once" in text.lower() and "commit" in text.lower(), rel
+
+
+def test_reviewer_roles_use_precheck_receipt_and_lower_turn_limit() -> None:
+    claude_fm = frontmatter(HARNESS / ".claude" / "agents" / "reviewer.md")
+    assert claude_fm["maxTurns"] == "8"
+    for rel in ("core/roles/reviewer.md", ".claude/agents/reviewer.md"):
+        text = (HARNESS / rel).read_text(encoding="utf-8")
+        assert "precheck.py" in text, rel
+        assert "1\u20132 turn" in text or "1-2 turn" in text, rel
+        assert "skip" in text.lower() and "worktree" in text.lower(), rel
+
+
+def test_next_and_next_all_skills_route_workflows_and_cascade_models() -> None:
+    for name in ("next", "next-all"):
+        text = (HARNESS / "core" / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+        assert "run_workflow" in text, name
+        assert ".agents/workflows/next_batch.py" in text, name
+        assert "agency-ops" in text, name
+        for step in ("pick", "pack", "precheck", "ship"):
+            assert step in text, f"{name}/SKILL.md missing {step!r}"
+        for token in ("flash", "haiku", "low", "retry"):
+            assert token in text, f"{name}/SKILL.md missing {token!r}"
+
+
 def test_reviewer_scout_and_researcher_cannot_edit() -> None:
     for name in ("reviewer", "scout", "researcher"):
         tools = frontmatter(HARNESS / ".claude" / "agents" / f"{name}.md")["tools"]
