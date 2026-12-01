@@ -99,6 +99,7 @@ AGENTS_FILES: list[tuple[str, str]] = [
     ("core/skills/retro/SKILL.md", ".agents/skills/retro/SKILL.md"),
     ("core/skills/handoff/SKILL.md", ".agents/skills/handoff/SKILL.md"),
     (".claude/hooks/kb.py", ".agents/kb.py"),
+    (".claude/hooks/gtq.py", ".agents/gtq.py"),
 ]
 
 # Claude Code adapter files (.claude/).
