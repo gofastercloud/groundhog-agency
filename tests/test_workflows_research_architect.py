@@ -248,6 +248,7 @@ def test_architect_audit_workflow_computes_git_churn_and_audits_hotspots(
 
     for call in agent_calls:
         assert call["role"] == "scout"
+        assert call["model"] == "flash"
         assert "workspace" not in call
         schema = call["schema"]
         assert isinstance(schema, dict)
