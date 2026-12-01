@@ -1703,3 +1703,135 @@ def test_usage_documents_agents_dash_and_check_flag() -> None:
     assert ".claude/hooks/dash.py" in usage
     assert "agency-dash" in usage
     assert "--check" in usage
+
+
+def test_install_check_and_force_refresh_managed_blocks_in_place(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = make_repo(tmp_path)
+    (repo / "AGENTS.md").write_text(
+        "# Repo Agents\n\nIntro notes.\n\n"
+        "<!-- groundhog-agency:start -->\nold agents workflow\n<!-- groundhog-agency:end -->\n\n"
+        "## Repo Footer\nKeep me.\n",
+        encoding="utf-8",
+    )
+    (repo / "CLAUDE.md").write_text(
+        "# Repo Claude\n\nTop note.\n\n"
+        "<!-- groundhog-agency:start -->\nold claude block\n<!-- groundhog-agency:end -->\n\n"
+        "Bottom note.\n",
+        encoding="utf-8",
+    )
+    # Install everything else cleanly first (without --force, outdated blocks are skipped).
+    res = installer.install(repo)
+    assert any("AGENTS.md" in s for s in res.skipped)
+    assert any("CLAUDE.md" in s for s in res.skipped)
+    assert "old agents workflow" in (repo / "AGENTS.md").read_text(encoding="utf-8")
+    assert "old claude block" in (repo / "CLAUDE.md").read_text(encoding="utf-8")
+
+    # --check must exit 1 and report both outdated blocks.
+    assert installer.main([str(repo), "--check"]) == 1
+    out = capsys.readouterr().out
+    assert "AGENTS.md" in out
+    assert "CLAUDE.md" in out
+
+    # --force refreshes both blocks in place while preserving surrounding text.
+    assert installer.main([str(repo), "--offline", "--force"]) == 0
+    capsys.readouterr()
+
+    agents_text = (repo / "AGENTS.md").read_text(encoding="utf-8")
+    assert agents_text.startswith("# Repo Agents\n\nIntro notes.\n\n<!-- groundhog-agency:start -->\n")
+    assert agents_text.endswith("<!-- groundhog-agency:end -->\n\n## Repo Footer\nKeep me.\n")
+    assert "old agents workflow" not in agents_text
+
+    claude_text = (repo / "CLAUDE.md").read_text(encoding="utf-8")
+    assert claude_text.startswith("# Repo Claude\n\nTop note.\n\n<!-- groundhog-agency:start -->\n")
+    assert claude_text.endswith("<!-- groundhog-agency:end -->\n\nBottom note.\n")
+    assert "old claude block" not in claude_text
+
+    # After --force, --check exits 0.
+    assert installer.main([str(repo), "--check"]) == 0
+
+
+def test_install_check_and_force_claude_md_with_external_agents_import(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = make_repo(tmp_path)
+    (repo / "CLAUDE.md").write_text("# Mine\n@AGENTS.md\n", encoding="utf-8")
+    installer.install(repo)
+    assert installer.main([str(repo), "--check"]) == 0
+    capsys.readouterr()
+
+    # Drift the managed block while keeping external @AGENTS.md.
+    (repo / "CLAUDE.md").write_text(
+        "# Mine\n@AGENTS.md\n\n<!-- groundhog-agency:start -->\nstale\n<!-- groundhog-agency:end -->\n",
+        encoding="utf-8",
+    )
+    assert installer.main([str(repo), "--check"]) == 1
+    assert "CLAUDE.md" in capsys.readouterr().out
+
+    installer.install(repo, force=True)
+    claude_text = (repo / "CLAUDE.md").read_text(encoding="utf-8")
+    assert claude_text.count("@AGENTS.md") == 1
+    assert claude_text.startswith("# Mine\n@AGENTS.md\n\n")
+    assert installer.main([str(repo), "--check"]) == 0
+
+
+def test_install_adds_agents_pycache_to_git_info_exclude_idempotently(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    res = installer.install(repo)
+    exclude = repo / ".git" / "info" / "exclude"
+    lines = exclude.read_text(encoding="utf-8").splitlines()
+    assert ".agency/" in lines
+    assert ".worktrees/" in lines
+    assert ".agents/__pycache__/" in lines
+    assert ".agents/__pycache__/" not in (repo / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert any(entry.startswith(".git/info/exclude") for entry in res.written)
+    assert ".git/info/exclude" not in res.paths
+
+    res2 = installer.install(repo)
+    assert not any(entry.startswith(".git/info/exclude") for entry in res2.written)
+    assert exclude.read_text(encoding="utf-8").splitlines().count(".agents/__pycache__/") == 1
+
+
+def test_install_check_and_force_clean_obsolete_claude_agy_hooks(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = make_repo(tmp_path)
+    installer.install(repo)
+    stale = repo / ".claude" / "hooks" / "agy_hooks.py"
+    stale.write_text("# stale duplicate\n", encoding="utf-8")
+
+    # --check flags stale file as drift and does not delete it.
+    assert installer.main([str(repo), "--check"]) == 1
+    out = capsys.readouterr().out
+    assert ".claude/hooks/agy_hooks.py" in out
+    assert stale.exists()
+
+    # Without --force, install skips removing it.
+    res_no_force = installer.install(repo)
+    assert stale.exists()
+    assert any(".claude/hooks/agy_hooks.py" in s for s in res_no_force.skipped)
+
+    # With --force, install removes it and --check passes.
+    res_force = installer.install(repo, force=True)
+    assert not stale.exists()
+    assert any(".claude/hooks/agy_hooks.py" in w for w in res_force.written)
+    assert ".claude/hooks/agy_hooks.py" in res_force.paths
+    assert installer.main([str(repo), "--check"]) == 0
+
+
+def test_install_refuses_symlinked_obsolete_claude_agy_hooks(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    installer.install(repo)
+    outside = tmp_path / "outside.py"
+    outside.write_text("keep\n", encoding="utf-8")
+    stale = repo / ".claude" / "hooks" / "agy_hooks.py"
+    stale.symlink_to(outside)
+
+    with pytest.raises(installer.UnsafePath):
+        installer.install(repo, force=True)
+    assert stale.is_symlink()
+    assert outside.read_text(encoding="utf-8") == "keep\n"
+
+    with pytest.raises(installer.UnsafePath):
+        installer.check_drift(repo)
