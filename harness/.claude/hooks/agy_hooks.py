@@ -3,8 +3,9 @@
 
 Implements Antigravity's camelCase stdin/stdout JSON contract for:
   pretool-command  PreToolUse on run_command: safety guards + trim.py overwrite wrapping
-  pretool-read     PreToolUse on read_file: deny unbounded reads >250 lines with repomap outline
+  pretool-read     PreToolUse on read_file: deny credential, unbounded >250-line, or duplicate reads (read-only)
   posttool         PostToolUse on edit_file|write_file: fast ruff check --fix + ruff format
+  posttool-read    PostToolUse on read_file: record read_file deduplication state
   preinvocation    PreInvocation: turn circuit breaker + context, cold-resume, and model-switch guards
   pretool          Generic PreToolUse dispatcher routing by toolCall.name
 
@@ -411,8 +412,7 @@ def _intervals_cover(intervals: list[tuple[int, int | None]], start: int, end: i
     return False
 
 
-def _read_state_records(state_path: Path) -> list[dict[str, object]]:
-    raw = _load_guard_state(state_path)
+def _parse_read_records(raw: dict[str, object]) -> list[dict[str, object]]:
     items = raw.get("records")
     if not isinstance(items, list):
         return []
@@ -443,6 +443,10 @@ def _read_state_records(state_path: Path) -> list[dict[str, object]]:
     return records
 
 
+def _read_state_records(state_path: Path) -> list[dict[str, object]]:
+    return _parse_read_records(_load_guard_state(state_path))
+
+
 def _duplicate_read_reason(raw_path: str, req_start: int, req_end: int | None, is_full_file: bool) -> str:
     if is_full_file:
         return (
@@ -456,7 +460,20 @@ def _duplicate_read_reason(raw_path: str, req_start: int, req_end: int | None, i
     )
 
 
-def _check_and_record_read(
+def _existing_agency_dir(project: Path) -> Path | None:
+    """Return ``<project>/.agency`` if it already exists safely, without creating it."""
+    d = project / ".agency"
+    try:
+        if d.is_symlink() or not d.is_dir():
+            return None
+        if d.resolve().parent != project.resolve():
+            return None
+    except OSError:
+        return None
+    return d
+
+
+def _check_duplicate_read(
     data: dict[str, object],
     project: Path,
     *,
@@ -468,26 +485,78 @@ def _check_and_record_read(
     is_full_file: bool,
     line_count: int | None,
 ) -> str | None:
-    agency = _safe_agency_dir(project)
+    """Read-only check whether ``read_file`` is already covered by prior reads."""
+    agency = _existing_agency_dir(project)
     if agency is None:
         return None
 
-    state_file = f"agy-reads-{_conversation_key(data)}.json"
-    state_path = agency / state_file
+    state_path = agency / f"agy-reads-{_conversation_key(data)}.json"
     if _is_symlink_safe(state_path):
         return None
 
-    resolved_path = str(resolved)
     raw_state = _load_guard_state(state_path)
+    if not raw_state:
+        return None
+
     seen_call_ids = _string_list(raw_state.get("seen_call_ids"))
     tool_call_id = _extract_tool_call_id(data)
     if tool_call_id and tool_call_id in seen_call_ids:
         return None
 
-    records = _read_state_records(state_path)
+    resolved_path = str(resolved)
+    matching: list[tuple[int, int | None]] = []
+    for rec in _parse_read_records(raw_state):
+        if rec["resolved_path"] == resolved_path and rec["mtime_ns"] == mtime_ns:
+            start_val = rec["start_line"]
+            end_val = rec["end_line"]
+            assert isinstance(start_val, int)
+            assert end_val is None or isinstance(end_val, int)
+            matching.append((start_val, end_val))
+
+    if not matching:
+        return None
+
+    merged = _merge_read_intervals(matching)
+    covered = _intervals_cover(merged, req_start, req_end)
+    if not covered and req_end is None:
+        if line_count is None:
+            line_count = _count_text_lines(resolved)
+        if line_count is not None:
+            covered = _intervals_cover(merged, req_start, max(req_start, line_count))
+    if covered:
+        return _duplicate_read_reason(raw_path, req_start, req_end, is_full_file)
+    return None
+
+
+def _record_read(
+    data: dict[str, object],
+    project: Path,
+    *,
+    resolved: Path,
+    mtime_ns: int,
+    req_start: int,
+    req_end: int | None,
+) -> None:
+    """Atomically record a completed ``read_file`` interval into conversation dedup state."""
+    agency = _safe_agency_dir(project)
+    if agency is None:
+        return
+
+    state_file = f"agy-reads-{_conversation_key(data)}.json"
+    state_path = agency / state_file
+    if _is_symlink_safe(state_path):
+        return
+
+    raw_state = _load_guard_state(state_path)
+    seen_call_ids = _string_list(raw_state.get("seen_call_ids"))
+    tool_call_id = _extract_tool_call_id(data)
+    if tool_call_id and tool_call_id in seen_call_ids:
+        return
+
+    resolved_path = str(resolved)
     matching: list[tuple[int, int | None]] = []
     others: list[dict[str, object]] = []
-    for rec in records:
+    for rec in _parse_read_records(raw_state):
         if rec["resolved_path"] == resolved_path:
             if rec["mtime_ns"] == mtime_ns:
                 start_val = rec["start_line"]
@@ -497,17 +566,6 @@ def _check_and_record_read(
                 matching.append((start_val, end_val))
         else:
             others.append(rec)
-
-    if matching:
-        merged = _merge_read_intervals(matching)
-        covered = _intervals_cover(merged, req_start, req_end)
-        if not covered and req_end is None:
-            if line_count is None:
-                line_count = _count_text_lines(resolved)
-            if line_count is not None:
-                covered = _intervals_cover(merged, req_start, max(req_start, line_count))
-        if covered:
-            return _duplicate_read_reason(raw_path, req_start, req_end, is_full_file)
 
     new_intervals = _merge_read_intervals([*matching, (req_start, req_end)])
     updated_for_file: list[dict[str, object]] = [
@@ -523,15 +581,33 @@ def _check_and_record_read(
     updated_records = updated_records[-_MAX_READ_RECORDS:] if _MAX_READ_RECORDS > 0 else []
     new_state: dict[str, object] = {"records": updated_records}
     if tool_call_id:
-        seen_call_ids = [*seen_call_ids, tool_call_id][-_MAX_SEEN_CALL_IDS:]
+        seen_call_ids = [*seen_call_ids, tool_call_id][-_MAX_SEEN_CALL_IDS:] if _MAX_SEEN_CALL_IDS > 0 else []
     if seen_call_ids:
         new_state["seen_call_ids"] = seen_call_ids
     _save_guard_state(agency, state_file, new_state)
-    return None
+
+
+def _posttool_has_error(data: dict[str, object]) -> bool:
+    """Return True if a PostToolUse payload indicates the tool call failed."""
+    containers: list[dict[str, object]] = [data]
+    for key in ("toolResult", "toolOutput", "tool_result", "tool_output"):
+        nested = data.get(key)
+        if isinstance(nested, dict):
+            containers.append(nested)
+    for obj in containers:
+        if obj.get("isError") is True or obj.get("is_error") is True:
+            return True
+        err = obj.get("error")
+        if isinstance(err, str):
+            if err.strip():
+                return True
+        elif err:
+            return True
+    return False
 
 
 def handle_pretool_read(data: dict[str, object]) -> dict[str, object]:
-    """Handle Antigravity PreToolUse on ``read_file``."""
+    """Handle Antigravity PreToolUse on ``read_file`` (strictly read-only)."""
     _name, args = _extract_tool_call(data)
     raw_path = _extract_path(args)
     if not raw_path:
@@ -580,7 +656,7 @@ def handle_pretool_read(data: dict[str, object]) -> dict[str, object]:
     if raw_end is not None and (req_end is None or req_end < req_start):
         return {"decision": "allow"}
 
-    deny_reason = _check_and_record_read(
+    deny_reason = _check_duplicate_read(
         data,
         project,
         raw_path=raw_path,
@@ -594,6 +670,49 @@ def handle_pretool_read(data: dict[str, object]) -> dict[str, object]:
     if deny_reason is not None:
         return {"decision": "deny", "reason": deny_reason}
     return {"decision": "allow"}
+
+
+def handle_posttool_read(data: dict[str, object]) -> dict[str, object]:
+    """Handle Antigravity PostToolUse on ``read_file`` by recording dedup state."""
+    if _posttool_has_error(data):
+        return {}
+
+    _name, args = _extract_tool_call(data)
+    raw_path = _extract_path(args)
+    if not raw_path:
+        return {}
+
+    project = _resolve_project(data)
+    if _is_duplicate_workspace_hook(data, project):
+        return {}
+
+    target = _resolve_target_path(raw_path, project)
+    try:
+        st = target.stat()
+        if not stat.S_ISREG(st.st_mode):
+            return {}
+        resolved = target.resolve()
+    except OSError:
+        return {}
+
+    raw_start = _extract_line_bound(args, ("StartLine", "startLine", "start_line"))
+    raw_end = _extract_line_bound(args, ("EndLine", "endLine", "end_line"))
+    req_start = 1 if raw_start is None else _parse_positive_int(raw_start)
+    if req_start is None:
+        return {}
+    req_end = None if raw_end is None else _parse_positive_int(raw_end)
+    if raw_end is not None and (req_end is None or req_end < req_start):
+        return {}
+
+    _record_read(
+        data,
+        project,
+        resolved=resolved,
+        mtime_ns=st.st_mtime_ns,
+        req_start=req_start,
+        req_end=req_end,
+    )
+    return {}
 
 
 def _truncate_text(text: str, max_chars: int) -> str:
@@ -1143,6 +1262,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("pretool-command", help="PreToolUse handler for run_command")
     sub.add_parser("pretool-read", help="PreToolUse handler for read_file")
     sub.add_parser("posttool", help="PostToolUse handler for edit_file|write_file")
+    sub.add_parser("posttool-read", help="PostToolUse handler for read_file")
     sub.add_parser("preinvocation", help="PreInvocation per-ticket turn circuit breaker")
     return p
 
@@ -1152,6 +1272,7 @@ _HANDLERS = {
     "pretool-command": handle_pretool_command,
     "pretool-read": handle_pretool_read,
     "posttool": handle_posttool,
+    "posttool-read": handle_posttool_read,
     "preinvocation": handle_preinvocation,
 }
 

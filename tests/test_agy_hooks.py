@@ -101,15 +101,19 @@ def test_hooks_json_schema_matches_antigravity_contract() -> None:
             assert isinstance(handler["timeout"], int) and handler["timeout"] > 0
 
     post_tool = group["PostToolUse"]
-    assert isinstance(post_tool, list) and len(post_tool) == 1
-    assert post_tool[0]["matcher"] == "edit_file|write_file"
-    assert isinstance(post_tool[0]["hooks"], list) and post_tool[0]["hooks"]
-    for handler in post_tool[0]["hooks"]:
-        assert handler["type"] == "command"
-        assert handler["command"].startswith("python3 -I ./agy_hooks.py ")
-        assert ".agents/agy_hooks.py" not in handler["command"]
-        assert ".claude/hooks/" not in handler["command"]
-        assert isinstance(handler["timeout"], int) and handler["timeout"] > 0
+    assert isinstance(post_tool, list) and len(post_tool) == 2
+    post_matchers = {entry["matcher"]: entry for entry in post_tool}
+    assert set(post_matchers) == {"edit_file|write_file", "read_file"}
+    assert post_matchers["edit_file|write_file"]["hooks"][0]["command"].endswith(" posttool")
+    assert post_matchers["read_file"]["hooks"][0]["command"].endswith(" posttool-read")
+    for entry in post_tool:
+        assert isinstance(entry["hooks"], list) and entry["hooks"]
+        for handler in entry["hooks"]:
+            assert handler["type"] == "command"
+            assert handler["command"].startswith("python3 -I ./agy_hooks.py ")
+            assert ".agents/agy_hooks.py" not in handler["command"]
+            assert ".claude/hooks/" not in handler["command"]
+            assert isinstance(handler["timeout"], int) and handler["timeout"] > 0
 
     # Non-matcher lifecycle event: PreInvocation must be a flat array of command handlers
     pre_inv = group["PreInvocation"]
@@ -419,6 +423,10 @@ def test_pretool_read_denies_duplicate_full_file_and_isolates_conversations(tmp_
     assert agy.handle_pretool_read(payload_a) == {"decision": "allow"}
 
     state_file = tmp_path / ".agency" / "agy-reads-conv-a.json"
+    assert not state_file.exists()
+
+    post_a = payload_a | {"hookEventName": "PostToolUse"}
+    assert agy.handle_posttool_read(post_a) == {}
     assert state_file.is_file()
     saved = json.loads(state_file.read_text(encoding="utf-8"))
     records = saved["records"]
@@ -443,26 +451,28 @@ def test_pretool_read_denies_covered_subrange_and_merged_ranges(tmp_path: Path) 
     agy = _load()
     large = _make_python_file(tmp_path / "large.py", 70)  # 280 lines
 
-    def _call(path: str | Path, start: int | None = None, end: int | None = None) -> dict[str, Any]:
+    def _payload(
+        event: str, path: str | Path, start: int | None = None, end: int | None = None
+    ) -> dict[str, Any]:
         args: dict[str, Any] = {"Path": str(path)}
         if start is not None:
             args["StartLine"] = start
         if end is not None:
             args["EndLine"] = end
-        return agy.handle_pretool_read(
-            {
-                "hookEventName": "PreToolUse",
-                "cwd": str(tmp_path),
-                "conversationId": "conv-sub",
-                "toolCall": {"name": "read_file", "args": args},
-            }
-        )
+        return {
+            "hookEventName": event,
+            "cwd": str(tmp_path),
+            "conversationId": "conv-sub",
+            "toolCall": {"name": "read_file", "args": args},
+        }
 
-    assert _call("large.py", 1, 50) == {"decision": "allow"}
-    assert _call("large.py", 51, 100) == {"decision": "allow"}
+    assert agy.handle_pretool_read(_payload("PreToolUse", "large.py", 1, 50)) == {"decision": "allow"}
+    assert agy.handle_posttool_read(_payload("PostToolUse", "large.py", 1, 50)) == {}
+    assert agy.handle_pretool_read(_payload("PreToolUse", "large.py", 51, 100)) == {"decision": "allow"}
+    assert agy.handle_posttool_read(_payload("PostToolUse", "large.py", 51, 100)) == {}
 
     # Covered sub-range across merged [1, 100] via resolved absolute path is denied.
-    sub = _call(large.resolve(), 25, 75)
+    sub = agy.handle_pretool_read(_payload("PreToolUse", large.resolve(), 25, 75))
     assert sub["decision"] == "deny"
     assert "already read" in str(sub["reason"]).lower()
     assert "25-75" in str(sub["reason"])
@@ -470,8 +480,9 @@ def test_pretool_read_denies_covered_subrange_and_merged_ranges(tmp_path: Path) 
     # Full-file read on a small file also covers bounded sub-ranges.
     small = tmp_path / "small.py"
     small.write_text("".join(f"line_{i}\n" for i in range(30)), encoding="utf-8")
-    assert _call("small.py") == {"decision": "allow"}
-    sub_small = _call("small.py", 5, 15)
+    assert agy.handle_pretool_read(_payload("PreToolUse", "small.py")) == {"decision": "allow"}
+    assert agy.handle_posttool_read(_payload("PostToolUse", "small.py")) == {}
+    sub_small = agy.handle_pretool_read(_payload("PreToolUse", "small.py", 5, 15))
     assert sub_small["decision"] == "deny"
     assert "already read" in str(sub_small["reason"]).lower()
 
@@ -490,27 +501,29 @@ def test_pretool_read_allows_uncovered_range_and_does_not_record_line_limit_deni
         }
     )
     assert unbounded["decision"] == "deny"
+    assert not (tmp_path / ".agency" / "agy-reads-conv-uncov.json").exists()
 
-    def _call(start: int, end: int) -> dict[str, Any]:
-        return agy.handle_pretool_read(
-            {
-                "hookEventName": "PreToolUse",
-                "cwd": str(tmp_path),
-                "conversationId": "conv-uncov",
-                "toolCall": {
-                    "name": "read_file",
-                    "args": {"Path": "large.py", "StartLine": start, "EndLine": end},
-                },
-            }
-        )
+    def _payload(event: str, start: int, end: int) -> dict[str, Any]:
+        return {
+            "hookEventName": event,
+            "cwd": str(tmp_path),
+            "conversationId": "conv-uncov",
+            "toolCall": {
+                "name": "read_file",
+                "args": {"Path": "large.py", "StartLine": start, "EndLine": end},
+            },
+        }
 
-    assert _call(1, 50) == {"decision": "allow"}
+    assert agy.handle_pretool_read(_payload("PreToolUse", 1, 50)) == {"decision": "allow"}
+    assert agy.handle_posttool_read(_payload("PostToolUse", 1, 50)) == {}
     # Partially overlapping range with uncovered lines [51, 100] is allowed and merges.
-    assert _call(40, 100) == {"decision": "allow"}
+    assert agy.handle_pretool_read(_payload("PreToolUse", 40, 100)) == {"decision": "allow"}
+    assert agy.handle_posttool_read(_payload("PostToolUse", 40, 100)) == {}
     # Disjoint uncovered range is allowed.
-    assert _call(150, 200) == {"decision": "allow"}
+    assert agy.handle_pretool_read(_payload("PreToolUse", 150, 200)) == {"decision": "allow"}
+    assert agy.handle_posttool_read(_payload("PostToolUse", 150, 200)) == {}
     # Now [10, 90] is covered by the merged [1, 100] range and denied.
-    assert _call(10, 90)["decision"] == "deny"
+    assert agy.handle_pretool_read(_payload("PreToolUse", 10, 90))["decision"] == "deny"
 
 
 def test_pretool_read_allows_reread_after_mtime_change_and_updates_state(tmp_path: Path) -> None:
@@ -519,26 +532,29 @@ def test_pretool_read_allows_reread_after_mtime_change_and_updates_state(tmp_pat
     target.write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
     os.utime(target, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
 
-    payload = {
+    pre_payload = {
         "hookEventName": "PreToolUse",
         "cwd": str(tmp_path),
         "conversationId": "conv-edit",
         "toolCall": {"name": "read_file", "args": {"Path": str(target), "StartLine": 1, "EndLine": 3}},
     }
-    assert agy.handle_pretool_read(payload) == {"decision": "allow"}
-    assert agy.handle_pretool_read(payload)["decision"] == "deny"
+    post_payload = pre_payload | {"hookEventName": "PostToolUse"}
+    assert agy.handle_pretool_read(pre_payload) == {"decision": "allow"}
+    assert agy.handle_posttool_read(post_payload) == {}
+    assert agy.handle_pretool_read(pre_payload)["decision"] == "deny"
 
     # Simulate file edit changing mtime_ns.
     target.write_text("a = 1\nb = 20\nc = 3\n", encoding="utf-8")
     new_mtime = 1_700_000_001_000_000_000
     os.utime(target, ns=(new_mtime, new_mtime))
 
-    assert agy.handle_pretool_read(payload) == {"decision": "allow"}
+    assert agy.handle_pretool_read(pre_payload) == {"decision": "allow"}
+    assert agy.handle_posttool_read(post_payload) == {}
     saved = json.loads((tmp_path / ".agency" / "agy-reads-conv-edit.json").read_text(encoding="utf-8"))
     assert len(saved["records"]) == 1
     assert saved["records"][0]["mtime_ns"] == new_mtime
     # Second read at the new mtime_ns is denied again.
-    assert agy.handle_pretool_read(payload)["decision"] == "deny"
+    assert agy.handle_pretool_read(pre_payload)["decision"] == "deny"
 
 
 def test_pretool_read_fails_open_on_missing_file_stat_error_or_unwritable_state(
@@ -546,7 +562,7 @@ def test_pretool_read_fails_open_on_missing_file_stat_error_or_unwritable_state(
 ) -> None:
     agy = _load()
 
-    # Missing file -> allow.
+    # Missing file -> allow on pretool, {} on posttool.
     missing_payload = {
         "hookEventName": "PreToolUse",
         "cwd": str(tmp_path),
@@ -554,11 +570,32 @@ def test_pretool_read_fails_open_on_missing_file_stat_error_or_unwritable_state(
         "toolCall": {"name": "read_file", "args": {"Path": "missing.py"}},
     }
     assert agy.handle_pretool_read(missing_payload) == {"decision": "allow"}
+    assert agy.handle_posttool_read(missing_payload | {"hookEventName": "PostToolUse"}) == {}
     assert agy.handle_pretool_read(missing_payload) == {"decision": "allow"}
 
-    # stat() failure -> allow.
+    # Non-regular file (directory) & invalid line bounds -> fail open returning {}.
+    subdir = tmp_path / "subdir"
+    subdir.mkdir()
+    dir_payload = {
+        "hookEventName": "PostToolUse",
+        "cwd": str(tmp_path),
+        "conversationId": "conv-failopen",
+        "toolCall": {"name": "read_file", "args": {"Path": str(subdir)}},
+    }
+    assert agy.handle_posttool_read(dir_payload) == {}
+
+    # stat() failure -> allow / {}.
     existing = tmp_path / "app.py"
     existing.write_text("x = 1\n", encoding="utf-8")
+    invalid_bounds_payload = {
+        "hookEventName": "PostToolUse",
+        "cwd": str(tmp_path),
+        "conversationId": "conv-failopen",
+        "toolCall": {"name": "read_file", "args": {"Path": str(existing), "StartLine": 10, "EndLine": 5}},
+    }
+    assert agy.handle_posttool_read(invalid_bounds_payload) == {}
+    assert not (tmp_path / ".agency" / "agy-reads-conv-failopen.json").exists()
+
     orig_stat = Path.stat
 
     def flaky_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
@@ -574,11 +611,13 @@ def test_pretool_read_fails_open_on_missing_file_stat_error_or_unwritable_state(
         "toolCall": {"name": "read_file", "args": {"Path": str(existing)}},
     }
     assert agy.handle_pretool_read(existing_payload) == {"decision": "allow"}
+    assert agy.handle_posttool_read(existing_payload | {"hookEventName": "PostToolUse"}) == {}
     monkeypatch.undo()
 
-    # State write failure -> allow (both via _save_guard_state failure and symlinked .agency).
+    # State write failure -> fail open (both via _save_guard_state failure and symlinked .agency).
     monkeypatch.setattr(agy, "_save_guard_state", lambda *_a, **_kw: False)
     assert agy.handle_pretool_read(existing_payload) == {"decision": "allow"}
+    assert agy.handle_posttool_read(existing_payload | {"hookEventName": "PostToolUse"}) == {}
     assert agy.handle_pretool_read(existing_payload) == {"decision": "allow"}
     monkeypatch.undo()
 
@@ -596,6 +635,7 @@ def test_pretool_read_fails_open_on_missing_file_stat_error_or_unwritable_state(
         "toolCall": {"name": "read_file", "args": {"Path": str(sym_file)}},
     }
     assert agy.handle_pretool_read(sym_payload) == {"decision": "allow"}
+    assert agy.handle_posttool_read(sym_payload | {"hookEventName": "PostToolUse"}) == {}
     assert agy.handle_pretool_read(sym_payload) == {"decision": "allow"}
 
 
@@ -606,15 +646,14 @@ def test_pretool_read_caps_and_prunes_recorded_state(tmp_path: Path, monkeypatch
     for idx in range(5):
         f = tmp_path / f"f{idx}.py"
         f.write_text(f"x = {idx}\n", encoding="utf-8")
-        res = agy.handle_pretool_read(
-            {
-                "hookEventName": "PreToolUse",
-                "cwd": str(tmp_path),
-                "conversationId": "conv-cap",
-                "toolCall": {"name": "read_file", "args": {"Path": str(f)}},
-            }
-        )
-        assert res == {"decision": "allow"}
+        pre_payload = {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "conversationId": "conv-cap",
+            "toolCall": {"name": "read_file", "args": {"Path": str(f)}},
+        }
+        assert agy.handle_pretool_read(pre_payload) == {"decision": "allow"}
+        assert agy.handle_posttool_read(pre_payload | {"hookEventName": "PostToolUse"}) == {}
 
     saved = json.loads((tmp_path / ".agency" / "agy-reads-conv-cap.json").read_text(encoding="utf-8"))
     records = saved["records"]
@@ -810,6 +849,28 @@ def test_cli_isolated_mode_and_fail_closed_on_bad_json(repo: Path) -> None:
     )
     assert post_proc.returncode == 0
     assert json.loads(post_proc.stdout) == {}
+
+    post_read_proc = subprocess.run(
+        [sys.executable, "-I", str(AGY_HOOKS_PATH), "posttool-read"],
+        input=json.dumps({"toolCall": {"name": "read_file", "args": {"Path": "app.py"}}}),
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert post_read_proc.returncode == 0
+    assert json.loads(post_read_proc.stdout) == {}
+
+    post_read_bad = subprocess.run(
+        [sys.executable, "-I", str(AGY_HOOKS_PATH), "posttool-read"],
+        input="{not valid json",
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert post_read_bad.returncode == 0
+    assert json.loads(post_read_bad.stdout) == {}
 
     inv_proc = subprocess.run(
         [sys.executable, "-I", str(AGY_HOOKS_PATH), "preinvocation"],
@@ -1469,20 +1530,23 @@ def test_pretool_read_is_idempotent_for_same_tool_call_id(tmp_path: Path) -> Non
     target = tmp_path / "doc.md"
     target.write_text("# Hello\nworld\n", encoding="utf-8")
 
-    payload = {
+    pre_payload = {
         "hookEventName": "PreToolUse",
         "cwd": str(tmp_path),
         "conversationId": "conv-call-id",
         "toolCall": {"id": "toolu_01", "name": "read_file", "args": {"Path": str(target)}},
     }
-    # First invocation records the read and allows it.
-    assert agy.handle_pretool_read(payload) == {"decision": "allow"}
+    post_payload = pre_payload | {"hookEventName": "PostToolUse"}
+    # PreToolUse allows without recording; PostToolUse records the read and toolCall.id.
+    assert agy.handle_pretool_read(pre_payload) == {"decision": "allow"}
+    assert agy.handle_posttool_read(post_payload) == {}
     # Repeated invocation with the exact same toolCall.id (e.g. duplicate hook or retry) still allows.
-    assert agy.handle_pretool_read(payload) == {"decision": "allow"}
+    assert agy.handle_pretool_read(pre_payload) == {"decision": "allow"}
+    assert agy.handle_posttool_read(post_payload) == {}
 
     # A subsequent read with a new toolCall.id is denied as a duplicate.
     second = {
-        **payload,
+        **pre_payload,
         "toolCall": {"id": "toolu_02", "name": "read_file", "args": {"Path": str(target)}},
     }
     dup = agy.handle_pretool_read(second)
@@ -1535,18 +1599,18 @@ def test_multiroot_workspace_only_runs_primary_hook_instance(tmp_path: Path) -> 
     )
 
     # End-to-end subprocess check: firing both repo_a and repo_b hooks on the same read_file
-    # (even without toolCall.id) must allow the first read and only count 1 turn on PreInvocation.
+    # (even without toolCall.id) must allow the first read, record once in PostToolUse,
+    # deny the second read, and only count 1 turn on PreInvocation.
     doc = repo_a / "README.md"
     doc.write_text("# Groundhog\n", encoding="utf-8")
-    read_payload = json.dumps(
-        {
-            "hookEventName": "PreToolUse",
-            "cwd": str(repo_a),
-            "workspacePaths": [str(repo_a), str(repo_b)],
-            "conversationId": "conv-multi",
-            "toolCall": {"name": "read_file", "args": {"Path": str(doc)}},
-        }
-    )
+    read_base = {
+        "cwd": str(repo_a),
+        "workspacePaths": [str(repo_a), str(repo_b)],
+        "conversationId": "conv-multi",
+        "toolCall": {"name": "read_file", "args": {"Path": str(doc)}},
+    }
+    pre_read_payload = json.dumps(read_base | {"hookEventName": "PreToolUse"})
+    post_read_payload = json.dumps(read_base | {"hookEventName": "PostToolUse"})
 
     def _run_hook(repo: Path, subcmd: str, payload_json: str) -> dict[str, object]:
         proc = subprocess.run(
@@ -1560,12 +1624,16 @@ def test_multiroot_workspace_only_runs_primary_hook_instance(tmp_path: Path) -> 
         assert proc.returncode == 0, proc.stderr
         return json.loads(proc.stdout)
 
-    # First read: repo_a records & allows, repo_b no-ops & allows (no false-positive self-denial).
-    assert _run_hook(repo_a, "pretool-read", read_payload) == {"decision": "allow"}
-    assert _run_hook(repo_b, "pretool-read", read_payload) == {"decision": "allow"}
+    # First read: both pretool-read hooks allow without writing state; posttool-read records once.
+    assert _run_hook(repo_a, "pretool-read", pre_read_payload) == {"decision": "allow"}
+    assert _run_hook(repo_b, "pretool-read", pre_read_payload) == {"decision": "allow"}
+    assert not (repo_a / ".agency" / "agy-reads-conv-multi.json").exists()
+    assert _run_hook(repo_a, "posttool-read", post_read_payload) == {}
+    assert _run_hook(repo_b, "posttool-read", post_read_payload) == {}
+    assert (repo_a / ".agency" / "agy-reads-conv-multi.json").is_file()
 
     # Second read: repo_a denies as duplicate.
-    second_res = _run_hook(repo_a, "pretool-read", read_payload)
+    second_res = _run_hook(repo_a, "pretool-read", pre_read_payload)
     assert second_res["decision"] == "deny"
     assert "already read" in str(second_res["reason"]).lower()
 
@@ -1584,3 +1652,202 @@ def test_multiroot_workspace_only_runs_primary_hook_instance(tmp_path: Path) -> 
         (repo_a / ".agency" / "agy-turns-conv-conv-multi.json").read_text(encoding="utf-8")
     )
     assert turns_state["turns"] == 1
+
+
+def test_pretool_read_is_strictly_read_only(tmp_path: Path) -> None:
+    agy = _load()
+    target = tmp_path / "mod.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+
+    payload = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(tmp_path),
+        "conversationId": "conv-ro",
+        "toolCall": {"id": "call-1", "name": "read_file", "args": {"Path": str(target)}},
+    }
+    # Repeated pretool-read calls on a clean project must never create .agency/ or state files.
+    assert agy.handle_pretool_read(payload) == {"decision": "allow"}
+    assert agy.handle_pretool_read(payload) == {"decision": "allow"}
+    assert not (tmp_path / ".agency").exists()
+
+    # Once state exists, pretool-read (both allow and deny paths) must never mutate it.
+    assert agy.handle_posttool_read(payload | {"hookEventName": "PostToolUse"}) == {}
+    state_file = tmp_path / ".agency" / "agy-reads-conv-ro.json"
+    before_text = state_file.read_text(encoding="utf-8")
+    before_mtime = state_file.stat().st_mtime_ns
+
+    other = tmp_path / "other.py"
+    other.write_text("y = 2\n", encoding="utf-8")
+    allow_other = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(tmp_path),
+        "conversationId": "conv-ro",
+        "toolCall": {"id": "call-2", "name": "read_file", "args": {"Path": str(other)}},
+    }
+    deny_same = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(tmp_path),
+        "conversationId": "conv-ro",
+        "toolCall": {"id": "call-3", "name": "read_file", "args": {"Path": str(target)}},
+    }
+    assert agy.handle_pretool_read(allow_other) == {"decision": "allow"}
+    assert agy.handle_pretool_read(deny_same)["decision"] == "deny"
+    assert state_file.read_text(encoding="utf-8") == before_text
+    assert state_file.stat().st_mtime_ns == before_mtime
+
+
+def test_posttool_read_skips_error_payloads(tmp_path: Path) -> None:
+    agy = _load()
+    target = tmp_path / "mod.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+
+    base = {
+        "hookEventName": "PostToolUse",
+        "cwd": str(tmp_path),
+        "conversationId": "conv-err",
+        "toolCall": {"name": "read_file", "args": {"Path": str(target)}},
+    }
+    error_variants = [
+        base | {"isError": True},
+        base | {"is_error": True},
+        base | {"error": "permission denied"},
+        base | {"error": {"message": "boom"}},
+        base | {"toolResult": {"isError": True, "content": "failed"}},
+        base | {"toolResult": {"is_error": True}},
+        base | {"toolResult": {"error": "failed"}},
+        base | {"toolOutput": {"isError": True}},
+        base | {"toolOutput": {"error": "io error"}},
+    ]
+    state_file = tmp_path / ".agency" / "agy-reads-conv-err.json"
+    for variant in error_variants:
+        assert agy.handle_posttool_read(variant) == {}
+        assert not state_file.exists()
+
+    # Non-error payloads (falsy error flags / empty error string) record normally.
+    ok_payload = base | {
+        "isError": False,
+        "error": "",
+        "toolResult": {"isError": False, "content": "x = 1\n"},
+    }
+    assert agy.handle_posttool_read(ok_payload) == {}
+    assert state_file.is_file()
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert len(saved["records"]) == 1
+
+
+def test_posttool_read_deduplicates_multiroot_and_seen_call_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agy = _load()
+    repo_a = tmp_path / "repo_a"
+    repo_b = tmp_path / "repo_b"
+    for r in (repo_a, repo_b):
+        agents = r / ".agents"
+        agents.mkdir(parents=True)
+        (agents / "agy_hooks.py").write_text("# stub\n", encoding="utf-8")
+        (agents / "hooks.json").write_text("{}\n", encoding="utf-8")
+
+    doc = repo_a / "notes.md"
+    doc.write_text("line1\nline2\nline3\n", encoding="utf-8")
+
+    # Secondary root no-ops on posttool-read and does not write state.
+    multi_payload = {
+        "hookEventName": "PostToolUse",
+        "cwd": str(repo_a),
+        "workspacePaths": [str(repo_a), str(repo_b)],
+        "conversationId": "conv-post-dedup",
+        "toolCall": {"id": "call-a", "name": "read_file", "args": {"Path": str(doc)}},
+    }
+    monkeypatch.setattr(agy, "_is_duplicate_workspace_hook", lambda _d, _p: True)
+    assert agy.handle_posttool_read(multi_payload) == {}
+    assert not (repo_a / ".agency").exists()
+    monkeypatch.undo()
+
+    # Primary root records once and deduplicates repeated toolCall.id + caps seen_call_ids.
+    monkeypatch.setattr(agy, "_MAX_SEEN_CALL_IDS", 2)
+    save_calls = 0
+    orig_save = agy._save_guard_state
+
+    def counting_save(*args: Any, **kwargs: Any) -> bool:
+        nonlocal save_calls
+        save_calls += 1
+        return orig_save(*args, **kwargs)
+
+    monkeypatch.setattr(agy, "_save_guard_state", counting_save)
+    assert agy.handle_posttool_read(multi_payload) == {}
+    assert save_calls == 1
+    # Same toolCall.id is a no-op (no extra write).
+    assert agy.handle_posttool_read(multi_payload) == {}
+    assert save_calls == 1
+
+    # Additional distinct call IDs respect _MAX_SEEN_CALL_IDS cap.
+    for cid in ("call-b", "call-c"):
+        p = multi_payload | {
+            "toolCall": {"id": cid, "name": "read_file", "args": {"Path": str(doc)}},
+        }
+        assert agy.handle_posttool_read(p) == {}
+    saved = json.loads((repo_a / ".agency" / "agy-reads-conv-post-dedup.json").read_text(encoding="utf-8"))
+    assert saved["seen_call_ids"] == ["call-b", "call-c"]
+
+
+def test_mixed_version_multiroot_read_does_not_self_deny(tmp_path: Path) -> None:
+    agy = _load()
+    repo_primary = tmp_path / "repo_primary"
+    repo_legacy = tmp_path / "repo_legacy"
+    for r in (repo_primary, repo_legacy):
+        (r / ".agents").mkdir(parents=True)
+
+    doc = repo_primary / "guide.md"
+    doc.write_text("# Guide\nbody\n", encoding="utf-8")
+
+    # Simulate a legacy secondary workspace hook that still writes read state during PreToolUse.
+    def _legacy_pretool_read(payload: dict[str, object]) -> dict[str, object]:
+        project = agy._resolve_project(payload)
+        _name, args = agy._extract_tool_call(payload)
+        target = agy._resolve_target_path(agy._extract_path(args), project)
+        st = target.stat()
+        resolved = target.resolve()
+        deny = agy._check_duplicate_read(
+            payload,
+            project,
+            raw_path=agy._extract_path(args),
+            resolved=resolved,
+            mtime_ns=st.st_mtime_ns,
+            req_start=1,
+            req_end=None,
+            is_full_file=True,
+            line_count=None,
+        )
+        if deny is not None:
+            return {"decision": "deny", "reason": deny}
+        agy._record_read(
+            payload,
+            project,
+            resolved=resolved,
+            mtime_ns=st.st_mtime_ns,
+            req_start=1,
+            req_end=None,
+        )
+        return {"decision": "allow"}
+
+    # Order 1: primary (read-only) runs first, then legacy secondary runs (even without toolCall.id).
+    payload_no_id: dict[str, object] = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(repo_primary),
+        "workspacePaths": [str(repo_primary), str(repo_legacy)],
+        "conversationId": "conv-mixed-1",
+        "toolCall": {"name": "read_file", "args": {"Path": str(doc)}},
+    }
+    assert agy.handle_pretool_read(payload_no_id) == {"decision": "allow"}
+    assert _legacy_pretool_read(payload_no_id) == {"decision": "allow"}
+
+    # Order 2: legacy secondary runs first (writing seen_call_ids), then primary runs with same toolCall.id.
+    payload_with_id: dict[str, object] = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(repo_primary),
+        "workspacePaths": [str(repo_primary), str(repo_legacy)],
+        "conversationId": "conv-mixed-2",
+        "toolCall": {"id": "toolu_mixed_1", "name": "read_file", "args": {"Path": str(doc)}},
+    }
+    assert _legacy_pretool_read(payload_with_id) == {"decision": "allow"}
+    assert agy.handle_pretool_read(payload_with_id) == {"decision": "allow"}
