@@ -225,6 +225,86 @@ def test_pretool_command_main_session_allows_safe_push_denies_main_push(repo: Pa
     assert bad["decision"] == "deny"
 
 
+def test_pretool_command_main_session_honours_minus_c_for_push_diff_check(repo: Path, tmp_path: Path) -> None:
+    agy = _load()
+
+    # In the hook's current workspace (`repo`), `agent/foo-clean` touches a protected path
+    # and `agent/foo-dirty` is clean — the exact inverse of `other`.
+    _git(repo, "switch", "-qc", "agent/foo-clean", "main")
+    (repo / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+    (repo / ".github" / "workflows" / "local_bad.yml").write_text("bad\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "local protected change")
+    _git(repo, "switch", "-qc", "agent/foo-dirty", "main")
+    (repo / "local_ok.py").write_text("ok = True\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "local clean change")
+    _git(repo, "switch", "-q", "main")
+
+    # Separate target repo `other` where `agent/foo-clean` is safe and `agent/foo-dirty` touches CI.
+    other_bare = tmp_path / "other-remote.git"
+    other = tmp_path / "other-repo"
+    _git(tmp_path, "init", "--bare", str(other_bare))
+    _git(tmp_path, "clone", str(other_bare), str(other))
+    _git(other, "config", "user.email", "test@example.com")
+    _git(other, "config", "user.name", "Test")
+    _git(other, "checkout", "-b", "main")
+    (other / "README.md").write_text("other\n", encoding="utf-8")
+    _git(other, "add", ".")
+    _git(other, "commit", "-qm", "init")
+    _git(other, "push", "-u", "origin", "main")
+
+    _git(other, "switch", "-qc", "agent/foo-clean", "main")
+    (other / "src.py").write_text("x = 1\n", encoding="utf-8")
+    _git(other, "add", ".")
+    _git(other, "commit", "-qm", "clean change")
+
+    _git(other, "switch", "-qc", "agent/foo-dirty", "main")
+    (other / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+    (other / ".github" / "workflows" / "ci.yml").write_text("evil\n", encoding="utf-8")
+    _git(other, "add", ".")
+    _git(other, "commit", "-qm", "protected change")
+    _git(other, "switch", "-q", "main")
+
+    for flag in (f"-C {other}", f"-C{other}"):
+        allow_res = agy.handle_pretool_command(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(repo),
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": f"agent-git {flag} push -u origin agent/foo-clean"},
+                },
+            }
+        )
+        assert allow_res == {"decision": "allow"}
+
+        deny_res = agy.handle_pretool_command(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(repo),
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": f"agent-git {flag} push -u origin agent/foo-dirty"},
+                },
+            }
+        )
+        assert deny_res["decision"] == "deny"
+        assert ".github/workflows/ci.yml" in str(deny_res["reason"])
+
+    chained_allow = agy.handle_pretool_command(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(repo),
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": f"echo ok && agent-git -C {other} push -u origin agent/foo-clean"},
+            },
+        }
+    )
+    assert chained_allow == {"decision": "allow"}
+
+
 def test_pretool_command_detects_antigravity_worktree_as_subagent(tmp_path: Path) -> None:
     agy = _load()
     wt = tmp_path / ".gemini" / "antigravity" / "worktrees" / "abc" / "subagent-Implementer-36"
@@ -365,6 +445,55 @@ def test_pretool_read_allows_large_files_when_bounded(tmp_path: Path) -> None:
         }
     )
     assert res_start_only == {"decision": "allow"}
+
+
+def test_pretool_read_denies_large_file_when_startline_or_span_exceeds_limit(tmp_path: Path) -> None:
+    agy = _load()
+    large = _make_python_file(tmp_path / "large.py", 70)  # 281 lines
+    line_count = len(large.read_text(encoding="utf-8").splitlines())
+    assert line_count > agy.READ_LINE_LIMIT
+
+    for args in (
+        {"Path": "large.py", "StartLine": 1},
+        {"Path": "large.py", "StartLine": 2},
+        {"Path": "large.py", "startLine": 30},
+        {"Path": "large.py", "StartLine": 1, "EndLine": 251},
+        {"Path": "large.py", "StartLine": 10, "EndLine": 265},
+        {"Path": "large.py", "EndLine": 260},
+    ):
+        res = agy.handle_pretool_read(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(tmp_path),
+                "conversationId": "conv-bypass",
+                "toolCall": {"name": "read_file", "args": args},
+            }
+        )
+        assert res["decision"] == "deny", f"expected deny for {args}"
+        reason = str(res["reason"])
+        assert str(line_count) in reason
+        assert "StartLine" in reason and "EndLine" in reason
+        assert "fn_0:1-3" in reason
+
+    assert not (tmp_path / ".agency" / "agy-reads-conv-bypass.json").exists()
+
+    # Exact 250-line window and small-file over-end reads are still allowed.
+    assert agy.handle_pretool_read(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "toolCall": {"name": "read_file", "args": {"Path": "large.py", "StartLine": 1, "EndLine": 250}},
+        }
+    ) == {"decision": "allow"}
+    small = tmp_path / "small.py"
+    small.write_text("".join(f"x_{i} = {i}\n" for i in range(100)), encoding="utf-8")
+    assert agy.handle_pretool_read(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "toolCall": {"name": "read_file", "args": {"Path": "small.py", "StartLine": 1, "EndLine": 400}},
+        }
+    ) == {"decision": "allow"}
 
 
 def test_pretool_read_denies_large_plain_text_without_symbols(tmp_path: Path) -> None:
@@ -1182,6 +1311,85 @@ def test_preinvocation_context_ceiling_auto_handoff_and_grace_window(
     state["ctx_handoff_completed"] = True
     state_path.write_text(json.dumps(state), encoding="utf-8")
     assert agy.handle_preinvocation(payload) == {"decision": "allow"}
+
+
+def test_preinvocation_skips_context_and_auto_handoff_for_subagents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agy = _load()
+    now = 1_800_000_000.0
+    monkeypatch.setattr(agy.time, "time", lambda: now)
+
+    tr = _write_transcript(
+        tmp_path / "tr.jsonl",
+        [
+            {
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 500),
+                "model": "gemini-4-hydrogen-medium",
+                "input_tokens": 10_000,
+                "cache_read_tokens": 175_000,
+            }
+        ],
+    )
+
+    wt = tmp_path / ".worktrees" / "t-105"
+    wt.mkdir(parents=True)
+    subagent_payloads: list[dict[str, Any]] = [
+        {
+            "hookEventName": "PreInvocation",
+            "cwd": str(tmp_path),
+            "conversationId": "sub-conv-1",
+            "transcriptPath": str(tr),
+            "modelName": "gemini-4-hydrogen-medium",
+            "agentType": "implementer",
+        },
+        {
+            "hookEventName": "PreInvocation",
+            "cwd": str(tmp_path),
+            "conversationId": "sub-conv-2",
+            "transcriptPath": str(tr),
+            "modelName": "gemini-4-hydrogen-medium",
+            "isSubagent": True,
+        },
+        {
+            "hookEventName": "PreInvocation",
+            "cwd": str(wt),
+            "conversationId": "sub-conv-3",
+            "transcriptPath": str(tr),
+            "modelName": "gemini-4-hydrogen-medium",
+        },
+    ]
+
+    for payload in subagent_payloads:
+        assert agy.handle_preinvocation(payload) == {"decision": "allow"}
+
+    # Even in terminate mode or at warn-level context + cold-resume, subagents never get handoff prompts.
+    monkeypatch.setenv("AGENCY_CTX_HALT_MODE", "terminate")
+    assert agy.handle_preinvocation(subagent_payloads[0]) == {"decision": "allow"}
+
+    _write_transcript(
+        tr,
+        [
+            {
+                "step_index": 5,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 500),
+                "model": "gemini-4-hydrogen-medium",
+                "input_tokens": 5_000,
+                "cache_read_tokens": 120_000,
+            }
+        ],
+    )
+    assert agy.handle_preinvocation(subagent_payloads[0]) == {"decision": "allow"}
+
+    # Model switch guard still applies to subagents (without injecting handoff).
+    switched = agy.handle_preinvocation(subagent_payloads[0] | {"modelName": "claude-sonnet-5-5"})
+    assert switched.get("terminationBehavior") == ""
+    msg = switched["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "pinned" in msg.lower()
+    assert "STATUS.md" not in msg and "agency-ops handoff" not in msg
 
 
 def test_preinvocation_context_ceiling_env_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

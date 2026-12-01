@@ -285,6 +285,69 @@ def _trim_script_ref(project: Path) -> str:
     return str(trim_path)
 
 
+def _git_push_project(segment: str, project: Path) -> Path:
+    """Resolve effective repo directory from leading ``git -C <dir>`` / ``-C<dir>`` flags."""
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        return project
+    git_idx = next(
+        (i for i, tok in enumerate(tokens) if Path(tok).name in {"git", "agent-git"}),
+        None,
+    )
+    if git_idx is None:
+        return project
+
+    target = project
+    i = git_idx + 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            break
+        if tok == "-C":
+            if i + 1 < len(tokens):
+                raw_dir = tokens[i + 1]
+                if raw_dir:
+                    cand = Path(os.path.expanduser(raw_dir))
+                    target = cand if cand.is_absolute() else (target / cand)
+                i += 2
+                continue
+            break
+        if tok.startswith("-C") and len(tok) > 2:
+            cand = Path(os.path.expanduser(tok[2:]))
+            target = cand if cand.is_absolute() else (target / cand)
+            i += 1
+            continue
+        if tok in _GIT_VAL_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        break
+    return target
+
+
+def _main_bash_denial(cmd: str, project: Path) -> str | None:
+    """Run ``gtq.main_tool_denial`` while honouring ``-C <dir>`` on push commands."""
+    if not gtq.GIT_PUSH.search(cmd):
+        return gtq.main_tool_denial("Bash", {"command": cmd}, project)
+    segments = gtq.SEGMENT_SPLIT.split(cmd)
+    if len(segments) == 1:
+        return gtq.main_tool_denial("Bash", {"command": cmd}, _git_push_project(cmd, project))
+    non_push = "\n".join(seg for seg in segments if not gtq.GIT_PUSH.search(seg))
+    if non_push:
+        reason = gtq.main_tool_denial("Bash", {"command": non_push}, project)
+        if reason:
+            return reason
+    for seg in segments:
+        if gtq.GIT_PUSH.search(seg):
+            reason = gtq.main_tool_denial("Bash", {"command": seg}, _git_push_project(seg, project))
+            if reason:
+                return reason
+    return None
+
+
 def handle_pretool_command(data: dict[str, object]) -> dict[str, object]:
     """Handle Antigravity PreToolUse on ``run_command``."""
     _name, args = _extract_tool_call(data)
@@ -305,7 +368,7 @@ def handle_pretool_command(data: dict[str, object]) -> dict[str, object]:
     if is_agy_subagent(data):
         reason = gtq.subagent_tool_denial("Bash", {"command": cmd})
     else:
-        reason = gtq.main_tool_denial("Bash", {"command": cmd}, project)
+        reason = _main_bash_denial(cmd, project)
 
     if reason:
         return {"decision": "deny", "reason": f"groundhog-agency: {reason}"}
@@ -651,24 +714,26 @@ def handle_pretool_read(data: dict[str, object]) -> dict[str, object]:
     raw_end = _extract_line_bound(args, ("EndLine", "endLine", "end_line"))
     is_full_file = raw_start is None and raw_end is None
 
-    line_count: int | None = None
-    if is_full_file:
-        line_count = _count_text_lines(resolved)
-        if line_count is not None and line_count > READ_LINE_LIMIT:
-            outline = _format_outline(resolved)
-            reason = (
-                f"groundhog-agency: {raw_path} is {line_count} lines (>{READ_LINE_LIMIT}). "
-                f"Re-call read_file with StartLine and EndLine.\n"
-                f"repomap.py outline {raw_path}:\n{outline}"
-            )
-            return {"decision": "deny", "reason": reason}
-
     req_start = 1 if raw_start is None else _parse_positive_int(raw_start)
     if req_start is None:
         return {"decision": "allow"}
     req_end = None if raw_end is None else _parse_positive_int(raw_end)
     if raw_end is not None and (req_end is None or req_end < req_start):
         return {"decision": "allow"}
+
+    line_count: int | None = None
+    if req_end is None or (req_end - req_start + 1) > READ_LINE_LIMIT:
+        line_count = _count_text_lines(resolved)
+        if line_count is not None and line_count > READ_LINE_LIMIT:
+            span = (line_count - req_start + 1) if req_end is None else (req_end - req_start + 1)
+            if span > READ_LINE_LIMIT:
+                outline = _format_outline(resolved)
+                reason = (
+                    f"groundhog-agency: {raw_path} is {line_count} lines (>{READ_LINE_LIMIT}). "
+                    f"Re-call read_file with StartLine and EndLine.\n"
+                    f"repomap.py outline {raw_path}:\n{outline}"
+                )
+                return {"decision": "deny", "reason": reason}
 
     deny_reason = _check_duplicate_read(
         data,
@@ -1236,16 +1301,18 @@ def _evaluate_transcript_guards(data: dict[str, object], project: Path) -> dict[
     state_file = f"agy-guards-{_conversation_key(data)}.json"
     state = _load_guard_state(agency / state_file) if agency is not None else {}
     step_key = _step_marker_key(latest)
+    subagent = is_agy_subagent(data)
 
-    if tokens >= ctx_halt:
+    if not subagent and tokens >= ctx_halt:
         return _handle_ctx_halt(tokens, ctx_halt, agency, state_file, state)
 
     warnings: list[str] = []
-    cold_halt, cold_warn = _check_cold_resume(latest, tokens, step_key, agency, state_file, state)
-    if cold_halt is not None:
-        return cold_halt
-    if cold_warn:
-        warnings.append(cold_warn)
+    if not subagent:
+        cold_halt, cold_warn = _check_cold_resume(latest, tokens, step_key, agency, state_file, state)
+        if cold_halt is not None:
+            return cold_halt
+        if cold_warn:
+            warnings.append(cold_warn)
 
     switch_halt, switch_warn = _check_model_switch(data, latest, tokens, step_key, agency, state_file, state)
     if switch_halt is not None:
@@ -1253,7 +1320,7 @@ def _evaluate_transcript_guards(data: dict[str, object], project: Path) -> dict[
     if switch_warn:
         warnings.append(switch_warn)
 
-    if tokens >= ctx_warn and not bool(state.get("ctx_warned")):
+    if not subagent and tokens >= ctx_warn and not bool(state.get("ctx_warned")):
         state["ctx_warned"] = True
         if agency is None or _save_guard_state(agency, state_file, state):
             warnings.append(
