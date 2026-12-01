@@ -16,7 +16,7 @@ Turn `$ARGUMENTS` into tickets an `implementer` can finish in one fresh session.
    - the files it is expected to touch;
    - `Blocked by #n` lines;
    - a size of S or M. Anything bigger is two tickets. "Phase 1 of 3" means the slice is too big.
-4. Show the maintainer the ticket list. Once they approve it, label every ticket `ready-for-agent` (`agent-gh issue edit <N> --add-label ready-for-agent`), blocked ones included: `/next` skips a ticket until its blockers are closed. Link every ticket from the spec issue.
+4. Show the maintainer the ticket list. Once they approve it, label every ticket `ready-for-agent` (`agent-gh issue edit --add-label ready-for-agent <N>`), blocked ones included: `/next` skips a ticket until its blockers are closed. Link every ticket from the spec issue with a comment (`agent-gh issue comment <spec> --body-file <file>`); the orchestrator may only change issue labels, not issue text.
 5. Add the spec and tickets to `STATUS.md` and tell the maintainer how many tickets are ready.
 
 Write a ticket body so a `reviewer` who never saw this conversation can judge the result from it alone.

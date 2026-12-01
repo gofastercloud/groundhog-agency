@@ -1105,6 +1105,32 @@ def push_denial(segment: str, project: Path) -> str | None:
     return None
 
 
+AGENT_GH_MERGE = re.compile(r"\bagent-gh\b.*\bpr\s+merge\b")
+AGENT_GH_ISSUE_EDIT = re.compile(r"\bagent-gh\b.*\bissue\s+edit\b")
+ISSUE_EDIT_CONTENT_FLAGS = ("--body", "--body-file", "--title", "-b", "-F", "-t")
+
+
+def agent_gh_denial(segment: str) -> str | None:
+    """Merges only hand off to GitHub auto-merge (required checks gate them), never bypass
+    rules, and the orchestrator never rewrites an issue's text, which later runs trust."""
+    try:
+        toks = shlex.split(segment)
+    except ValueError:
+        toks = segment.split()
+    if AGENT_GH_MERGE.search(segment):
+        if any(t.split("=")[0] == "--admin" for t in toks):
+            return "`--admin` bypasses branch rules; never use it"
+        if "--auto" not in toks or "--squash" not in toks:
+            return (
+                "merge with `agent-gh pr merge --squash --auto --delete-branch <pr>` so GitHub waits for CI"
+            )
+    if AGENT_GH_ISSUE_EDIT.search(segment):
+        for t in toks:
+            if t.split("=")[0] in ISSUE_EDIT_CONTENT_FLAGS:
+                return "edit issue labels only; add links or notes with `agent-gh issue comment`"
+    return None
+
+
 def main_tool_denial(tool: str, tool_input: dict[str, object], project: Path) -> str | None:
     """The orchestrator's guard: no merging, no raw API, pushes only via push_denial's checks."""
     if tool != "Bash":
@@ -1113,6 +1139,10 @@ def main_tool_denial(tool: str, tool_input: dict[str, object], project: Path) ->
     m = GH_MAIN_DENY.search(cmd)
     if m:
         return f"`{m.group(0)}` is the maintainer's job"
+    for segment in SEGMENT_SPLIT.split(cmd):
+        reason = agent_gh_denial(segment)
+        if reason:
+            return reason
     for segment in SEGMENT_SPLIT.split(cmd):
         if GIT_PUSH.search(segment):
             reason = push_denial(segment, project)
