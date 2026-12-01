@@ -910,3 +910,104 @@ def test_hooks_and_installer_parse_with_python39_syntax() -> None:
     assert targets
     for path in targets:
         ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 9))
+
+
+# ------------------------------------------------------------------ autonomous merge rules
+
+
+def test_merge_rules_only_when_asked(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    installer.install(repo)
+    base = json.loads((repo / ".claude" / "settings.json").read_text())
+    assert "allow" not in base["permissions"]
+
+    res = installer.install(repo, merge_allow=True)
+    assert not res.unmerged
+    data = json.loads((repo / ".claude" / "settings.json").read_text())
+    assert data["permissions"]["allow"] == list(installer.AUTONOMOUS_ALLOW)
+    assert set(base["permissions"]["deny"]) < set(data["permissions"]["deny"])
+    assert data["permissions"]["ask"] == base["permissions"]["ask"]
+    assert {k: v for k, v in data.items() if k != "permissions"} == {
+        k: v for k, v in base.items() if k != "permissions"
+    }
+
+    installer.install(repo)  # switching back off removes them
+    assert "allow" not in json.loads((repo / ".claude" / "settings.json").read_text())["permissions"]
+
+
+def test_merge_rules_never_touch_a_users_own_settings(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    (repo / ".claude").mkdir()
+    (repo / ".claude" / "settings.json").write_text('{"permissions": {"allow": ["Bash(ls)"]}}\n')
+    res = installer.install(repo, merge_allow=True)
+    assert res.unmerged
+    assert json.loads((repo / ".claude" / "settings.json").read_text()) == {
+        "permissions": {"allow": ["Bash(ls)"]}
+    }
+    side = json.loads((repo / ".claude" / "settings.groundhog-agency.json").read_text())
+    assert side["permissions"]["allow"] == list(installer.AUTONOMOUS_ALLOW)
+
+
+def test_autonomous_allow_rules_stay_narrow() -> None:
+    for rule in installer.AUTONOMOUS_ALLOW:
+        assert rule.startswith(("Bash(agent-gh ", "Bash(agent-git ")), rule
+        inner = rule[len("Bash(") : -1]
+        assert "*" not in inner[:-1], f"wildcard before the end: {rule}"
+        assert not inner.startswith(("agent-gh api", "agent-gh *", "agent-git *")), rule
+    merge = [r for r in installer.AUTONOMOUS_ALLOW if "pr merge" in r]
+    assert merge == ["Bash(agent-gh pr merge --squash --auto --delete-branch *)"]
+
+
+def test_ruleset_requires_named_checks() -> None:
+    plain = installer.ruleset_payload("autonomous")
+    assert all(r["type"] != "required_status_checks" for r in plain["rules"])
+    with_checks = installer.ruleset_payload("autonomous", ["ci / verify", "lint"])
+    (rsc,) = [r for r in with_checks["rules"] if r["type"] == "required_status_checks"]
+    assert rsc["parameters"]["required_status_checks"] == [{"context": "ci / verify"}, {"context": "lint"}]
+
+
+def _fake_cli(monkeypatch: pytest.MonkeyPatch, *, broker: bool) -> list[list[str]]:
+    calls: list[list[str]] = []
+    tools = {"gh", "git"} | ({"agent-gh", "agent-git"} if broker else set())
+    monkeypatch.setattr(installer.shutil, "which", lambda n: f"/usr/bin/{n}" if n in tools else None)
+
+    def run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        if cmd[:2] == ["git", "remote"]:
+            return subprocess.CompletedProcess(cmd, 0, "git@github.com:o/r.git\n", "")
+        if "rulesets" in " ".join(cmd) and "-X" not in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+        return subprocess.CompletedProcess(cmd, 0, '{"id": 1}', "")
+
+    monkeypatch.setattr(installer.subprocess, "run", run)
+    monkeypatch.setattr(installer, "load_agent_git_config", lambda: {})
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("broker", "args", "expect_rules"),
+    [
+        (True, ["--required-check", "verify"], True),
+        (True, [], False),  # no required checks: GitHub wouldn't gate the merge
+        (False, ["--required-check", "verify"], False),  # personal gh login
+        (True, ["--required-check", "verify", "--human-review"], False),
+        (True, ["--required-check", "verify", "--no-ruleset"], False),
+    ],
+)
+def test_main_writes_merge_rules_only_for_gated_autonomous_broker_repos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broker: bool, args: list[str], expect_rules: bool
+) -> None:
+    repo = make_repo(tmp_path)
+    calls = _fake_cli(monkeypatch, broker=broker)
+    installer.main([str(repo), "--no-labels", *args])
+    perms = json.loads((repo / ".claude" / "settings.json").read_text())["permissions"]
+    assert ("allow" in perms) == expect_rules
+    auto = [c for c in calls if "allow_auto_merge=true" in c]
+    assert bool(auto) == expect_rules
+
+
+def test_required_check_names_are_validated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = make_repo(tmp_path)
+    _fake_cli(monkeypatch, broker=True)
+    with pytest.raises(SystemExit):
+        installer.main([str(repo), "--required-check", "x; rm -rf ~"])

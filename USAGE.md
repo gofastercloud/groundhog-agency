@@ -116,6 +116,7 @@ python3 .claude/hooks/dash.py --once                         # one snapshot
 - `--vendors all|claude,antigravity,codex`: install only selected vendor adapters.
 - `--owner @user`: explicit CODEOWNERS handle (auto-detected from `origin` when omitted).
 - `--human-review`: force 1 required approval + CODEOWNERS review + `needs-human-review` label.
+- `--required-check NAME` (repeatable): add a required CI status check to the default-branch ruleset. On an `autonomous` repo using `agent-git`/`agent-gh`, it also turns on the repo's auto-merge setting and writes narrow allow rules into `.claude/settings.json` so the orchestrator can queue `agent-gh pr merge --squash --auto` without prompting; GitHub then merges only after those checks pass. Without it, autonomous merges ask each time. Personal `gh` logins never get these rules.
 - `--no-labels` / `--no-ruleset`: skip individual GitHub setup steps.
 - `--link-skills`: install personal `agency-<name>` skill copies into `~/.claude/skills/` (Claude Code), `~/.gemini/config/skills/` (Antigravity) and `~/.agents/skills/` (Codex), so they never shadow a repo's own `/spec` etc. Re-run to update after pulling this repo. Removes links earlier versions left in `~/.codex/skills/` and `~/.gemini/antigravity/skills/`.
 - `--ship`: commit, push, and open (or squash-merge on autonomous repos) the install PR.

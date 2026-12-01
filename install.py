@@ -52,6 +52,28 @@ HUMAN_REVIEW_LABEL: tuple[str, str, str] = (
     "Requires human review before merge",
 )
 
+# Allow rules added to .claude/settings.json only on autonomous repos that use the scoped
+# agent-gh/agent-git broker and have required CI checks in the ruleset. Every `*` is trailing
+# (no wildcard before the subcommand), and the pretool hook still checks each call: merges must
+# be `--squash --auto` (GitHub waits for the required checks), never `--admin`, and issue edits
+# are label-only.
+AUTONOMOUS_ALLOW: tuple[str, ...] = (
+    "Bash(agent-gh issue list *)",
+    "Bash(agent-gh issue view *)",
+    "Bash(agent-gh issue comment *)",
+    "Bash(agent-gh issue edit --add-label *)",
+    "Bash(agent-gh issue edit --remove-label *)",
+    "Bash(agent-gh pr list *)",
+    "Bash(agent-gh pr view *)",
+    "Bash(agent-gh pr create *)",
+    "Bash(agent-gh pr merge --squash --auto --delete-branch *)",
+    "Bash(agent-git push -u origin agent/*)",
+    "Bash(agent-git pull --ff-only --prune)",
+)
+# Mirrors the plain-gh polling denies for the broker.
+AUTONOMOUS_DENY: tuple[str, ...] = ("Bash(agent-gh pr checks --watch*)", "Bash(agent-gh run watch*)")
+CHECK_NAME_RE = re.compile(r"[\w .:/()\[\]-]{1,100}")
+
 # Shared files always installed regardless of vendor.
 SHARED_FILES: list[tuple[str, str]] = [
     ("templates/ticket.md", ".github/ISSUE_TEMPLATE/ticket.md"),
@@ -238,8 +260,33 @@ def detect_repo_policy(slug: str | None, cfg: dict[str, object], human_review: b
     return "autonomous"
 
 
-def ruleset_payload(policy: str) -> dict[str, object]:
+def ruleset_payload(policy: str, required_checks: Sequence[str] = ()) -> dict[str, object]:
     is_hr = policy == "human-review"
+    rules: list[dict[str, object]] = [
+        {"type": "deletion"},
+        {"type": "non_fast_forward"},
+        {"type": "required_signatures"},
+        {
+            "type": "pull_request",
+            "parameters": {
+                "required_approving_review_count": 1 if is_hr else 0,
+                "dismiss_stale_reviews_on_push": True,
+                "require_code_owner_review": is_hr,
+                "require_last_push_approval": False,
+                "required_review_thread_resolution": False,
+            },
+        },
+    ]
+    if required_checks:
+        rules.append(
+            {
+                "type": "required_status_checks",
+                "parameters": {
+                    "strict_required_status_checks_policy": False,
+                    "required_status_checks": [{"context": c} for c in required_checks],
+                },
+            }
+        )
     return {
         "name": "main-human-review" if is_hr else "main-autonomous",
         "target": "branch",
@@ -248,21 +295,7 @@ def ruleset_payload(policy: str) -> dict[str, object]:
             {"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"},
         ],
         "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
-        "rules": [
-            {"type": "deletion"},
-            {"type": "non_fast_forward"},
-            {"type": "required_signatures"},
-            {
-                "type": "pull_request",
-                "parameters": {
-                    "required_approving_review_count": 1 if is_hr else 0,
-                    "dismiss_stale_reviews_on_push": True,
-                    "require_code_owner_review": is_hr,
-                    "require_last_push_approval": False,
-                    "required_review_thread_resolution": False,
-                },
-            },
-        ],
+        "rules": rules,
     }
 
 
@@ -304,9 +337,9 @@ def create_labels(target: Path, *, dry: bool = False, human_review: bool = False
     return created
 
 
-def ensure_ruleset(slug: str, policy: str, *, dry: bool = False) -> str:
+def ensure_ruleset(slug: str, policy: str, *, dry: bool = False, required_checks: Sequence[str] = ()) -> str:
     """Create or update the default-branch ruleset via human `gh` (admin scope)."""
-    payload = ruleset_payload(policy)
+    payload = ruleset_payload(policy, required_checks)
     name = str(payload["name"])
     if dry:
         return f"would ensure ruleset {name} on {slug} ({policy})"
@@ -348,6 +381,41 @@ def ensure_ruleset(slug: str, policy: str, *, dry: bool = False) -> str:
     rid = resp.get("id", match_id or "?")
     verb = "updated" if match_id is not None else "created"
     return f"{verb} ruleset {name} (#{rid}) on {slug}"
+
+
+def enable_auto_merge(slug: str, *, dry: bool = False) -> str:
+    """Turn on the repository's "Allow auto-merge" setting via human `gh` (admin scope)."""
+    if dry:
+        return f"would enable auto-merge on {slug}"
+    gh_bin = shutil.which("gh")
+    if gh_bin is None:
+        raise RuntimeError("gh was not found on PATH (needed to enable auto-merge)")
+    proc = subprocess.run(
+        [gh_bin, "api", "-X", "PATCH", f"repos/{slug}", "-F", "allow_auto_merge=true"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr.strip() or proc.stdout.strip() or "failed").splitlines()[-1]
+        raise RuntimeError(f"gh api -X PATCH repos/{slug}: {err}")
+    return f"enabled auto-merge on {slug}"
+
+
+def settings_bytes(merge_allow: bool) -> bytes:
+    """The harness settings, plus the autonomous allow rules when merge_allow is set."""
+    src = (HARNESS / ".claude" / "settings.json").read_bytes()
+    if not merge_allow:
+        return src
+    data = json.loads(src)
+    perms = data["permissions"]
+    data["permissions"] = {
+        "allow": list(AUTONOMOUS_ALLOW),
+        "deny": [*perms["deny"], *AUTONOMOUS_DENY],
+        **{k: v for k, v in perms.items() if k not in {"allow", "deny"}},
+    }
+    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
 def check_readiness(target: Path) -> list[tuple[str, str]]:
@@ -611,6 +679,7 @@ def install(
     dry: bool = False,
     owner: str | None = None,
     vendors: tuple[str, ...] = ALL_VENDORS,
+    merge_allow: bool = False,
 ) -> Result:
     if not (target / ".git").exists():
         raise SystemExit(f"{target} is not a git repository")
@@ -632,13 +701,28 @@ def install(
         _copy(HARNESS / src_rel, target / dst_rel, dst_rel, False, dry, res, target)
 
     if want_claude:
-        settings_src = HARNESS / ".claude" / "settings.json"
         settings_dst = target / ".claude" / "settings.json"
-        if settings_dst.exists() and settings_dst.read_bytes() == settings_src.read_bytes():
+        rel = ".claude/settings.json"
+        want = settings_bytes(merge_allow)
+        ours = {settings_bytes(False), settings_bytes(True)}
+        current = settings_dst.read_bytes() if settings_dst.is_file() else None
+        if current == want:
             pass  # already installed
+        elif current in ours:  # an unmodified harness file: switch merge rules on or off
+            _check_dest(target, settings_dst)
+            if not dry:
+                _write_atomic(settings_dst, want)
+            res.written.append(f"{rel} ({'autonomous merge rules' if merge_allow else 'no merge rules'})")
+            res.paths.append(rel)
         elif settings_dst.exists():
             side = ".claude/settings.groundhog-agency.json"
-            _copy(settings_src, target / side, side, True, dry, res, target)
+            side_dst = target / side
+            _check_dest(target, side_dst)
+            if not dry:
+                side_dst.parent.mkdir(parents=True, exist_ok=True)
+                _write_atomic(side_dst, want)
+            res.written.append(side)
+            res.paths.append(side)
             res.unmerged = True
             res.notes.append(
                 "PROTECTIONS OFF: your existing .claude/settings.json was left unchanged, so the "
@@ -647,7 +731,12 @@ def install(
                 "(env, permissions, sandbox, hooks), then delete it and re-run the installer."
             )
         else:
-            _copy(settings_src, settings_dst, ".claude/settings.json", False, dry, res, target)
+            _check_dest(target, settings_dst)
+            if not dry:
+                settings_dst.parent.mkdir(parents=True, exist_ok=True)
+                _write_atomic(settings_dst, want)
+            res.written.append(rel)
+            res.paths.append(rel)
 
     _append_block(target, "AGENTS.md", "agents-block.md", "vendor-agnostic agency workflow", dry, res)
     if want_claude:
@@ -721,6 +810,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-ruleset", action="store_true", help="skip reconciling the default-branch ruleset")
     p.add_argument("--human-review", action="store_true", help="force human-review policy (1 approval)")
     p.add_argument(
+        "--required-check",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="CI check the ruleset requires before merge (repeatable). On autonomous agent-gh repos this "
+        "also lets the orchestrator queue merges without prompting.",
+    )
+    p.add_argument(
         "--link-skills",
         action="store_true",
         help="install agency-* skill copies for Claude Code, Antigravity and Codex (standalone)",
@@ -750,9 +847,15 @@ def main(argv: list[str] | None = None) -> int:
     owner = a.owner or (f"@{slug.split('/', 1)[0]}" if slug else None)
     cfg = {} if a.offline else load_agent_git_config()
     policy = detect_repo_policy(slug, cfg, a.human_review)
+    checks = list(dict.fromkeys(c.strip() for c in a.required_check if c.strip()))
+    bad = [c for c in checks if not CHECK_NAME_RE.fullmatch(c)]
+    if bad:
+        p.error(f"--required-check names look wrong: {bad}")
+    broker = bool(shutil.which("agent-git") and shutil.which("agent-gh"))
+    merge_allow = bool(slug) and policy == "autonomous" and broker and bool(checks) and not a.no_ruleset
 
     try:
-        res = install(target, a.force, a.dry_run, owner, vendors)
+        res = install(target, a.force, a.dry_run, owner, vendors, merge_allow=merge_allow)
     except UnsafePath as exc:
         print(f"refusing to install: {exc}", file=sys.stderr)
         return 1
@@ -761,6 +864,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{prefix}: {f}")
     for f in res.skipped:
         print(f"skipped: {f}")
+    if slug and policy == "autonomous" and broker and not merge_allow:
+        res.notes.append(
+            "Autonomous merges will ask for approval each time. To let the orchestrator queue "
+            "auto-merges, re-run with --required-check <CI check name> (and without --no-ruleset), "
+            "so GitHub only merges after CI passes."
+        )
     for n in res.notes:
         print(f"NOTE: {n}")
 
@@ -787,7 +896,9 @@ def main(argv: list[str] | None = None) -> int:
                 labels_done = True
         if not a.no_ruleset:
             try:
-                rs_msg = ensure_ruleset(slug, policy, dry=a.dry_run)
+                rs_msg = ensure_ruleset(slug, policy, dry=a.dry_run, required_checks=checks)
+                if merge_allow:
+                    rs_msg += "\n" + enable_auto_merge(slug, dry=a.dry_run)
             except RuntimeError as exc:
                 print(f"NOTE: ruleset setup skipped ({exc})", file=sys.stderr)
             else:
