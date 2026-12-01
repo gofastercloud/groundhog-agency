@@ -1,0 +1,406 @@
+"""Tests for the zero-token deterministic pre-review gate (harness/.claude/hooks/precheck.py)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+PRECHECK_PATH = Path(__file__).resolve().parents[1] / "harness" / ".claude" / "hooks" / "precheck.py"
+
+
+def _load() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("precheck", PRECHECK_PATH)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["precheck"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _git(repo: Path, *args: str) -> str:
+    env = os.environ | {
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.invalid",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.invalid",
+    }
+    res = subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True, env=env)
+    return res.stdout
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    r = tmp_path / "repo"
+    r.mkdir()
+    _git(r, "init", "-q", "-b", "main")
+    (r / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n")
+    (r / "tests").mkdir()
+    (r / "tests" / "test_app.py").write_text(
+        "from app import add\n\ndef test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+        "def test_zero() -> None:\n    assert add(0, 0) == 0\n"
+    )
+    _git(r, "add", ".")
+    _git(r, "commit", "-qm", "init")
+    _git(r, "update-ref", "refs/remotes/origin/main", "HEAD")
+    (r / ".git" / "refs" / "remotes" / "origin" / "HEAD").write_text("ref: refs/remotes/origin/main\n")
+    return r
+
+
+def test_pass_path_emits_compact_json_and_trimmed_diff(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    precheck = _load()
+    monkeypatch.setattr(precheck.shutil, "which", lambda _name: None)
+
+    _git(repo, "switch", "-qc", "agent/implementer/t-10-feature")
+    (repo / "app.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n\n# " + ("x" * 300) + "\n"
+    )
+    _git(repo, "commit", "-qam", "feat")
+    _git(repo, "switch", "-q", "main")
+
+    ticket_body = "## Expected files\n- `app.py`\n"
+    rc = precheck.main(
+        [
+            "--project",
+            str(repo),
+            "--ticket",
+            "10",
+            "--branch",
+            "agent/implementer/t-10-feature",
+            "--verify",
+            "python3 -c 'import pathlib; assert pathlib.Path(\"app.py\").is_file()'",
+            "--max-diff-chars",
+            "120",
+        ],
+        ticket_body=ticket_body,
+    )
+    assert rc == 0
+    raw = capsys.readouterr().out.strip()
+    assert "\n" not in raw  # compact single-line JSON
+    data = json.loads(raw)
+    assert data["passed"] is True
+    assert data["verify_ok"] is True
+    assert data["blockers"] == []
+    assert "app.py" in data["diff_stat"]
+    assert len(data["diff"]) < 250
+    assert "truncated" in data["diff"]
+    assert not (repo / ".worktrees" / "review-t-10").exists()
+
+
+def test_protected_path_failure(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    precheck = _load()
+    monkeypatch.setattr(precheck.shutil, "which", lambda _name: None)
+
+    _git(repo, "switch", "-qc", "agent/implementer/t-11-protected")
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / ".github" / "workflows" / "ci.yml").write_text("on: push\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "touch workflow")
+    _git(repo, "switch", "-q", "main")
+
+    res = precheck.run_precheck(
+        11,
+        "agent/implementer/t-11-protected",
+        project=repo,
+        verify="true",
+        expected_files=[".github/workflows/ci.yml"],
+    )
+    assert res["passed"] is False
+    assert any(".github/workflows/ci.yml" in b for b in res["blockers"])
+    assert res["diff"] == ""
+
+
+def test_expected_files_drift_failure(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    precheck = _load()
+    monkeypatch.setattr(precheck.shutil, "which", lambda _name: None)
+
+    _git(repo, "switch", "-qc", "agent/implementer/t-12-drift")
+    (repo / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 0\n")
+    (repo / "extra.py").write_text("y = 1\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qam", "drift")
+    _git(repo, "switch", "-q", "main")
+
+    body = "## Behaviour\nUpdate add.\n\n## Expected files\n<!-- comment -->\n- `app.py`\n\n## Size\nS\n"
+    res = precheck.run_precheck(
+        12,
+        "agent/implementer/t-12-drift",
+        project=repo,
+        verify="true",
+        ticket_body=body,
+    )
+    assert res["passed"] is False
+    assert any("extra.py" in b for b in res["blockers"])
+
+
+@pytest.mark.parametrize(
+    ("kind", "new_test"),
+    [
+        (
+            "pytest.mark.skip",
+            "import pytest\nfrom app import add\n\n@pytest.mark.skip(reason='later')\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+            "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
+        ),
+        (
+            "xfail",
+            "import pytest\nfrom app import add\n\n@pytest.mark.xfail\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+            "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
+        ),
+        (
+            "unittest.skip",
+            "import unittest\nfrom app import add\n\n@unittest.skip('no')\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+            "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
+        ),
+        (
+            "deleted test_zero",
+            "from app import add\n\ndef test_add() -> None:\n    assert add(1, 2) == 3\n",
+        ),
+    ],
+)
+def test_skipped_or_deleted_test_failure(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, kind: str, new_test: str
+) -> None:
+    precheck = _load()
+    monkeypatch.setattr(precheck.shutil, "which", lambda _name: None)
+
+    branch = "agent/implementer/t-13-skips"
+    _git(repo, "switch", "-qc", branch)
+    (repo / "tests" / "test_app.py").write_text(new_test)
+    _git(repo, "commit", "-qam", f"weaken {kind}")
+    _git(repo, "switch", "-q", "main")
+
+    res = precheck.run_precheck(13, branch, project=repo, verify="true")
+    assert res["passed"] is False
+    assert res["blockers"], f"expected blocker for {kind}"
+
+
+def test_editing_test_or_string_literal_is_not_false_positive(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    precheck = _load()
+    monkeypatch.setattr(precheck.shutil, "which", lambda _name: None)
+
+    branch = "agent/implementer/t-14-edit-test"
+    _git(repo, "switch", "-qc", branch)
+    (repo / "tests" / "test_app.py").write_text(
+        "from app import add\n\n"
+        "def test_add() -> None:\n    sample = '@pytest.mark.skip'\n    assert sample and add(2, 3) == 5\n\n"
+        "def test_zero() -> None:\n    assert add(0, 0) == 0\n"
+    )
+    _git(repo, "commit", "-qam", "strengthen test")
+    _git(repo, "switch", "-q", "main")
+
+    res = precheck.run_precheck(14, branch, project=repo, verify="true")
+    assert res["passed"] is True, res["blockers"]
+
+
+def test_worktree_created_during_verify_and_cleaned_up_on_failure(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    precheck = _load()
+    monkeypatch.setattr(precheck.shutil, "which", lambda _name: None)
+
+    branch = "agent/implementer/t-15-cleanup"
+    _git(repo, "switch", "-qc", branch)
+    (repo / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a - b\n")
+    _git(repo, "commit", "-qam", "break")
+    _git(repo, "switch", "-q", "main")
+
+    seen_cwds: list[Path] = []
+    real_run = precheck.subprocess.run
+
+    def spy_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if (isinstance(cmd, list) and cmd[:2] == ["sh", "-c"]) or (cmd and cmd[0] == "pytest"):
+            cwd = Path(str(kwargs.get("cwd")))
+            seen_cwds.append(cwd)
+            assert cwd == repo / ".worktrees" / "review-t-15"
+            assert cwd.is_dir()
+            return subprocess.CompletedProcess(cmd, 1, "", "AssertionError\n")
+        return real_run(cmd, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(precheck.subprocess, "run", spy_run)
+
+    res = precheck.run_precheck(15, branch, project=repo, verify="pytest -q")
+    assert seen_cwds
+    assert res["verify_ok"] is False
+    assert res["passed"] is False
+    assert not (repo / ".worktrees" / "review-t-15").exists()
+
+
+def test_agent_box_used_when_available_and_falls_back_on_uv_eacces(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    precheck = _load()
+
+    branch = "agent/implementer/t-16-box"
+    _git(repo, "switch", "-qc", branch)
+    (repo / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n\n# ok\n")
+    _git(repo, "commit", "-qam", "ok")
+    _git(repo, "switch", "-q", "main")
+
+    calls: list[list[str]] = []
+    real_run = precheck.subprocess.run
+
+    monkeypatch.setattr(
+        precheck.shutil,
+        "which",
+        lambda name: "/usr/local/bin/agent-box" if name == "agent-box" else None,
+    )
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "/usr/local/bin/agent-box":
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(
+                cmd,
+                2,
+                "",
+                "failed to read directory `/home/agent/.local/share/uv/python`: "
+                "Permission denied (os error 13)\n",
+            )
+        if cmd == ["make", "verify"]:
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+        return real_run(cmd, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(precheck.subprocess, "run", fake_run)
+
+    res = precheck.run_precheck(16, branch, project=repo, verify="make verify")
+    assert res["passed"] is True
+    assert res["verify_ok"] is True
+    assert calls[0][:4] == [
+        "/usr/local/bin/agent-box",
+        "--dir",
+        str(repo / ".worktrees" / "review-t-16"),
+        "--",
+    ]
+    assert calls[0][4:] == ["make", "verify"]
+    assert calls[1] == ["make", "verify"]
+    assert any("Permission denied" in n or "agent-box" in n for n in res["notes"])
+    assert not (repo / ".worktrees" / "review-t-16").exists()
+
+
+def test_agent_box_success_and_genuine_failure_do_not_fallback(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    precheck = _load()
+    branch = "agent/implementer/t-17-box-direct"
+    _git(repo, "switch", "-qc", branch)
+    (repo / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n\n# box\n")
+    _git(repo, "commit", "-qam", "ok")
+    _git(repo, "switch", "-q", "main")
+
+    monkeypatch.setattr(
+        precheck.shutil,
+        "which",
+        lambda name: "/usr/local/bin/agent-box" if name == "agent-box" else None,
+    )
+    real_run = precheck.subprocess.run
+
+    def box_pass(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "/usr/local/bin/agent-box":
+            return subprocess.CompletedProcess(cmd, 0, "all green\n", "")
+        return real_run(cmd, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(precheck.subprocess, "run", box_pass)
+    ok_res = precheck.run_precheck(17, branch, project=repo, verify="make verify")
+    assert ok_res["passed"] is True
+    assert ok_res["verify_runner"] == "agent-box"
+
+    def box_fail(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "/usr/local/bin/agent-box":
+            return subprocess.CompletedProcess(cmd, 1, "1 failed in 0.2s\n", "")
+        if cmd == ["make", "verify"]:
+            raise AssertionError(f"unexpected host fallback: {cmd}")
+        return real_run(cmd, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(precheck.subprocess, "run", box_fail)
+    fail_res = precheck.run_precheck(17, branch, project=repo, verify="make verify")
+    assert fail_res["passed"] is False
+    assert fail_res["verify_ok"] is False
+    assert fail_res["verify_runner"] == "agent-box"
+    assert not (repo / ".worktrees" / "review-t-17").exists()
+
+
+def test_fetches_expected_files_via_agent_gh_and_cleans_up_on_exception(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    precheck = _load()
+    branch = "agent/implementer/t-18-gh"
+    _git(repo, "switch", "-qc", branch)
+    (repo / "extra.py").write_text("z = 1\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qam", "extra")
+    _git(repo, "switch", "-q", "main")
+
+    monkeypatch.setattr(
+        precheck.shutil,
+        "which",
+        lambda name: "/usr/local/bin/agent-gh" if name == "agent-gh" else None,
+    )
+    real_run = precheck.subprocess.run
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "/usr/local/bin/agent-gh":
+            return subprocess.CompletedProcess(cmd, 0, "## Expected files\n- `app.py`\n", "")
+        return real_run(cmd, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(precheck.subprocess, "run", fake_run)
+    res = precheck.run_precheck(18, branch, project=repo, verify="true")
+    assert res["passed"] is False
+    assert any("outside expected files: extra.py" in b for b in res["blockers"])
+
+    def boom(*_args: object, **_kwargs: object) -> tuple[bool, str, str, list[str]]:
+        raise ValueError("unexpected crash")
+
+    monkeypatch.setattr(precheck, "_run_verify", boom)
+    with pytest.raises(ValueError, match="unexpected crash"):
+        precheck.run_precheck(18, branch, project=repo, verify="true")
+    assert not (repo / ".worktrees" / "review-t-18").exists()
+
+
+def test_cli_isolated_subprocess_execution(repo: Path) -> None:
+    branch = "agent/implementer/t-19-cli"
+    _git(repo, "switch", "-qc", branch)
+    (repo / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n\n# cli\n")
+    _git(repo, "commit", "-qam", "cli")
+    _git(repo, "switch", "-q", "main")
+
+    body_file = repo / "ticket.md"
+    body_file.write_text("## Expected files\n- `app.py`\n")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(PRECHECK_PATH),
+            "--project",
+            str(repo),
+            "--ticket",
+            "#19",
+            "--branch",
+            branch,
+            "--verify",
+            "python3 -c 'import sys; sys.exit(0)'",
+            "--ticket-body-file",
+            str(body_file),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout.strip())
+    assert data["passed"] is True
+    assert data["ticket"] == "19"
