@@ -225,11 +225,11 @@ agency-gtq report --ledger .agency/ledger.csv --by ticket
 ```bash
 python3 .claude/hooks/dash.py up --vendor claude             # tmux: Claude Code left, dashboard right
 python3 .claude/hooks/dash.py up --vendor claude --code-mode # experimental Code Mode (Claude Code 2.1.323+)
-python3 .claude/hooks/dash.py up --vendor codex              # tmux: Codex left, dashboard right
-python3 .claude/hooks/dash.py --once                         # one snapshot
+python3 .agents/dash.py up --vendor codex                    # tmux: Codex left, dashboard right (vendor-agnostic, no .claude/ required)
+python3 .agents/dash.py --once                               # one snapshot (or python3 .claude/hooks/dash.py --once)
 ```
 
-(When Groundhog is installed, `agency-dash` is also available as a bare wrapper.)
+(When Groundhog is installed, `agency-dash` is also available as a bare wrapper. On Codex/Antigravity-only installs without `.claude/`, use `.agents/dash.py` directly.)
 
 ---
 
@@ -258,9 +258,10 @@ To use a custom stash path, pass `--stash-dir <path>` to `agy_plugins.py` and `-
 ## 9. Installer Flags Reference
 
 - `--dry-run`: preview files, readiness checks, labels, ruleset, and PR without changing anything.
+- `--check`: read-only drift check against the target repository for the selected `--vendors`; prints any missing or differing managed files and exits `1` if drift is found, `0` if clean.
 - `--offline`: file-only install (no GitHub API calls).
 - `--force`: overwrite harness files that differ (never touches an existing `.claude/settings.json`; writes `.claude/settings.groundhog-agency.json` beside it and exits `2` so `--ship` halts until merged).
-- `--vendors all|claude,antigravity,codex`: install only selected vendor adapters (Codex/Antigravity installs include `.agents/{kb,gtq,ops,precheck,repomap,trim,agy_hooks,agy_plugins}.py`, `.agents/hooks.json`, and `.agents/workflows/*.py` — `next_batch.py`, `research_batch.py`, `architect_audit.py` — with no `.claude/` directory).
+- `--vendors all|claude,antigravity,codex`: install only selected vendor adapters (Codex/Antigravity installs include `.agents/{dash,kb,gtq,ops,precheck,repomap,trim,agy_hooks,agy_plugins}.py`, `.agents/hooks.json`, and `.agents/workflows/*.py` — `next_batch.py`, `research_batch.py`, `architect_audit.py` — with no `.claude/` directory).
 - `--agy-plugins <names>`: comma-separated plugin names to generate or update in `.agents/plugins.json` (`entries` + `include_only`).
 - `--agy-plugins-dir <path>`: stash directory path recorded in `.agents/plugins.json` (default: `~/.gemini/plugins-stash`).
 - `--owner @user`: explicit `CODEOWNERS` handle (auto-detected from `origin` when omitted).
