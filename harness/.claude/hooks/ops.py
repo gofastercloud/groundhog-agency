@@ -9,6 +9,7 @@ Replaces repetitive orchestrator tool turns with single-shot subcommands:
   watch  Check open agent-authored or specific PRs without `git pull` and label failed tickets
   digest Combine `gtq.py` verdict metrics with open issue counts and open agent-authored PR summary
   handoff Spawn a fresh Antigravity continuation session after updating `STATUS.md`
+  ws     Create, diff, inspect, and safely clean CoW per-ticket workspaces under `.ws/t-<N>`
 
 Stdlib only (Python 3.9+). Outputs compact JSON on stdout.
 """
@@ -78,6 +79,20 @@ def _load_gtq() -> ModuleType:
 
 
 gtq = _load_gtq()
+_workspace_mod: ModuleType | None = None
+
+
+def _load_workspace() -> ModuleType:
+    global _workspace_mod
+    if _workspace_mod is None:
+        name = "workspace_for_ops"
+        spec = importlib.util.spec_from_file_location(name, HERE / "workspace.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+        _workspace_mod = mod
+    return _workspace_mod
 
 
 @dataclass(frozen=True)
@@ -1334,6 +1349,50 @@ def cmd_handoff(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ws_create(args: argparse.Namespace) -> int:
+    project = Path(args.project).resolve()
+    ticket = _parse_ticket_number(args.ticket)
+    result = _load_workspace().create_workspace(project, ticket, base=args.base, force=bool(args.force))
+    print(_compact_json(result))
+    return 0
+
+
+def cmd_ws_diff(args: argparse.Namespace) -> int:
+    project = Path(args.project).resolve()
+    ws_mod = _load_workspace()
+    if args.ws_dir:
+        ws_dir = ws_mod.validate_ws_path(project, Path(args.ws_dir))
+    elif args.ticket:
+        ws_dir = ws_mod.workspace_path(project, _parse_ticket_number(args.ticket))
+    else:
+        raise ValueError("specify a ticket number or --ws-dir")
+    result = ws_mod.diff_workspace(project, ws_dir)
+    print(_compact_json(result))
+    return 0
+
+
+def cmd_ws_status(args: argparse.Namespace) -> int:
+    project = Path(args.project).resolve()
+    ticket = _parse_ticket_number(args.ticket) if args.ticket else None
+    result = _load_workspace().status_workspace(project, ticket)
+    print(_compact_json(result))
+    return 0
+
+
+def cmd_ws_clean(args: argparse.Namespace) -> int:
+    project = Path(args.project).resolve()
+    ws_mod = _load_workspace()
+    if args.path:
+        target: Path | int = Path(args.path)
+    elif args.ticket:
+        target = _parse_ticket_number(args.ticket)
+    else:
+        raise ValueError("specify a ticket number or --path to clean")
+    result = ws_mod.clean_workspace(project, target)
+    print(_compact_json(result))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     default_project = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
     parser = argparse.ArgumentParser(
@@ -1408,6 +1467,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="print CreateConversation request and payload without making an HTTP call",
     )
     p_handoff.set_defaults(fn=cmd_handoff)
+
+    p_ws = sub.add_parser("ws", help="Manage CoW per-ticket workspaces under .ws/t-<N>")
+    ws_sub = p_ws.add_subparsers(dest="ws_cmd", required=True)
+
+    p_ws_create = ws_sub.add_parser("create", help="Create a CoW workspace for ticket <N>")
+    p_ws_create.add_argument("ticket", help="issue number (e.g. 118 or #118)")
+    p_ws_create.add_argument("--project", default=default_project, help="repository root")
+    p_ws_create.add_argument("--base", default=None, help="base commit/ref override (default: HEAD)")
+    p_ws_create.add_argument("--force", action="store_true", help="replace existing workspace")
+    p_ws_create.set_defaults(fn=cmd_ws_create)
+
+    p_ws_diff = ws_sub.add_parser("diff", help="Compute deterministic diff and changeset for workspace")
+    p_ws_diff.add_argument("ticket", nargs="?", default=None, help="issue number (e.g. 118 or #118)")
+    p_ws_diff.add_argument("--ws-dir", default=None, help="explicit workspace path under <project>/.ws/")
+    p_ws_diff.add_argument("--project", default=default_project, help="repository root")
+    p_ws_diff.set_defaults(fn=cmd_ws_diff)
+
+    p_ws_status = ws_sub.add_parser("status", help="Inspect one or all workspaces under <project>/.ws/")
+    p_ws_status.add_argument("ticket", nargs="?", default=None, help="optional issue number")
+    p_ws_status.add_argument("--project", default=default_project, help="repository root")
+    p_ws_status.set_defaults(fn=cmd_ws_status)
+
+    p_ws_clean = ws_sub.add_parser("clean", help="Safely remove a workspace inside <project>/.ws/")
+    p_ws_clean.add_argument("ticket", nargs="?", default=None, help="issue number (e.g. 118 or #118)")
+    p_ws_clean.add_argument("--path", default=None, help="explicit workspace path under <project>/.ws/")
+    p_ws_clean.add_argument("--project", default=default_project, help="repository root")
+    p_ws_clean.set_defaults(fn=cmd_ws_clean)
 
     return parser
 
