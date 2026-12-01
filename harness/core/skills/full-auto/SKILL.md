@@ -5,7 +5,7 @@ disable-model-invocation: true
 argument-hint: "<idea or challenge> [--max N]"
 ---
 
-One-shot `$ARGUMENTS` from idea to merged PRs and retrospective — **only when explicitly invoked by the maintainer**. Never default to this mode on normal `/spec` or `/next` requests. Always invoke allowlisted commands (`agent-git`, `agent-gh`, `agency-kb`, `agency-gtq`, `agency-install`, `make verify`) as bare standalone commands (using `-C <dir>`, `--repo <owner/repo>`, and `--body-file <file>` as needed) — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full binary paths (`/Users/.../.local/bin/...` or `~/.local/bin/...`).
+One-shot `$ARGUMENTS` from idea to merged PRs and retrospective — **only when explicitly invoked by the maintainer**. Never default to this mode on normal `/spec` or `/next` requests. Always invoke allowlisted commands (`agent-git`, `agent-gh`, `agency-kb`, `agency-gtq`, `agency-install`, `make verify`) as bare standalone commands (using `-C <dir>`, `--repo <owner/repo>`, and `--body-file <file>` as needed) — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full binary paths (`/abs/path/.local/bin/...` or `~/.local/bin/...`).
 
 ## 1. Research & Design (no grill pause)
 1. **Consult the knowledge base:** run bare `agency-kb search "<keywords>" --top 5` (or `agency-kb list`; falling back to `python3 .agents/kb.py search ...` only when `agency-kb` is absent) to pull in proven patterns, library notes, and past pitfalls.

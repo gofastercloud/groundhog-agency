@@ -5,7 +5,7 @@ disable-model-invocation: true
 argument-hint: "<one-line idea>"
 ---
 
-Turn `$ARGUMENTS` into tickets an `implementer` can finish in one fresh session. Use `agent-gh` when installed (Groundhog), otherwise fall back to `gh`. Always invoke allowlisted commands (`agent-gh`, `agent-git`, `agency-kb`, `agency-gtq`, `agency-install`) as bare standalone commands (using `--repo <owner/repo>` and `--body-file <file>` for multi-line issue bodies) — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full binary paths (`/Users/.../.local/bin/...` or `~/.local/bin/...`).
+Turn `$ARGUMENTS` into tickets an `implementer` can finish in one fresh session. Use `agent-gh` when installed (Groundhog), otherwise fall back to `gh`. Always invoke allowlisted commands (`agent-gh`, `agent-git`, `agency-kb`, `agency-gtq`, `agency-install`) as bare standalone commands (using `--repo <owner/repo>` and `--body-file <file>` for multi-line issue bodies) — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full binary paths (`/abs/path/.local/bin/...` or `~/.local/bin/...`).
 
 0. **Consult the knowledge base.** Prefer bare `agency-kb search "<keywords from idea>" --top 5` (or `agency-kb list`; falling back to `python3 .agents/kb.py search "<keywords from idea>" --top 5` only when `agency-kb` is absent) so proven patterns, preferred libraries, and past pitfalls from previous projects inform your design.
 1. **Grill.** Ask the maintainer one question at a time, at most 10, until scope, non-goals, interfaces, and the definition of done are unambiguous. Use the `scout` role for anything the code can answer; don't ask the maintainer what you can look up.
