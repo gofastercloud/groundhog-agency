@@ -524,6 +524,49 @@ def test_roles_and_skills_enforce_bare_allowlist_clis() -> None:
         assert "-C <dir>" in text and "--repo <owner/repo>" in text and "--body-file <file>" in text, path
 
 
+def test_frontend_design_skill_is_auto_applied_on_ui_work() -> None:
+    orchestrator = (HARNESS / "core" / "orchestrator.md").read_text(encoding="utf-8")
+    assert ".agents/skills/frontend-design/SKILL.md" in orchestrator
+    assert ".claude/skills/frontend-design/SKILL.md" in orchestrator
+    assert "brief" in orchestrator.lower()
+
+    for rel in (
+        "core/skills/spec/SKILL.md",
+        "core/skills/full-auto/SKILL.md",
+    ):
+        text = (HARNESS / rel).read_text(encoding="utf-8")
+        assert "frontend-design" in text, rel
+        assert "desktop" in text.lower() and "mobile" in text.lower(), rel
+        assert "screenshot" in text.lower(), rel
+
+    for rel in (
+        "core/roles/implementer.md",
+        ".claude/agents/implementer.md",
+    ):
+        text = (HARNESS / rel).read_text(encoding="utf-8")
+        assert "frontend-design" in text, rel
+        assert "NOTES" in text and "screenshot" in text.lower(), rel
+
+    for rel in (
+        "core/roles/reviewer.md",
+        ".claude/agents/reviewer.md",
+    ):
+        text = (HARNESS / rel).read_text(encoding="utf-8")
+        assert "frontend-design" in text, rel
+        assert "FAIL" in text, rel
+        assert "contrast" in text.lower() and "hero" in text.lower(), rel
+
+    ticket_tpl = (HARNESS / "templates" / "ticket.md").read_text(encoding="utf-8")
+    assert "UI / frontend-design" in ticket_tpl
+
+    agents_block = (HARNESS / "templates" / "agents-block.md").read_text(encoding="utf-8")
+    assert "frontend-design" in agents_block
+
+    skill = (HARNESS / "core" / "skills" / "frontend-design" / "SKILL.md").read_text(encoding="utf-8")
+    assert "DeepMind" in skill and "demolab" in skill
+    assert "auto-applied" in skill.lower() or "automatically" in skill.lower()
+
+
 def test_install_refuses_symlinked_destination(tmp_path: Path) -> None:
     repo = make_repo(tmp_path)
     outside = tmp_path / "outside"

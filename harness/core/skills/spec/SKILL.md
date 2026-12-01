@@ -16,6 +16,7 @@ Turn `$ARGUMENTS` into tickets an `implementer` can finish in one fresh session.
    - the files it is expected to touch;
    - `Blocked by #n` lines;
    - a size of S or M. Anything bigger is two tickets. "Phase 1 of 3" means the slice is too big.
+   - for any UI, styling, HTML/CSS/JS front-end, or rendered media ticket, tag the ticket body with a `frontend-design` note (`.agents/skills/frontend-design/SKILL.md` / `.claude/skills/frontend-design/SKILL.md`, using the "UI / frontend-design" section) and include rendered desktop + mobile screenshot checks in the acceptance criteria.
 4. Show the maintainer the ticket list. Once they approve it, label every ticket `ready-for-agent` (`agent-gh issue edit --add-label ready-for-agent <N>`), blocked ones included: `/next` skips a ticket until its blockers are closed. Link every ticket from the spec issue with a comment (`agent-gh issue comment <spec> --body-file <file>`); the orchestrator may only change issue labels, not issue text.
 5. Add the spec and tickets to `STATUS.md` and tell the maintainer how many tickets are ready.
 

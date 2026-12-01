@@ -20,7 +20,7 @@ This workflow is **AI vendor-agnostic** (Claude Code, Antigravity, Codex) and wo
   - `reviewer`: fresh-context, read-only review of the diff against the ticket's acceptance criteria and verify command (`PASS`/`FAIL`).
   - `scout`: fast, cheap read-only lookups returning `file:line` pointers.
   - No more than 3 tickets in flight at once.
-- **Briefs.** Give the ticket number and verify command, plus only what isn't in the ticket. Ask for the agent's fixed reply format. Check every result (diff, verify output, verdict) before acting on it.
+- **Briefs.** Give the ticket number and verify command, plus only what isn't in the ticket. For any ticket touching UI, styling, HTML/CSS/JS front-ends, or rendered media, load and follow `.agents/skills/frontend-design/SKILL.md` (Claude: `.claude/skills/frontend-design/SKILL.md`) and state that requirement explicitly in the `implementer` brief. Ask for the agent's fixed reply format. Check every result (diff, verify output, verdict) before acting on it.
 - **Cost & context hygiene.**
   - Keep the orchestrator context small: past ~150k tokens run `/handoff` at the next ticket boundary; past ~250k stop and hand off.
   - After a break of an hour or more, prefer starting fresh (`STATUS.md` reloads) over continuing a cold context.

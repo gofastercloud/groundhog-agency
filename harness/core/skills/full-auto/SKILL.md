@@ -14,7 +14,7 @@ One-shot `$ARGUMENTS` from idea to merged PRs and retrospective — **only when 
 
 ## 2. Spec & Ready Tickets (straight to `ready-for-agent`)
 1. Create one GitHub issue labelled `spec` (≤60 lines: goal, non-goals, decisions + why, assumptions, interfaces, risks).
-2. Slice into `S`/`M` vertical-slice tickets using `.github/ISSUE_TEMPLATE/ticket.md` (testable acceptance criteria, verify command, expected files, `Blocked by #n`, size).
+2. Slice into `S`/`M` vertical-slice tickets using `.github/ISSUE_TEMPLATE/ticket.md` (testable acceptance criteria, verify command, expected files, `Blocked by #n`, size). For any UI, styling, HTML/CSS/JS front-end, or rendered media ticket, tag the ticket body with a `frontend-design` note (`.agents/skills/frontend-design/SKILL.md` / `.claude/skills/frontend-design/SKILL.md`) and include rendered desktop + mobile screenshot checks in the acceptance criteria.
 3. Label every ticket **`ready-for-agent`** immediately (skipping the manual approval pause) and link all tickets from the spec issue in a comment (`agent-gh issue comment`).
 4. Update `STATUS.md` and emit a 3-line summary of the spec + ticket count before dispatching.
 
