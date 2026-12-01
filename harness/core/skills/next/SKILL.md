@@ -8,7 +8,7 @@ Work the backlog, one batch of up to `$ARGUMENTS` (default 2, never more than 3)
 
 ## Routing by runtime
 
-- **Antigravity:** run `run_workflow` on `.agents/workflows/next_batch.py` (`AGENCY_RUN_ALL=0`, `AGENCY_BATCH_MAX` set to `$ARGUMENTS` capped at `3`, default `2`). It executes `sync`, `pick`, `claim`, `pack`, size-tiered `implementer` dispatch, `precheck`, `reviewer`, retry escalation, and `ship` deterministically. Wait for `WORKFLOW_SUMMARY`, update `STATUS.md`, and report in ≤8 lines.
+- **Antigravity:** run `run_workflow` on `.agents/workflows/next_batch.py` passing `Args` (`{"project": ".", "run_all": false, "batch_max": <$ARGUMENTS capped at 3, default 2>}`; `AGENCY_*` env vars remain a fallback). It executes `sync`, `pick`, `claim`, `pack`, size-tiered `implementer` dispatch, concurrent `precheck` → `reviewer` → retry escalation, and serial `ship` deterministically. Wait for `WORKFLOW_SUMMARY`, update `STATUS.md`, and report in ≤8 lines.
 - **Claude Code / Codex:** run the deterministic CLI pipeline below (`agency-ops` for `sync`/`pick`/`claim`/`ship`, `repomap.py` for `pack`, `precheck.py` for `precheck`, and `agency-gtq verdict` for ledger logging).
 
 ## Claude Code / Codex Steps
