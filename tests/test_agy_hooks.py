@@ -358,6 +358,223 @@ def test_pretool_read_denies_credential_paths(tmp_path: Path) -> None:
     assert res["decision"] == "deny"
 
 
+def test_pretool_read_denies_duplicate_full_file_and_isolates_conversations(tmp_path: Path) -> None:
+    agy = _load()
+    small = tmp_path / "small.py"
+    small.write_text("".join(f"x_{i} = {i}\n" for i in range(40)), encoding="utf-8")
+
+    payload_a = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(tmp_path),
+        "conversationId": "conv-a",
+        "toolCall": {"name": "read_file", "args": {"Path": "small.py"}},
+    }
+    assert agy.handle_pretool_read(payload_a) == {"decision": "allow"}
+
+    state_file = tmp_path / ".agency" / "agy-reads-conv-a.json"
+    assert state_file.is_file()
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    records = saved["records"]
+    assert len(records) == 1
+    assert records[0]["resolved_path"] == str(small.resolve())
+    assert records[0]["start_line"] == 1
+    assert records[0]["end_line"] is None
+    assert records[0]["mtime_ns"] == small.stat().st_mtime_ns
+
+    # Exact duplicate full-file read in same conversation is denied.
+    dup = agy.handle_pretool_read(payload_a)
+    assert dup["decision"] == "deny"
+    assert "already read" in str(dup["reason"]).lower()
+    assert "lines" in str(dup["reason"]).lower()
+
+    # Different conversation is allowed to read the same file.
+    payload_b = payload_a | {"conversationId": "conv-b"}
+    assert agy.handle_pretool_read(payload_b) == {"decision": "allow"}
+
+
+def test_pretool_read_denies_covered_subrange_and_merged_ranges(tmp_path: Path) -> None:
+    agy = _load()
+    large = _make_python_file(tmp_path / "large.py", 70)  # 280 lines
+
+    def _call(path: str | Path, start: int | None = None, end: int | None = None) -> dict[str, Any]:
+        args: dict[str, Any] = {"Path": str(path)}
+        if start is not None:
+            args["StartLine"] = start
+        if end is not None:
+            args["EndLine"] = end
+        return agy.handle_pretool_read(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(tmp_path),
+                "conversationId": "conv-sub",
+                "toolCall": {"name": "read_file", "args": args},
+            }
+        )
+
+    assert _call("large.py", 1, 50) == {"decision": "allow"}
+    assert _call("large.py", 51, 100) == {"decision": "allow"}
+
+    # Covered sub-range across merged [1, 100] via resolved absolute path is denied.
+    sub = _call(large.resolve(), 25, 75)
+    assert sub["decision"] == "deny"
+    assert "already read" in str(sub["reason"]).lower()
+    assert "25-75" in str(sub["reason"])
+
+    # Full-file read on a small file also covers bounded sub-ranges.
+    small = tmp_path / "small.py"
+    small.write_text("".join(f"line_{i}\n" for i in range(30)), encoding="utf-8")
+    assert _call("small.py") == {"decision": "allow"}
+    sub_small = _call("small.py", 5, 15)
+    assert sub_small["decision"] == "deny"
+    assert "already read" in str(sub_small["reason"]).lower()
+
+
+def test_pretool_read_allows_uncovered_range_and_does_not_record_line_limit_denials(tmp_path: Path) -> None:
+    agy = _load()
+    _make_python_file(tmp_path / "large.py", 70)  # 280 lines
+
+    # Line-limit denial on unbounded large file must not record it as read.
+    unbounded = agy.handle_pretool_read(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "conversationId": "conv-uncov",
+            "toolCall": {"name": "read_file", "args": {"Path": "large.py"}},
+        }
+    )
+    assert unbounded["decision"] == "deny"
+
+    def _call(start: int, end: int) -> dict[str, Any]:
+        return agy.handle_pretool_read(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(tmp_path),
+                "conversationId": "conv-uncov",
+                "toolCall": {
+                    "name": "read_file",
+                    "args": {"Path": "large.py", "StartLine": start, "EndLine": end},
+                },
+            }
+        )
+
+    assert _call(1, 50) == {"decision": "allow"}
+    # Partially overlapping range with uncovered lines [51, 100] is allowed and merges.
+    assert _call(40, 100) == {"decision": "allow"}
+    # Disjoint uncovered range is allowed.
+    assert _call(150, 200) == {"decision": "allow"}
+    # Now [10, 90] is covered by the merged [1, 100] range and denied.
+    assert _call(10, 90)["decision"] == "deny"
+
+
+def test_pretool_read_allows_reread_after_mtime_change_and_updates_state(tmp_path: Path) -> None:
+    agy = _load()
+    target = tmp_path / "mod.py"
+    target.write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+    os.utime(target, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+
+    payload = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(tmp_path),
+        "conversationId": "conv-edit",
+        "toolCall": {"name": "read_file", "args": {"Path": str(target), "StartLine": 1, "EndLine": 3}},
+    }
+    assert agy.handle_pretool_read(payload) == {"decision": "allow"}
+    assert agy.handle_pretool_read(payload)["decision"] == "deny"
+
+    # Simulate file edit changing mtime_ns.
+    target.write_text("a = 1\nb = 20\nc = 3\n", encoding="utf-8")
+    new_mtime = 1_700_000_001_000_000_000
+    os.utime(target, ns=(new_mtime, new_mtime))
+
+    assert agy.handle_pretool_read(payload) == {"decision": "allow"}
+    saved = json.loads((tmp_path / ".agency" / "agy-reads-conv-edit.json").read_text(encoding="utf-8"))
+    assert len(saved["records"]) == 1
+    assert saved["records"][0]["mtime_ns"] == new_mtime
+    # Second read at the new mtime_ns is denied again.
+    assert agy.handle_pretool_read(payload)["decision"] == "deny"
+
+
+def test_pretool_read_fails_open_on_missing_file_stat_error_or_unwritable_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agy = _load()
+
+    # Missing file -> allow.
+    missing_payload = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(tmp_path),
+        "conversationId": "conv-failopen",
+        "toolCall": {"name": "read_file", "args": {"Path": "missing.py"}},
+    }
+    assert agy.handle_pretool_read(missing_payload) == {"decision": "allow"}
+    assert agy.handle_pretool_read(missing_payload) == {"decision": "allow"}
+
+    # stat() failure -> allow.
+    existing = tmp_path / "app.py"
+    existing.write_text("x = 1\n", encoding="utf-8")
+    orig_stat = Path.stat
+
+    def flaky_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        if self.name == "app.py":
+            raise OSError("stat failed")
+        return orig_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", flaky_stat)
+    existing_payload = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(tmp_path),
+        "conversationId": "conv-failopen",
+        "toolCall": {"name": "read_file", "args": {"Path": str(existing)}},
+    }
+    assert agy.handle_pretool_read(existing_payload) == {"decision": "allow"}
+    monkeypatch.undo()
+
+    # State write failure -> allow (both via _save_guard_state failure and symlinked .agency).
+    monkeypatch.setattr(agy, "_save_guard_state", lambda *_a, **_kw: False)
+    assert agy.handle_pretool_read(existing_payload) == {"decision": "allow"}
+    assert agy.handle_pretool_read(existing_payload) == {"decision": "allow"}
+    monkeypatch.undo()
+
+    sym_proj = tmp_path / "sym_proj"
+    sym_proj.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (sym_proj / ".agency").symlink_to(outside)
+    sym_file = sym_proj / "app.py"
+    sym_file.write_text("x = 1\n", encoding="utf-8")
+    sym_payload = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(sym_proj),
+        "conversationId": "conv-failopen",
+        "toolCall": {"name": "read_file", "args": {"Path": str(sym_file)}},
+    }
+    assert agy.handle_pretool_read(sym_payload) == {"decision": "allow"}
+    assert agy.handle_pretool_read(sym_payload) == {"decision": "allow"}
+
+
+def test_pretool_read_caps_and_prunes_recorded_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agy = _load()
+    monkeypatch.setattr(agy, "_MAX_READ_RECORDS", 3)
+
+    for idx in range(5):
+        f = tmp_path / f"f{idx}.py"
+        f.write_text(f"x = {idx}\n", encoding="utf-8")
+        res = agy.handle_pretool_read(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(tmp_path),
+                "conversationId": "conv-cap",
+                "toolCall": {"name": "read_file", "args": {"Path": str(f)}},
+            }
+        )
+        assert res == {"decision": "allow"}
+
+    saved = json.loads((tmp_path / ".agency" / "agy-reads-conv-cap.json").read_text(encoding="utf-8"))
+    records = saved["records"]
+    assert len(records) == 3
+    assert [Path(r["resolved_path"]).name for r in records] == ["f2.py", "f3.py", "f4.py"]
+
+
 # ------------------------------------------------------------------ PostToolUse: edit_file|write_file
 
 
