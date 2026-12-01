@@ -33,6 +33,7 @@ MARKER = "<!-- groundhog-agency:start -->"
 LEGACY_MARKER = "<!-- groupthinQ:start -->"
 OWNER_RE = re.compile(r"@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:/[A-Za-z0-9._-]+)?")
 ALL_VENDORS = ("claude", "antigravity", "codex")
+DEFAULT_AGY_PLUGINS_DIR = "~/.gemini/plugins-stash"
 _GITHUB_REMOTE_PATTERNS = (
     re.compile(r"^git@github\.com:([^/]+/[^/]+?)(?:\.git)?$"),
     re.compile(r"^https?://(?:[^@]+@)?github\.com/([^/]+/[^/]+?)(?:\.git)?/?$"),
@@ -111,6 +112,7 @@ AGENTS_FILES: list[tuple[str, str]] = [
     (".claude/hooks/repomap.py", ".agents/repomap.py"),
     (".claude/hooks/trim.py", ".agents/trim.py"),
     (".claude/hooks/agy_hooks.py", ".agents/agy_hooks.py"),
+    (".claude/hooks/agy_plugins.py", ".agents/agy_plugins.py"),
     ("core/hooks.json", ".agents/hooks.json"),
     ("core/workflows/next_batch.py.tmpl", ".agents/workflows/next_batch.py"),
 ]
@@ -224,6 +226,16 @@ def parse_vendors(raw: str | None) -> tuple[str, ...]:
             f"--vendors must be 'all' or a comma-separated subset of {', '.join(ALL_VENDORS)}, not {raw!r}"
         )
     return chosen
+
+
+def parse_agy_plugins(raw: str) -> tuple[str, ...]:
+    names = tuple(dict.fromkeys(p.strip() for p in raw.split(",") if p.strip()))
+    if not names:
+        raise SystemExit("--agy-plugins requires at least one plugin name")
+    bad = [p for p in names if p in {".", ".."} or "/" in p or "\\" in p or any(ch.isspace() for ch in p)]
+    if bad:
+        raise SystemExit(f"--agy-plugins contains invalid plugin name(s): {', '.join(bad)}")
+    return names
 
 
 def parse_github_url(url: str) -> str | None:
@@ -599,6 +611,7 @@ def _managed_paths() -> list[str]:
         "CLAUDE.md",
         ".github/CODEOWNERS",
         ".gitignore",
+        ".agents/plugins.json",
     ]
     return list(dict.fromkeys(ordered))
 
@@ -692,6 +705,62 @@ def ship_install_pr(
     return f"merged harness PR: {pr_url}"
 
 
+def _update_plugins_json(
+    target: Path,
+    plugins: Sequence[str],
+    plugins_dir: str,
+    *,
+    force: bool,
+    dry: bool,
+    res: Result,
+) -> None:
+    rel = ".agents/plugins.json"
+    dst = target / rel
+    _check_dest(target, dst)
+    cleaned_dir = plugins_dir.strip()
+    if cleaned_dir != "/":
+        cleaned_dir = cleaned_dir.rstrip("/")
+    if not cleaned_dir:
+        raise SystemExit("--agy-plugins-dir cannot be empty")
+
+    data: dict[str, object] = {}
+    if dst.exists():
+        try:
+            parsed = json.loads(dst.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict):
+            data = dict(parsed)
+        elif not force:
+            res.skipped.append(f"{rel} (exists and is not valid JSON object; --force to overwrite)")
+            return
+
+    raw_entries = data.get("entries")
+    entries: list[dict[str, object]] = (
+        [dict(item) for item in raw_entries if isinstance(item, dict)]
+        if isinstance(raw_entries, list)
+        else []
+    )
+    matched = False
+    for entry in entries:
+        if entry.get("path") == cleaned_dir:
+            entry["include_only"] = list(plugins)
+            matched = True
+            break
+    if not matched:
+        entries.append({"path": cleaned_dir, "include_only": list(plugins)})
+    data["entries"] = entries
+
+    want = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    if dst.is_file() and dst.read_bytes() == want:
+        return
+    if not dry:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        _write_atomic(dst, want)
+    res.written.append(rel)
+    res.paths.append(rel)
+
+
 def install(
     target: Path,
     force: bool = False,
@@ -699,6 +768,8 @@ def install(
     owner: str | None = None,
     vendors: tuple[str, ...] = ALL_VENDORS,
     merge_allow: bool = False,
+    agy_plugins: Sequence[str] | None = None,
+    agy_plugins_dir: str = DEFAULT_AGY_PLUGINS_DIR,
 ) -> Result:
     if not (target / ".git").exists():
         raise SystemExit(f"{target} is not a git repository")
@@ -794,6 +865,8 @@ def install(
             _write_atomic(gitignore, ("\n".join(lines) + "\n").encode("utf-8"))
         res.written.append(f".gitignore ({', '.join(added_ignores)})")
         res.paths.append(".gitignore")
+    if agy_plugins is not None:
+        _update_plugins_json(target, agy_plugins, agy_plugins_dir, force=force, dry=dry, res=res)
     return res
 
 
@@ -846,6 +919,21 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="commit, push, and open (or merge) the install PR via agent-git/agent-gh or git/gh",
     )
+    p.add_argument(
+        "--agy-plugins",
+        default=None,
+        metavar="NAMES",
+        help="comma-separated Antigravity plugin names to scope into .agents/plugins.json",
+    )
+    p.add_argument(
+        "--agy-plugins-dir",
+        default=DEFAULT_AGY_PLUGINS_DIR,
+        metavar="PATH",
+        help=(
+            "Antigravity plugin stash directory for .agents/plugins.json "
+            f"(default: {DEFAULT_AGY_PLUGINS_DIR})"
+        ),
+    )
     a = p.parse_args(argv)
     if a.link_skills:
         try:
@@ -861,6 +949,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.target is None:
         p.error("target repository path is required (unless using --link-skills alone)")
     vendors = parse_vendors(a.vendors)
+    agy_plugins = parse_agy_plugins(a.agy_plugins) if a.agy_plugins is not None else None
     target = a.target.resolve()
     slug = None if a.offline else detect_github_repo(target)
     owner = a.owner or (f"@{slug.split('/', 1)[0]}" if slug else None)
@@ -874,7 +963,16 @@ def main(argv: list[str] | None = None) -> int:
     merge_allow = bool(slug) and policy == "autonomous" and broker and bool(checks) and not a.no_ruleset
 
     try:
-        res = install(target, a.force, a.dry_run, owner, vendors, merge_allow=merge_allow)
+        res = install(
+            target,
+            a.force,
+            a.dry_run,
+            owner,
+            vendors,
+            merge_allow=merge_allow,
+            agy_plugins=agy_plugins,
+            agy_plugins_dir=a.agy_plugins_dir,
+        )
     except UnsafePath as exc:
         print(f"refusing to install: {exc}", file=sys.stderr)
         return 1

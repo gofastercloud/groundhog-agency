@@ -355,7 +355,16 @@ def test_install_vendor_subset(tmp_path: Path) -> None:
 def test_install_non_claude_vendors_include_agents_tools(tmp_path: Path, vendor: str) -> None:
     repo = make_repo(tmp_path)
     installer.install(repo, vendors=(vendor,))
-    for tool in ("kb.py", "gtq.py", "ops.py", "precheck.py", "repomap.py", "trim.py", "agy_hooks.py"):
+    for tool in (
+        "kb.py",
+        "gtq.py",
+        "ops.py",
+        "precheck.py",
+        "repomap.py",
+        "trim.py",
+        "agy_hooks.py",
+        "agy_plugins.py",
+    ):
         assert (repo / ".agents" / tool).is_file(), tool
     assert (repo / ".agents" / "hooks.json").is_file()
     assert (repo / ".agents" / "workflows" / "next_batch.py").is_file()
@@ -1344,3 +1353,118 @@ def test_required_check_names_are_validated(tmp_path: Path, monkeypatch: pytest.
     _fake_cli(monkeypatch, broker=True)
     with pytest.raises(SystemExit):
         installer.main([str(repo), "--required-check", "x; rm -rf ~"])
+
+
+# ------------------------------------------------------------------ agy plugins scoping
+
+
+def test_install_agy_plugins_generates_and_updates_plugins_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = make_repo(tmp_path)
+    _fake_cli(monkeypatch, broker=False)
+
+    # Dry-run does not write .agents/plugins.json
+    rc_dry = installer.main(
+        [
+            str(repo),
+            "--offline",
+            "--dry-run",
+            "--vendors",
+            "antigravity",
+            "--agy-plugins",
+            "cloudflare,notion",
+        ]
+    )
+    assert rc_dry == 0
+    assert not (repo / ".agents" / "plugins.json").exists()
+
+    # Initial generation with default --agy-plugins-dir
+    rc = installer.main(
+        [str(repo), "--offline", "--vendors", "antigravity", "--agy-plugins", "cloudflare, notion"]
+    )
+    assert rc == 0
+    plugins_json = repo / ".agents" / "plugins.json"
+    assert plugins_json.is_file()
+    assert (repo / ".agents" / "agy_plugins.py").is_file()
+    assert json.loads(plugins_json.read_text(encoding="utf-8")) == {
+        "entries": [
+            {
+                "path": "~/.gemini/plugins-stash",
+                "include_only": ["cloudflare", "notion"],
+            }
+        ]
+    }
+
+    # Update preserves unrelated entries/inherits and updates matching path entry
+    plugins_json.write_text(
+        json.dumps(
+            {
+                "inherits": [{"path": "shared/plugins.json"}],
+                "entries": [
+                    {"path": "tools/local-plugins", "exclude": ["wip-.*"]},
+                    {"path": "~/.gemini/plugins-stash", "include_only": ["cloudflare", "notion"]},
+                ],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rc2 = installer.main(
+        [str(repo), "--offline", "--vendors", "antigravity", "--agy-plugins", "cloudflare,worldbuilder"]
+    )
+    assert rc2 == 0
+    updated = json.loads(plugins_json.read_text(encoding="utf-8"))
+    assert updated["inherits"] == [{"path": "shared/plugins.json"}]
+    assert updated["entries"] == [
+        {"path": "tools/local-plugins", "exclude": ["wip-.*"]},
+        {"path": "~/.gemini/plugins-stash", "include_only": ["cloudflare", "worldbuilder"]},
+    ]
+
+    # Custom --agy-plugins-dir adds a separate entry without removing default one
+    rc3 = installer.main(
+        [
+            str(repo),
+            "--offline",
+            "--vendors",
+            "antigravity",
+            "--agy-plugins",
+            "custom-p",
+            "--agy-plugins-dir",
+            str(tmp_path / "custom-stash"),
+        ]
+    )
+    assert rc3 == 0
+    updated2 = json.loads(plugins_json.read_text(encoding="utf-8"))
+    assert len(updated2["entries"]) == 3
+    assert updated2["entries"][2] == {
+        "path": str(tmp_path / "custom-stash"),
+        "include_only": ["custom-p"],
+    }
+
+
+def test_install_agy_plugins_rejects_bad_names_and_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = make_repo(tmp_path)
+    _fake_cli(monkeypatch, broker=False)
+    for bad in ("", " , ", "../escape", "a/b"):
+        with pytest.raises(SystemExit):
+            installer.main([str(repo), "--offline", "--agy-plugins", bad])
+
+    (repo / ".agents").mkdir(parents=True)
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}\n", encoding="utf-8")
+    (repo / ".agents" / "plugins.json").symlink_to(outside)
+    rc = installer.main([str(repo), "--offline", "--agy-plugins", "cloudflare"])
+    assert rc == 1
+
+
+def test_usage_md_documents_agy_plugins_workflow() -> None:
+    usage = (ROOT / "USAGE.md").read_text(encoding="utf-8")
+    assert "agy_plugins.py" in usage
+    assert "audit" in usage
+    assert "stash" in usage
+    assert "--agy-plugins" in usage
+    assert "--agy-plugins-dir" in usage

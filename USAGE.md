@@ -163,12 +163,36 @@ python3 .claude/hooks/dash.py --once                         # one snapshot
 
 ---
 
-## 7. Installer Flags Reference
+## 7. Antigravity Plugin Scoping (Turn-1 Token Reduction)
+
+Antigravity loads every enabled global plugin in `~/.gemini/config/plugins/` on Turn 1 of every conversation, injecting its skill descriptions and MCP server catalogues regardless of whether the current repository uses them. Workspace `.agents/plugins.json` `exclude` rules cannot filter globally installed plugins, so `agy_plugins.py` + `install.py --agy-plugins` lets you move heavy or project-specific plugins into a stash directory (`~/.gemini/plugins-stash` by default) and opt in per workspace:
+
+```bash
+# 1. Audit global plugins (~/.gemini/config/plugins/ and config.json) and Turn-1 token estimates
+python3 .agents/agy_plugins.py audit
+
+# 2. Preview stashing heavy/project-specific plugins (dry-run by default; prints .agents/plugins.json snippet)
+python3 .agents/agy_plugins.py stash cloudflare notion worldbuilder
+
+# 3. Apply the moves (handles symlinks safely and backs up config.json before updating)
+python3 .agents/agy_plugins.py stash cloudflare notion worldbuilder --apply
+
+# 4. Enable only the plugins a specific workspace needs in .agents/plugins.json
+python3 ~/groundhog-agency/install.py /path/to/your/repo --agy-plugins cloudflare,notion
+```
+
+To use a custom stash path, pass `--stash-dir <path>` to `agy_plugins.py` and `--agy-plugins-dir <path>` to `install.py` (default: `~/.gemini/plugins-stash`). Re-running `install.py --agy-plugins ...` updates the matching entry in `.agents/plugins.json` without clobbering unrelated `entries` or `inherits`.
+
+---
+
+## 8. Installer Flags Reference
 
 - `--dry-run`: preview files, readiness checks, labels, ruleset, and PR without changing anything.
 - `--offline`: file-only install (no GitHub API calls).
 - `--force`: overwrite harness files that differ (never touches an existing `.claude/settings.json`; writes `.claude/settings.groundhog-agency.json` beside it and exits `2` so `--ship` halts until merged).
-- `--vendors all|claude,antigravity,codex`: install only selected vendor adapters (Codex/Antigravity installs include `.agents/kb.py` and `.agents/gtq.py` with no `.claude/` directory).
+- `--vendors all|claude,antigravity,codex`: install only selected vendor adapters (Codex/Antigravity installs include `.agents/kb.py`, `.agents/gtq.py`, and `.agents/agy_plugins.py` with no `.claude/` directory).
+- `--agy-plugins <names>`: comma-separated plugin names to generate or update in `.agents/plugins.json` (`entries` + `include_only`).
+- `--agy-plugins-dir <path>`: stash directory path recorded in `.agents/plugins.json` (default: `~/.gemini/plugins-stash`).
 - `--owner @user`: explicit `CODEOWNERS` handle (auto-detected from `origin` when omitted).
 - `--human-review`: force 1 required approval + `CODEOWNERS` review + `needs-human-review` label.
 - `--required-check NAME` (repeatable): add a required CI status check to the default-branch ruleset (e.g. `--required-check verify` matching `.github/workflows/verify.yml`). On an `autonomous` repo using `agent-git`/`agent-gh`, it also turns on `allow_auto_merge` and writes narrow trailing-wildcard `AUTONOMOUS_ALLOW` + `AUTONOMOUS_DENY` rules into `.claude/settings.json` so `/next` can queue `agent-gh pr merge --squash --auto --delete-branch` without prompting; GitHub merges only after those checks pass. Without it, autonomous merges ask each time. Personal `gh` logins never get these rules.
@@ -178,7 +202,7 @@ python3 .claude/hooks/dash.py --once                         # one snapshot
 
 ---
 
-## 8. Security & Legacy Compatibility
+## 9. Security & Legacy Compatibility
 
 - Read **[SECURITY.md](SECURITY.md)** before enabling autonomous merges on any repository.
 - Existing repositories that still carry a legacy `.claude/groupthinq.md` orchestrator file or `<!-- groupthinQ:start -->` marker remain recognised by `gtq.py` and `install.py` for smooth upgrades; new installations use `.claude/groundhog-agency.md` and `<!-- groundhog-agency:start -->`.
