@@ -15,10 +15,12 @@ Only tickets opened by the trusted maintainer (or explicitly approved by them in
 
 Run tickets in parallel only if their expected files don't overlap, and never two tickets that touch shared interfaces, schemas, lockfiles, or CI config.
 
+Before picking, sync `main` (`agent-git pull --ff-only --prune`) and check queued merges: `agent-gh pr list --label agent-authored --state open --json number,title,statusCheckRollup --limit 20`. For any PR whose checks failed, label its ticket `needs-human` (`agent-gh issue edit --add-label needs-human <N>`), note it in `STATUS.md`, and don't re-dispatch it.
+
 Tickets labelled `in-progress` with no running implementer were interrupted (usage pause or a closed session). Resume the implementer if you can, otherwise re-dispatch them first on their existing `agent/implementer/t-<N>-*` branch.
 
 **2. Dispatch.** Claim each ticket first:
-`agent-gh issue edit <N> --remove-label ready-for-agent --add-label in-progress`
+`agent-gh issue edit --remove-label ready-for-agent --add-label in-progress <N>`
 Then start one `implementer` per ticket in the background (Claude Code: `implementer` subagent with `isolation: worktree`; Antigravity: `invoke_subagent` with `Workspace: "share"`, or fallback `agent-git worktree add -b agent/implementer/t-<N>-<slug> .worktrees/t-<N> main`; Codex: isolated worktree under `.worktrees/t-<N>`). Give each a brief of no more than 6 lines: the ticket number, the verify command, and anything decided in this session that isn't in the ticket. Don't paste the ticket body; it reads the issue itself. Don't poll: wait for the completion notice.
 
 **3. Check the work.** When an implementer reports:
@@ -32,7 +34,7 @@ Then start one `implementer` per ticket in the background (Claude Code: `impleme
 1. Check the repository's `agent-git` policy (`groundhog agent-git status`).
 2. Push the branch as a bare standalone command (no pipes `|`, chains `&&`/`;`/`||`, `cd ... &&`, `$(...)`, `VAR=` prefixes, or full paths): `agent-git push -u origin <branch>`. The pretool hook refuses any branch whose diff touches `.claude/`, `.agents/`, `.github/`, `.git*`, `AGENTS.md`, `CLAUDE.md`, `STATUS.md`, `.mcp.json`, symlinks, submodules, or file modes. If refused, don't work around it: label the ticket `needs-human` with the reason.
 3. Ship according to repo policy, running each `agent-gh`/`agent-git` step as its own standalone command (use `--body-file` for multi-line PR bodies so allowlist prefix matching stays active):
-   - **Autonomous repo:** open a PR labelled `agent-authored` (`agent-gh pr create --base main --head <branch> --label agent-authored --title "<ticket title>" --body-file <file>` including `Closes #<N>` and the reviewer verdict). Once checks are green, squash-merge (`agent-gh pr merge <pr> --squash --delete-branch`), sync `main` (`agent-git pull --ff-only --prune`), and remove `in-progress` (`agent-gh issue edit <N> --remove-label in-progress`).
+   - **Autonomous repo:** open a PR labelled `agent-authored` (`agent-gh pr create --base main --head <branch> --label agent-authored --title "<ticket title>" --body-file <file>` including `Closes #<N>` and the reviewer verdict). Queue the merge straight away with `agent-gh pr merge --squash --auto --delete-branch <pr>`: GitHub merges it once the ruleset's required checks pass, so don't wait or poll (the hook refuses any merge without `--squash --auto`, and any `--admin`). Then remove `in-progress` (`agent-gh issue edit --remove-label in-progress <N>`); `Closes #<N>` closes the ticket when the PR merges.
    - **Human-review repo:** open a draft PR labelled `agent-authored` and `needs-human-review` (`agent-gh pr create --draft --base main --head <branch> --label agent-authored --label needs-human-review --title "<ticket title>" --body-file <file>`), swap `in-progress` for `needs-human`, and leave open for human approval.
 
 Never push directly to `main`/`master`, and never bypass a `human-review` repo policy.
