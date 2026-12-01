@@ -33,6 +33,7 @@ if sys.version_info < (3, 9):  # noqa: UP036 (the hook may run on any python3 on
 
 import argparse
 import csv
+import importlib.util
 import json
 import math
 import os
@@ -47,6 +48,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import ModuleType
 
 # USD per MTok: input, 5m cache write, 1h cache write, cache read, output.
 # Source: Anthropic model pricing as of 2026-11-03. Update when models ship.
@@ -1436,6 +1438,50 @@ def cmd_report(args: argparse.Namespace) -> int:
 
 
 VERDICT_FIELDS = ["recorded_at", "ticket", "attempt", "result", "reason"]
+_board_mod: ModuleType | None = None
+
+
+def _load_board() -> ModuleType | None:
+    global _board_mod
+    if _board_mod is not None:
+        return _board_mod
+    board_path = Path(__file__).resolve().parent / "board.py"
+    if not board_path.is_file():
+        return None
+    try:
+        name = "board_for_gtq"
+        spec = importlib.util.spec_from_file_location(name, board_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+        _board_mod = mod
+    except Exception:
+        return None
+    return _board_mod
+
+
+def _emit_verdict_to_board(project: Path, *, ticket: str, attempt: int, result: str) -> None:
+    board = _load_board()
+    if board is None:
+        return
+    upper = result.strip().upper()
+    if upper == "PASS":
+        event = "review_pass"
+    elif upper == "FAIL":
+        event = "review_fail"
+    elif upper in {"NEEDS_HUMAN", "BLOCKED"}:
+        event = "needs_human"
+    else:
+        return
+    with suppress(Exception):
+        board.record_event(
+            repo_slug=board.detect_repo_slug(project),
+            ticket=ticket,
+            event=event,
+            attempt=attempt,
+        )
 
 
 def append_verdict(project: Path, *, ticket: str, attempt: int, result: str, reason: str = "") -> Path | None:
@@ -1469,6 +1515,7 @@ def append_verdict(project: Path, *, ticket: str, attempt: int, result: str, rea
         elif needs_newline:
             fh.write("\n")
         w.writerow(row)
+    _emit_verdict_to_board(project, ticket=ticket, attempt=attempt, result=result)
     return verdicts
 
 
