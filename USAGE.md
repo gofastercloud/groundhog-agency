@@ -66,13 +66,16 @@ Every ticket branch is graded by a fresh-context, read-only `reviewer` with no b
 
 ### Recommended Vendor-Agnostic Model Tiering
 
-Map the three agency tiers onto whichever AI vendor you are running:
+Map the three agency tiers onto whichever AI vendor you are running (`medium` is the default for interactive `agy` sessions, M-ticket `implementer`s, and `reviewer`s):
 
 | Tier | Roles | Claude Code | Antigravity | Codex |
 |---|---|---|---|---|
-| **Tier 1 (Reasoning)** | Orchestrator, `/spec`, `reviewer`, `/architect`, `/retro` | Sonnet 5.5 + Opus 5.5 `advisorModel` | Orchestrator: Gemini 4 Neon / Carbon (`High`/`xHigh`) | Top reasoning model |
-| **Tier 2 (Executor)** | `implementer` (TDD, edits, builds, tests), `researcher` | Sonnet (`medium`; `researcher`: `low`) | Executor: Gemini 4 Hydrogen | Fast coder |
-| **Tier 3 (Scout)** | `scout` (`file:line` lookups) | Haiku (`low`) | `flash_lite` / Hydrogen | Fast lightweight model |
+| **Tier 1 (`high`/`pro`)** | Reserved strictly for `/spec`, `/architect`, and retry #2 escalations | Sonnet + Opus `advisorModel` (`high`) | `pro` / `high` (never interactive `agy`, M-ticket `implementer`, or `reviewer`) | Top reasoning model (`high`) |
+| **Tier 2 (`medium` default)** | Interactive `agy` / Orchestrator, M-ticket `implementer`, `reviewer`, `/retro`, `researcher` | Sonnet (`medium`; `researcher`: `low`) | `medium` default (`inherit` on `medium`-default sessions, never `pro`/`high`) | Standard coding model (`medium`) |
+| **Tier 3 (`flash`/`low`)** | S-ticket `implementer`, `scout` (`file:line` lookups) | Haiku (`low`) | `flash` (`flash_lite` / `flash`) | Fast lightweight model (`low`) |
+
+- **Mid-thread rule:** never switch models mid-thread past 50k context (use `/handoff` or spawn a fresh subagent instead).
+- **Read hygiene:** Batch independent read-only tool calls in one parallel turn; never re-read an unchanged file already in context.
 
 ---
 
