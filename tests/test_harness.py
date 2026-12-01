@@ -501,12 +501,13 @@ def test_next_batch_workflow_executes_tiering_retry_and_ship(
     assert len(impl_calls) == 3  # 2 initial + 1 escalated retry for #1
     assert all(c["workspace"] == "share" for c in impl_calls)
     assert impl_calls[0]["model"] == "flash"  # Size S
-    assert impl_calls[1]["model"] == "pro"  # Size M
+    assert impl_calls[1]["model"] == "inherit"  # Size M
     assert impl_calls[2]["model"] == "pro"  # Escalated retry on FAIL
     assert "1. [major] app.py:1 - p - f" in str(impl_calls[2]["prompt"])
 
     rev_calls = [c for c in agent_calls if c["role"] == "reviewer"]
     assert len(rev_calls) == 3
+    assert all(c["model"] == "inherit" for c in rev_calls)
     assert all(isinstance(c["schema"], dict) for c in rev_calls)
     assert any("ops.py" in " ".join(c) and "ship" in c for c in cmd_calls)
 
@@ -1468,3 +1469,56 @@ def test_usage_md_documents_agy_plugins_workflow() -> None:
     assert "stash" in usage
     assert "--agy-plugins" in usage
     assert "--agy-plugins-dir" in usage
+
+
+def test_parallel_batch_and_no_reread_rule_present() -> None:
+    rule = (
+        "Batch independent read-only tool calls in one parallel turn; "
+        "never re-read an unchanged file already in context"
+    )
+    targets = (
+        HARNESS / "templates" / "agents-block.md",
+        HARNESS / "core" / "orchestrator.md",
+        HARNESS / "core" / "roles" / "implementer.md",
+        HARNESS / "core" / "roles" / "reviewer.md",
+        HARNESS / "core" / "roles" / "scout.md",
+        HARNESS / ".claude" / "agents" / "implementer.md",
+        HARNESS / ".claude" / "agents" / "reviewer.md",
+        HARNESS / ".claude" / "agents" / "scout.md",
+    )
+    for path in targets:
+        text = path.read_text(encoding="utf-8")
+        assert rule in text, f"{path.relative_to(ROOT)} missing parallel-batch / no-reread rule"
+
+
+def test_medium_default_model_tiering_and_50k_rule() -> None:
+    tmpl = (HARNESS / "core" / "workflows" / "next_batch.py.tmpl").read_text(encoding="utf-8")
+    assert '"M": "inherit"' in tmpl
+    assert 'REVIEWER_MODEL = "inherit"' in tmpl
+    assert '"M": "pro"' not in tmpl
+    assert 'REVIEWER_MODEL = "pro"' not in tmpl
+    assert "50k" in tmpl
+
+    doc_targets = (
+        HARNESS / "core" / "orchestrator.md",
+        HARNESS / "core" / "skills" / "next" / "SKILL.md",
+        HARNESS / "core" / "skills" / "next-all" / "SKILL.md",
+        ROOT / "USAGE.md",
+    )
+    for path in doc_targets:
+        text = path.read_text(encoding="utf-8")
+        lower = text.lower()
+        assert "medium" in lower, f"{path.relative_to(ROOT)} missing medium default"
+        assert "inherit" in lower, f"{path.relative_to(ROOT)} missing inherit"
+        assert "flash" in lower and ("haiku" in lower or "low" in lower), (
+            f"{path.relative_to(ROOT)} missing flash/low"
+        )
+        assert "/spec" in text and "/architect" in text, (
+            f"{path.relative_to(ROOT)} missing /spec and /architect"
+        )
+        assert "50k" in lower and "mid-thread" in lower, (
+            f"{path.relative_to(ROOT)} missing 50k mid-thread rule"
+        )
+        assert "`M` (or unspecified): `pro`" not in text, path
+        assert "`M` → `pro`" not in text, path
+        assert "M` → `sonnet`/`medium`, `pro` on Antigravity" not in text, path

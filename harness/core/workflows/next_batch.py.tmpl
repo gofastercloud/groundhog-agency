@@ -26,18 +26,22 @@ MAX_PER_BATCH = max(1, min(3, int(os.environ.get("AGENCY_BATCH_MAX", str(DEFAULT
 MAX_TOTAL = max(1, int(os.environ.get("AGENCY_TOTAL_MAX", "10" if RUN_ALL else str(MAX_PER_BATCH))))
 MAX_HUMAN_REVIEW_DRAFTS = 3
 
+# Medium-default tiering: interactive agy & M-ticket implementer/reviewer use `inherit` (medium),
+# S tickets & scout use `flash`, and `high`/`pro` is reserved strictly for /spec, /architect, and
+# retry #2 escalations; never switch models mid-thread past 50k context.
 IMPLEMENTER_MODEL_BY_SIZE: dict[str, str] = {
     "S": "flash",
-    "M": "pro",
-    "L": "pro",
-    "XL": "pro",
+    "M": "inherit",
+    "L": "inherit",
+    "XL": "inherit",
 }
 ESCALATED_MODEL: dict[str, str] = {
     "flash_lite": "flash",
     "flash": "pro",
+    "inherit": "pro",
     "pro": "pro",
 }
-REVIEWER_MODEL = "pro"
+REVIEWER_MODEL = "inherit"
 
 IMPLEMENTER_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -125,7 +129,7 @@ def _enter_phase(name: str) -> None:
 
 def model_for_ticket(ticket: dict[str, Any], *, attempt: int = 1) -> str:
     size = str(ticket.get("size") or "").strip().upper()
-    base = IMPLEMENTER_MODEL_BY_SIZE.get(size, "pro")
+    base = IMPLEMENTER_MODEL_BY_SIZE.get(size, "inherit")
     if attempt <= 1:
         return base
     return ESCALATED_MODEL.get(base, "pro")

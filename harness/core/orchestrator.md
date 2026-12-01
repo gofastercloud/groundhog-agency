@@ -26,5 +26,7 @@ This workflow is **AI vendor-agnostic** (Claude Code, Antigravity, Codex) and wo
   - After a break of an hour or more, prefer starting fresh (`STATUS.md` reloads) over continuing a cold context.
   - Don't poll: wait for completion notifications.
   - Trim command output.
+  - Batch independent read-only tool calls in one parallel turn; never re-read an unchanged file already in context.
+  - **Model tiering:** interactive `agy` & M-ticket `implementer`/`reviewer` default to `medium` (`inherit` on a `medium`-default session, never `pro`/`high`); S tickets & `scout` use `flash` (`haiku`/`low`); `high`/`pro` reserved strictly for `/spec`, `/architect`, and retry #2 escalations; never switch models mid-thread past 50k context.
 - **Usage stop (Claude Code).** When a hook says subscription usage is paused, stop at once: schedule the resume exactly as the hook says, tell the maintainer in one line, and end your turn. Never retry denied tools or work around the pause. A subagent that replies `PAUSED: usage limit` is not a failure: leave its ticket `in-progress` for the resume.
 - **Stop and ask the maintainer** after two failed attempts at the same problem, and before anything destructive, any new dependency, CI, IaC, or production change.
