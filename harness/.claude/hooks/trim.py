@@ -58,14 +58,22 @@ _GIT_DIFF_INDEX_RE = re.compile(r"^index [0-9a-f]+\.\.[0-9a-f]+(?: \d+)?\s*$")
 
 _ERROR_LINE_RE = re.compile(
     r"(?:"
-    r"^\s*(?:FAILED|ERROR|FATAL|CRITICAL|PANIC)\b|"
+    r"^\s*(?:FAIL|FAILED|ERROR|FATAL|CRITICAL|PANIC)\b|"
     r"^\s*E\s+\S|"
     r"^\s*>\s+\S|"
     r"^\s*Traceback \(most recent call last\):|"
+    r"^\s*-->\s+\S+:\d+(?::\d+)?|"
+    r"^\s*[●×✕✖]\s+\S|"
+    r"^\s*not ok\s+\d+|"
+    r"^\s*npm\s+(?:ERR!|error)\b|"
     r"\b(?:error|fatal|failed):|"
-    r"\berror\[[A-Za-z0-9]+\]:|"
+    r"\berror\[[A-Za-z0-9_-]+\]:|"
     r"\b[A-Za-z0-9_]*(?:Error|Exception):|"
-    r"^\S+:\d+(?::\d+)?:\s+(?:error|fatal|FAILED|[A-Za-z0-9_]*(?:Error|Exception))\b"
+    r"^\S+:\d+(?::\d+)?:\s+(?:error|fatal|FAILED|[A-Za-z0-9_]*(?:Error|Exception)|(?-i:[A-Z]{1,6}\d{3,4}))\b|"
+    r"^\s*(?-i:[A-Z]{1,6}\d{3,4})\s+\S|"
+    r"^\s*Found\s+[1-9]\d*\s+(?:errors?|diagnostics?)\b|"
+    r"^\s*Tests:\s+.*\b[1-9]\d*\s+failed\b|"
+    r"^\s*[1-9]\d*\s+errors?,\s+\d+\s+warnings?"
     r")",
     re.IGNORECASE,
 )
@@ -308,8 +316,10 @@ def _truncate_preserving_errors(text: str, max_chars: int) -> str | None:
     keep = set(error_indices)
     rendered = _render_kept_lines(lines, keep)
     if len(rendered) >= max_chars:
-        # Error lines alone exceed max_chars: keep every error line rather than dropping them.
-        return "".join(lines[i] for i in sorted(error_indices))
+        error_only = "".join(lines[i] for i in sorted(error_indices))
+        if len(error_only) <= max_chars:
+            return error_only
+        return truncate_head_tail(error_only, max_chars=max_chars, preserve_errors=False)
 
     budget_left = max_chars - len(rendered)
     head_idx = 0

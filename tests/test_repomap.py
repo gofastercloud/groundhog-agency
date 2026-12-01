@@ -457,3 +457,43 @@ def test_pack_ignores_traversal_and_marks_new_files(tmp_path: Path) -> None:
     assert "passwd" not in outlines_part
     assert "src/brand_new.py: (new file)" in outlines_part
     assert repomap.estimate_tokens(bundle) < 2500
+
+
+def test_format_file_entry_caps_symbols_with_overflow_marker() -> None:
+    repomap = _load_repomap()
+    spans = [repomap.SymbolSpan(f"fn_{idx}", idx * 2 + 1, idx * 2 + 2) for idx in range(20)]
+
+    entry = repomap._format_file_entry("src/many.py", spans)
+    assert entry.startswith("src/many.py: fn_0:1-2, ")
+    assert "fn_7:15-16" in entry
+    assert "fn_8:" not in entry
+    assert entry.endswith(", +12")
+
+    # Under or equal to the cap should not show an overflow suffix.
+    short_entry = repomap._format_file_entry("src/few.py", spans[:8])
+    assert "fn_7:15-16" in short_entry
+    assert "+" not in short_entry
+
+
+def test_map_30_files_with_many_symbols_fits_broad_structure_in_default_budget(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repomap = _load_repomap()
+    repo = _init_repo(tmp_path)
+    for file_idx in range(30):
+        body = "\n\n".join(
+            f"def symbol_{file_idx:02d}_{sym_idx:02d}_handler() -> int:\n    return {sym_idx}"
+            for sym_idx in range(25)
+        )
+        (repo / "src" / f"module_{file_idx:02d}.py").write_text(body + "\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "add 30 dense modules")
+
+    assert repomap.main(["map", "--repo", str(repo), "--budget", "1500"]) == 0
+    out = capsys.readouterr().out
+    assert len(out) <= 1500 * 4
+    lines = [line for line in out.splitlines() if line.strip()]
+    # With per-file symbol capping, substantially more than 14 files fit in the 1500-token budget.
+    module_lines = [line for line in lines if line.startswith("src/module_")]
+    assert len(module_lines) >= 25
+    assert all(", +17" in line or "+" in line for line in module_lines)
