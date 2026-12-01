@@ -777,13 +777,13 @@ def test_roles_and_skills_enforce_bare_allowlist_clis() -> None:
     agents_block = (HARNESS / "templates" / "agents-block.md").read_text(encoding="utf-8")
     assert "agency-gtq" in agents_block and "agency-kb" in agents_block and "agency-install" in agents_block
 
-    # researcher has no shell, so the CLI rules don't apply to it (checked separately below).
+    # researcher (all platforms) and Claude Code scout have no shell, so CLI rules don't apply to them.
     role_files = [
         p
         for p in (*(HARNESS / "core" / "roles").glob("*.md"), *(HARNESS / ".claude" / "agents").glob("*.md"))
-        if p.stem != "researcher"
+        if p.stem != "researcher" and p != HARNESS / ".claude" / "agents" / "scout.md"
     ]
-    assert len(role_files) == 6
+    assert len(role_files) == 5
     for path in role_files:
         text = path.read_text(encoding="utf-8")
         assert "| tail -50" not in text, path
