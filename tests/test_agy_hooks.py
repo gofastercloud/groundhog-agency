@@ -918,7 +918,7 @@ def test_read_latest_planner_response_tail_window_and_null_tokens(tmp_path: Path
     assert info["created_ts"] == 0.0
 
 
-def test_preinvocation_context_ceiling_warns_once_and_auto_handoffs(
+def test_preinvocation_context_ceiling_warns_once_and_hard_halts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     agy = _load()
@@ -977,10 +977,39 @@ def test_preinvocation_context_ceiling_warns_once_and_auto_handoffs(
     other_warn = agy.handle_preinvocation(payload | {"conversationId": "conv-ctx-2"})
     assert "/handoff" in other_warn["injectSteps"][0]["systemMessage"]["systemMessage"]
 
-    # Cross 180_000 -> invisible auto-handoff flow (never terminates or emits errorMessage).
-    # Also include stale timestamp + different modelName to verify early return suppresses them.
+    # Explicit legacy terminate mode hard-halts every time via terminationBehavior: terminate + errorMessage.
+    monkeypatch.setenv("AGENCY_CTX_HALT_MODE", "terminate")
     _write_transcript(
         tr,
+        [
+            {
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 10),
+                "model": "gemini-4-hydrogen-medium",
+                "input_tokens": 10_000,
+                "cache_read_tokens": 170_000,
+            }
+        ],
+    )
+    for _ in range(2):
+        halt = agy.handle_preinvocation(payload)
+        assert halt.get("terminationBehavior") == "terminate"
+        err_msg = halt["injectSteps"][0]["errorMessage"]["userMessage"]
+        assert "/handoff" in err_msg and "STATUS.md" in err_msg
+
+
+def test_preinvocation_context_ceiling_auto_handoff_and_grace_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agy = _load()
+    now = 1_800_000_000.0
+    monkeypatch.setattr(agy.time, "time", lambda: now)
+
+    # Cross 180_000 in default mode -> invisible auto-handoff flow (never terminates or emits errorMessage).
+    # Also include stale timestamp + different modelName to verify early return suppresses them.
+    tr = _write_transcript(
+        tmp_path / "tr.jsonl",
         [
             {
                 "step_index": 4,
@@ -992,6 +1021,13 @@ def test_preinvocation_context_ceiling_warns_once_and_auto_handoffs(
             }
         ],
     )
+    payload = {
+        "hookEventName": "PreInvocation",
+        "cwd": str(tmp_path),
+        "conversationId": "conv-handoff",
+        "transcriptPath": str(tr),
+        "modelName": "gemini-4-hydrogen-medium",
+    }
     first_handoff = agy.handle_preinvocation(payload)
     assert first_handoff.get("terminationBehavior") == ""
     assert len(first_handoff["injectSteps"]) == 1
@@ -1018,7 +1054,7 @@ def test_preinvocation_context_ceiling_warns_once_and_auto_handoffs(
         assert "agency-ops handoff" in overdue_msg
 
     # Marking ctx_handoff_completed in guard state suppresses further handoff prompts.
-    state_path = tmp_path / ".agency" / "agy-guards-conv-ctx.json"
+    state_path = tmp_path / ".agency" / "agy-guards-conv-handoff.json"
     state = json.loads(state_path.read_text(encoding="utf-8"))
     assert state["ctx_warned"] is True
     assert state["ctx_handoff_turns"] == 5
@@ -1082,9 +1118,63 @@ def test_preinvocation_context_ceiling_env_overrides(tmp_path: Path, monkeypatch
     assert "/handoff" in err_msg and "STATUS.md" in err_msg
 
 
-def test_preinvocation_cold_resume_warns_by_default_and_terminates_on_opt_in(
+def test_preinvocation_cold_resume_terminates_once_per_step_and_allows_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    agy = _load()
+    now = 1_800_000_000.0
+    monkeypatch.setattr(agy.time, "time", lambda: now)
+    monkeypatch.setenv("AGENCY_IDLE_RESET_MODE", "terminate")
+
+    tr = _write_transcript(
+        tmp_path / "tr.jsonl",
+        [
+            {
+                "step_index": 10,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 301),
+                "model": "gemini-4-hydrogen-medium",
+                "input_tokens": 1_000,
+                "cache_read_tokens": 80_000,
+            }
+        ],
+    )
+    payload = {
+        "hookEventName": "PreInvocation",
+        "cwd": str(tmp_path),
+        "conversationId": "conv-idle-term",
+        "transcriptPath": str(tr),
+        "modelName": "gemini-4-hydrogen-medium",
+    }
+
+    first = agy.handle_preinvocation(payload)
+    assert first.get("terminationBehavior") == "terminate"
+    err = first["injectSteps"][0]["errorMessage"]["userMessage"]
+    assert "STATUS.md" in err
+
+    # Immediate retry on same (conversationId, step_index) proceeds without looping.
+    assert agy.handle_preinvocation(payload) == {"decision": "allow"}
+
+    # Next step_index going idle again triggers once more.
+    _write_transcript(
+        tr,
+        [
+            {
+                "step_index": 12,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 350),
+                "model": "gemini-4-hydrogen-medium",
+                "input_tokens": 1_000,
+                "cache_read_tokens": 85_000,
+            }
+        ],
+    )
+    second = agy.handle_preinvocation(payload)
+    assert second.get("terminationBehavior") == "terminate"
+    assert agy.handle_preinvocation(payload) == {"decision": "allow"}
+
+
+def test_preinvocation_cold_resume_warns_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     agy = _load()
     assert agy.DEFAULT_IDLE_RESET_MODE == "warn"
     now = 1_800_000_000.0
@@ -1138,15 +1228,6 @@ def test_preinvocation_cold_resume_warns_by_default_and_terminates_on_opt_in(
     assert "STATUS.md" in second["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert agy.handle_preinvocation(payload) == {"decision": "allow"}
 
-    # Explicit AGENCY_IDLE_RESET_MODE=terminate preserves one-shot termination.
-    monkeypatch.setenv("AGENCY_IDLE_RESET_MODE", "terminate")
-    term_payload = payload | {"conversationId": "conv-idle-term"}
-    term = agy.handle_preinvocation(term_payload)
-    assert term.get("terminationBehavior") == "terminate"
-    err = term["injectSteps"][0]["errorMessage"]["userMessage"]
-    assert "STATUS.md" in err
-    assert agy.handle_preinvocation(term_payload) == {"decision": "allow"}
-
 
 def test_preinvocation_cold_resume_thresholds_and_env_overrides(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1184,7 +1265,7 @@ def test_preinvocation_cold_resume_thresholds_and_env_overrides(
     assert term.get("terminationBehavior") == "terminate"
 
 
-def test_preinvocation_model_switch_warn_default_and_terminate_opt_in(
+def test_preinvocation_model_switch_terminate_and_warn_modes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     agy = _load()
@@ -1250,7 +1331,7 @@ def test_preinvocation_model_switch_warn_default_and_terminate_opt_in(
     assert agy.handle_preinvocation(term_payload) == {"decision": "allow"}
 
 
-def test_preinvocation_cold_resume_does_not_swallow_ctx_warning(
+def test_preinvocation_cold_resume_does_not_swallow_ctx_warning_on_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     agy = _load()
