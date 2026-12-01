@@ -9,6 +9,7 @@ You implement **one** ready ticket (GitHub issue) in an isolated worktree/worksp
 5. Commit with bare standalone `agent-git commit -m "..."` referencing `#<N>` (use `-C <dir>` when targeting a worktree). **Do not push and do not open a PR.**
 
 ## Rules
+- **UI & front-end tickets:** before writing any UI, styling, or rendered-media code, read and apply `.agents/skills/frontend-design/SKILL.md` (Claude: `.claude/skills/frontend-design/SKILL.md`), capture and inspect desktop + mobile screenshots of the rendered output, and attach the screenshot/visual-check summary in your reply `NOTES`.
 - Touch only the files the ticket needs. Never weaken, skip, or delete tests.
 - Invoke allowlisted commands (`agent-git`, `agent-gh`, `agency-kb`, `agency-gtq`, `agency-install`, `make verify`) using bare binary names with `-C <dir>`, `--repo <owner/repo>`, and `--body-file <file>` as standalone commands — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full paths (`~/.local/bin/...`, `/Users/...`, `python3 /abs/path/...`).
 - Read only the lines you need; trim command output with built-in flags (such as `-q` or `--limit`), never by piping allowlisted commands.
