@@ -652,6 +652,45 @@ def test_install_recognises_existing_gitignore_entry(tmp_path: Path, line: str) 
     assert (repo / ".gitignore").read_text() == f"node_modules/\n{line}\n.worktrees/\n"
 
 
+def test_install_updates_git_info_exclude_and_keeps_it_out_of_tracked_paths(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    res = installer.install(repo)
+    exclude = repo / ".git" / "info" / "exclude"
+    assert exclude.is_file()
+    lines = exclude.read_text(encoding="utf-8").splitlines()
+    assert ".agency/" in lines
+    assert ".worktrees/" in lines
+    assert any(entry.startswith(".git/info/exclude") for entry in res.written)
+    assert ".git/info/exclude" not in res.paths
+
+    # Idempotent on re-run.
+    res2 = installer.install(repo)
+    assert not any(entry.startswith(".git/info/exclude") for entry in res2.written)
+    assert exclude.read_text(encoding="utf-8").splitlines().count(".agency/") == 1
+
+
+def test_install_skips_git_info_exclude_when_dot_git_is_file(tmp_path: Path) -> None:
+    repo = tmp_path / "worktree"
+    repo.mkdir()
+    (repo / ".git").write_text("gitdir: /nonexistent/worktrees/wt\n", encoding="utf-8")
+    res = installer.install(repo)
+    assert not any(entry.startswith(".git/info/exclude") for entry in res.written)
+    assert ".agency/" in (repo / ".gitignore").read_text(encoding="utf-8").splitlines()
+
+
+def test_install_refuses_symlinked_git_info_exclude(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep\n", encoding="utf-8")
+    exclude = repo / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    exclude.unlink(missing_ok=True)
+    exclude.symlink_to(outside)
+    with pytest.raises(installer.UnsafePath):
+        installer.install(repo)
+    assert outside.read_text(encoding="utf-8") == "keep\n"
+
+
 def test_harness_prompts_avoid_inline_agent_name_prefixes() -> None:
     for f in HARNESS.rglob("*.md"):
         assert "AGENT_NAME=" not in f.read_text(encoding="utf-8"), f
