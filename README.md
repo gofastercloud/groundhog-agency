@@ -8,7 +8,7 @@ Works out of the box with plain `git` + `gh` (Python 3.9+ stdlib only, zero exte
 /research <topic> → parallel read-only web + codebase brief (primary-source citations)
 /architect [path] → git-churn hotspots → module-depth refactor candidates for /spec
 /spec <idea>      → consults ~/.agency-kb → grills → spec issue + vertical-slice tickets
-/next / /next-all → precheck → implementer (+ /frontend-design on UI) → reviewer → PR
+/next / /next-all → implementer (+ /frontend-design on UI) → precheck → reviewer → PR
 /full-auto <idea> → opt-in one-shot: research → spec → tickets → /next-all → /retro
 /retro            → distils patterns, libraries & pitfalls into ~/.agency-kb (BM25 search)
 /handoff          → STATUS.md (≤40 lines) → auto-handoff (Antigravity) / start fresh
