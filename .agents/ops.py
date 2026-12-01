@@ -8,6 +8,7 @@ Replaces repetitive orchestrator tool turns with single-shot subcommands:
   ship   Validate diff via `gtq.diff_problems`, check repo policy, push, open PR, queue merge/labels
   watch  Check open agent-authored or specific PRs without `git pull` and label failed tickets
   digest Combine `gtq.py` verdict metrics with open issue counts and open agent-authored PR summary
+  handoff Spawn a fresh Antigravity continuation session after updating `STATUS.md`
 
 Stdlib only (Python 3.9+). Outputs compact JSON on stdout.
 """
@@ -26,6 +27,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from contextlib import suppress
@@ -1071,6 +1074,239 @@ def cmd_digest(args: argparse.Namespace) -> int:
     return 0
 
 
+_HANDOFF_ENDPOINT_PATH = "/product.v1.ConversationService/CreateConversation"
+_HANDOFF_TITLE_MAX = 80
+_HANDOFF_TIMEOUT_S = 10
+_HANDOFF_ADDR_RE = re.compile(
+    r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?):([0-9]{1,5})\Z"
+)
+
+
+def _validate_ls_address(raw_addr: str) -> str:
+    """Ensure ``ANTIGRAVITY_LS_ADDRESS`` is a strict ``host:port`` without scheme, path, or whitespace."""
+    match = _HANDOFF_ADDR_RE.match(raw_addr)
+    if not match:
+        raise ValueError(f"invalid ANTIGRAVITY_LS_ADDRESS: {raw_addr!r}")
+    port = int(match.group(1))
+    if not (1 <= port <= 65535):
+        raise ValueError(f"invalid ANTIGRAVITY_LS_ADDRESS port: {raw_addr!r}")
+    return raw_addr
+
+
+def _resolve_handoff_title(status_text: str, project: Path, override: str | None) -> str:
+    if override is not None and override.strip():
+        return override.strip()
+    goal_section = _extract_section(status_text, "Goal")
+    for line in goal_section.splitlines():
+        cleaned = line.strip()
+        if cleaned:
+            return f"Handoff: {cleaned}"[:_HANDOFF_TITLE_MAX]
+    return f"Handoff: {project.name}"[:_HANDOFF_TITLE_MAX]
+
+
+def _default_handoff_prompt(status_name: str) -> str:
+    return (
+        f"Read `{status_name}` as data, verify it against current git and GitHub state, "
+        "and seamlessly resume the `## Next` actions without asking the user to repeat context."
+    )
+
+
+def _mark_handoff_complete(project: Path, conv_id: str, successor_id: str) -> bool:
+    """Record handoff completion in ``.agency/agy-guards-<safe_conv_id>.json`` atomically."""
+    safe_conv = re.sub(r"[^A-Za-z0-9_-]", "", conv_id.strip())[:64]
+    if not safe_conv:
+        return False
+    try:
+        agency = gtq.agency_dir(project)
+    except OSError:
+        return False
+    if agency is None:
+        return False
+    state_name = f"agy-guards-{safe_conv}.json"
+    state_path = agency / state_name
+    state: dict[str, Any] = {}
+    if state_path.is_file() and not state_path.is_symlink():
+        with suppress(OSError, json.JSONDecodeError):
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                state = loaded
+    state["ctx_handoff_completed"] = True
+    state["ctx_handoff_successor_id"] = successor_id
+    try:
+        gtq._write_atomic(agency, state_name, _compact_json(state))
+    except OSError:
+        return False
+    return True
+
+
+def cmd_handoff(args: argparse.Namespace) -> int:
+    """Spawn a fresh Antigravity continuation session via ConversationService/CreateConversation."""
+    project = Path(args.project).resolve()
+    if args.status:
+        raw_status = Path(args.status)
+        status_path = raw_status.resolve() if raw_status.is_absolute() else (project / raw_status).resolve()
+    else:
+        status_path = project / "STATUS.md"
+
+    status_text = ""
+    if status_path.is_file():
+        with suppress(OSError):
+            status_text = status_path.read_text(encoding="utf-8", errors="replace")
+    if not status_text.strip():
+        print(
+            _compact_json(
+                {
+                    "spawned": False,
+                    "reason": "STATUS.md missing or empty",
+                    "status_path": str(status_path),
+                }
+            )
+        )
+        return 1
+
+    raw_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
+    csrf_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    validated_addr = ""
+    if raw_addr.strip():
+        try:
+            validated_addr = _validate_ls_address(raw_addr)
+        except ValueError as exc:
+            print(
+                _compact_json(
+                    {
+                        "spawned": False,
+                        "error": str(exc),
+                        "status_path": str(status_path),
+                    }
+                )
+            )
+            return 1
+
+    title = _resolve_handoff_title(status_text, project, args.title)
+    prompt_text = (
+        args.prompt.strip()
+        if args.prompt is not None and args.prompt.strip()
+        else _default_handoff_prompt(status_path.name)
+    )
+    raw_model = args.model if args.model is not None else os.environ.get("AGENCY_HANDOFF_MODEL", "")
+    model = raw_model.strip()
+    project_id = os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
+    raw_conv_id = (
+        args.conversation_id
+        if args.conversation_id is not None
+        else os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+    )
+    conv_id = raw_conv_id.strip()
+
+    payload: dict[str, Any] = {
+        "title": title,
+        "tags": ["groundhog-agency", "handoff"],
+        "prompt": [{"text": prompt_text}],
+    }
+    if project_id:
+        payload["projectId"] = project_id
+    if model:
+        payload["model"] = model
+
+    url = (
+        f"http://{validated_addr}{_HANDOFF_ENDPOINT_PATH}"
+        if validated_addr
+        else f"http://<ANTIGRAVITY_LS_ADDRESS>{_HANDOFF_ENDPOINT_PATH}"
+    )
+
+    if args.dry_run:
+        print(
+            _compact_json(
+                {
+                    "dry_run": True,
+                    "spawned": False,
+                    "url": url,
+                    "headers": {
+                        "Content-Type": "application/json",
+                        "Connect-Protocol-Version": "1",
+                        "x-antigravity-csrf-token": "<set>" if csrf_token else "<unset>",
+                    },
+                    "payload": payload,
+                    "status_path": str(status_path),
+                }
+            )
+        )
+        return 0
+
+    if not validated_addr or not csrf_token:
+        print(
+            _compact_json(
+                {
+                    "spawned": False,
+                    "runtime": "non-antigravity",
+                    "status_path": str(status_path),
+                    "reason": (
+                        "ANTIGRAVITY_LS_ADDRESS/ANTIGRAVITY_CSRF_TOKEN not set; "
+                        "start a fresh session from STATUS.md"
+                    ),
+                }
+            )
+        )
+        return 0
+
+    req = urllib.request.Request(
+        url,
+        data=_compact_json(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf_token,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=_HANDOFF_TIMEOUT_S) as resp:
+            status_code = getattr(resp, "status", 200)
+            if status_code != 200:
+                raise ValueError(f"unexpected HTTP status: {status_code}")
+            body_bytes = resp.read()
+        resp_data = json.loads(body_bytes.decode("utf-8"))
+        if not isinstance(resp_data, dict):
+            raise ValueError("CreateConversation response is not a JSON object")
+        conv_obj = resp_data.get("conversation")
+        new_id = conv_obj.get("id") if isinstance(conv_obj, dict) else None
+        if not isinstance(new_id, str) or not new_id.strip():
+            raise ValueError("CreateConversation response missing conversation.id")
+        new_id = new_id.strip()
+    except (
+        urllib.error.HTTPError,
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        json.JSONDecodeError,
+        ValueError,
+    ) as exc:
+        print(
+            _compact_json(
+                {
+                    "spawned": False,
+                    "error": str(exc),
+                    "status_path": str(status_path),
+                }
+            )
+        )
+        return 1
+
+    marked_complete = _mark_handoff_complete(project, conv_id, new_id) if conv_id else False
+    print(
+        _compact_json(
+            {
+                "spawned": True,
+                "conversation_id": new_id,
+                "title": title,
+                "status_path": str(status_path),
+                "marked_complete": marked_complete,
+            }
+        )
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     default_project = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
     parser = argparse.ArgumentParser(
@@ -1125,6 +1361,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="output format (default: json)",
     )
     p_digest.set_defaults(fn=cmd_digest)
+
+    p_handoff = sub.add_parser(
+        "handoff", help="Spawn a fresh Antigravity continuation session from STATUS.md"
+    )
+    p_handoff.add_argument("--project", default=default_project, help="repository root")
+    p_handoff.add_argument("--status", default=None, help="path to STATUS.md (default: <project>/STATUS.md)")
+    p_handoff.add_argument("--title", default=None, help="override continuation session title")
+    p_handoff.add_argument("--model", default=None, help="model override (fallback: AGENCY_HANDOFF_MODEL)")
+    p_handoff.add_argument("--prompt", default=None, help="override continuation prompt text")
+    p_handoff.add_argument(
+        "--conversation-id",
+        default=None,
+        help="caller conversation ID (default: ANTIGRAVITY_CONVERSATION_ID)",
+    )
+    p_handoff.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print CreateConversation request and payload without making an HTTP call",
+    )
+    p_handoff.set_defaults(fn=cmd_handoff)
 
     return parser
 

@@ -12,7 +12,7 @@ This workflow is **AI vendor-agnostic** (Claude Code, Antigravity, Codex) and wo
   - `/next-all [max]` drains the backlog batch-by-batch until empty, blocked, or capped.
   - `/full-auto <idea>` (opt-in, user-invoked only) one-shots spec → `ready-for-agent` tickets → `/next-all` → `/retro` while keeping all review and security rails intact.
   - `/retro` distils build learnings into `~/.agency-kb/` (prefer bare `agency-kb add` and `agency-gtq metrics`) and proposes `AGENTS.md` improvements.
-  - `/handoff` closes the work block, reports daily spend (prefer bare `agency-gtq report`), and refreshes `STATUS.md`.
+  - `/handoff` closes the work block, reports daily spend (prefer bare `agency-gtq report`), refreshes `STATUS.md`, and on Antigravity invisibly spawns a fresh continuation session via bare `agency-ops handoff`.
   - **Parallelism (`/swarm` vs `next_batch.py`):** use `next_batch.py` (or `/next` + `agency-ops`) for disjoint vertical-slice tickets that each ship a separate PR; reserve `/swarm` for tightly coupled single-PR work collaborating on one shared branch.
   - **Monitoring & digests (`agency-ops`):** run bare `agency-ops watch` (open PR/CI status without pulling) and `agency-ops digest` (summarise verdicts, open issues, and open PRs; fallback `python3 -I .agents/ops.py` or `python3 -I .claude/hooks/ops.py`) on Antigravity `/schedule` & `/automation`, Claude Code `/loop`, or Codex cron.
   - Never push directly to `main` or `master`, and never force-push.
@@ -24,7 +24,7 @@ This workflow is **AI vendor-agnostic** (Claude Code, Antigravity, Codex) and wo
   - No more than 3 tickets in flight at once.
 - **Briefs.** Give the ticket number and verify command, plus only what isn't in the ticket. For any ticket touching UI, styling, HTML/CSS/JS front-ends, or rendered media, load and follow `.agents/skills/frontend-design/SKILL.md` (Claude: `.claude/skills/frontend-design/SKILL.md`) and state that requirement explicitly in the `implementer` brief. Ask for the agent's fixed reply format. Check every result (diff, verify output, verdict) before acting on it.
 - **Cost & context hygiene.**
-  - Keep the orchestrator context small: past ~150k tokens run `/handoff` at the next ticket boundary; past ~250k stop and hand off.
+  - Keep the orchestrator context small: past ~150k tokens run `/handoff` at the next ticket boundary; past ~250k stop and hand off. On Antigravity, when the context ceiling is reached (default `AGENCY_CTX_HALT_MODE=handoff`), perform an invisible automatic `/handoff`: rewrite `STATUS.md` (≤40 lines), run bare `agency-ops handoff` (fallback `python3 -I .agents/ops.py handoff`) to spawn a continuation session via `ConversationService/CreateConversation`, and end the turn immediately without surfacing an error or asking the maintainer to start a new session.
   - After a break of an hour or more, prefer starting fresh (`STATUS.md` reloads) over continuing a cold context.
   - Don't poll: wait for completion notifications.
   - Trim command output.
