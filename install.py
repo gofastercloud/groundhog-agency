@@ -115,6 +115,8 @@ AGENTS_FILES: list[tuple[str, str]] = [
     (".claude/hooks/agy_plugins.py", ".agents/agy_plugins.py"),
     ("core/hooks.json", ".agents/hooks.json"),
     ("core/workflows/next_batch.py.tmpl", ".agents/workflows/next_batch.py"),
+    ("core/workflows/research_batch.py.tmpl", ".agents/workflows/research_batch.py"),
+    ("core/workflows/architect_audit.py.tmpl", ".agents/workflows/architect_audit.py"),
 ]
 
 # Claude Code adapter files (.claude/).
