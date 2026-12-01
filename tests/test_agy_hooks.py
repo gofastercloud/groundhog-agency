@@ -1462,3 +1462,125 @@ def test_preinvocation_guard_edge_cases_and_cli_fail_open(
     halt_out = json.loads(halt_cli.stdout)
     assert halt_out["terminationBehavior"] == ""
     assert "agency-ops handoff" in halt_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+
+def test_pretool_read_is_idempotent_for_same_tool_call_id(tmp_path: Path) -> None:
+    agy = _load()
+    target = tmp_path / "doc.md"
+    target.write_text("# Hello\nworld\n", encoding="utf-8")
+
+    payload = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(tmp_path),
+        "conversationId": "conv-call-id",
+        "toolCall": {"id": "toolu_01", "name": "read_file", "args": {"Path": str(target)}},
+    }
+    # First invocation records the read and allows it.
+    assert agy.handle_pretool_read(payload) == {"decision": "allow"}
+    # Repeated invocation with the exact same toolCall.id (e.g. duplicate hook or retry) still allows.
+    assert agy.handle_pretool_read(payload) == {"decision": "allow"}
+
+    # A subsequent read with a new toolCall.id is denied as a duplicate.
+    second = {
+        **payload,
+        "toolCall": {"id": "toolu_02", "name": "read_file", "args": {"Path": str(target)}},
+    }
+    dup = agy.handle_pretool_read(second)
+    assert dup["decision"] == "deny"
+    assert "already read" in str(dup["reason"]).lower()
+
+
+def test_multiroot_workspace_only_runs_primary_hook_instance(tmp_path: Path) -> None:
+    agy = _load()
+    repo_a = tmp_path / "repo_a"
+    repo_b = tmp_path / "repo_b"
+    repo_plain = tmp_path / "repo_plain"
+    for r in (repo_a, repo_b, repo_plain):
+        r.mkdir()
+
+    # Copy agy_hooks.py, sibling helpers, and hooks.json into both repo_a/.agents and repo_b/.agents.
+    hooks_dir = AGY_HOOKS_PATH.parent
+    hooks_json_src = hooks_dir.parent.parent / "core" / "hooks.json"
+    for r in (repo_a, repo_b):
+        agents = r / ".agents"
+        agents.mkdir()
+        for fname in ("agy_hooks.py", "gtq.py", "repomap.py", "trim.py"):
+            (agents / fname).write_text((hooks_dir / fname).read_text(encoding="utf-8"), encoding="utf-8")
+        (agents / "hooks.json").write_text(hooks_json_src.read_text(encoding="utf-8"), encoding="utf-8")
+
+    # Helper unit check: repo_a owns multi-root [repo_a, repo_b]; repo_b is secondary.
+    multi_data: dict[str, object] = {
+        "cwd": str(repo_a),
+        "workspacePaths": [str(repo_a), str(repo_b)],
+    }
+    assert (
+        agy._is_duplicate_workspace_hook(multi_data, repo_a, script_path=repo_a / ".agents" / "agy_hooks.py")
+        is False
+    )
+    assert (
+        agy._is_duplicate_workspace_hook(multi_data, repo_a, script_path=repo_b / ".agents" / "agy_hooks.py")
+        is True
+    )
+
+    # When repo_plain has no .agents/hooks.json, repo_b becomes the primary owner.
+    fallback_data: dict[str, object] = {
+        "cwd": str(repo_plain),
+        "workspacePaths": [str(repo_plain), str(repo_b)],
+    }
+    assert (
+        agy._is_duplicate_workspace_hook(
+            fallback_data, repo_plain, script_path=repo_b / ".agents" / "agy_hooks.py"
+        )
+        is False
+    )
+
+    # End-to-end subprocess check: firing both repo_a and repo_b hooks on the same read_file
+    # (even without toolCall.id) must allow the first read and only count 1 turn on PreInvocation.
+    doc = repo_a / "README.md"
+    doc.write_text("# Groundhog\n", encoding="utf-8")
+    read_payload = json.dumps(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(repo_a),
+            "workspacePaths": [str(repo_a), str(repo_b)],
+            "conversationId": "conv-multi",
+            "toolCall": {"name": "read_file", "args": {"Path": str(doc)}},
+        }
+    )
+
+    def _run_hook(repo: Path, subcmd: str, payload_json: str) -> dict[str, object]:
+        proc = subprocess.run(
+            [sys.executable, "-I", "./agy_hooks.py", subcmd],
+            input=payload_json,
+            cwd=repo / ".agents",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+
+    # First read: repo_a records & allows, repo_b no-ops & allows (no false-positive self-denial).
+    assert _run_hook(repo_a, "pretool-read", read_payload) == {"decision": "allow"}
+    assert _run_hook(repo_b, "pretool-read", read_payload) == {"decision": "allow"}
+
+    # Second read: repo_a denies as duplicate.
+    second_res = _run_hook(repo_a, "pretool-read", read_payload)
+    assert second_res["decision"] == "deny"
+    assert "already read" in str(second_res["reason"]).lower()
+
+    # PreInvocation: both hooks fire, but only repo_a increments the turn counter (turns == 1, not 2).
+    preinv_payload = json.dumps(
+        {
+            "hookEventName": "PreInvocation",
+            "cwd": str(repo_a),
+            "workspacePaths": [str(repo_a), str(repo_b)],
+            "conversationId": "conv-multi",
+        }
+    )
+    assert _run_hook(repo_a, "preinvocation", preinv_payload) == {"decision": "allow"}
+    assert _run_hook(repo_b, "preinvocation", preinv_payload) == {"decision": "allow"}
+    turns_state = json.loads(
+        (repo_a / ".agency" / "agy-turns-conv-conv-multi.json").read_text(encoding="utf-8")
+    )
+    assert turns_state["turns"] == 1
