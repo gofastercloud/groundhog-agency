@@ -27,6 +27,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import time
 from contextlib import suppress
@@ -47,6 +48,7 @@ DEFAULT_MODEL_SWITCH_CTX_TOKENS = 50_000
 DEFAULT_MODEL_SWITCH_MODE = "terminate"
 _TRANSCRIPT_TAIL_BYTES = 2_000_000
 _MAX_GUARD_MARKERS = 32
+_MAX_READ_RECORDS = 200
 _MAX_OUTLINE_LINES = 40
 _MAX_OUTLINE_CHARS = 1500
 _MAX_RUFF_CHARS = 1500
@@ -304,6 +306,157 @@ def _format_outline(target: Path) -> str:
     return "\n".join(lines)
 
 
+def _parse_positive_int(val: int | str | None) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val >= 1 else None
+    stripped = val.strip()
+    if not stripped.isdigit():
+        return None
+    parsed = int(stripped)
+    return parsed if parsed >= 1 else None
+
+
+def _is_symlink_safe(path: Path) -> bool:
+    try:
+        return path.is_symlink()
+    except OSError:
+        return True
+
+
+def _merge_read_intervals(intervals: list[tuple[int, int | None]]) -> list[tuple[int, int | None]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals, key=lambda iv: (iv[0], 1 if iv[1] is None else 0, iv[1] or 0))
+    merged: list[tuple[int, int | None]] = [ordered[0]]
+    for cur_start, cur_end in ordered[1:]:
+        prev_start, prev_end = merged[-1]
+        if prev_end is None:
+            continue
+        if cur_start <= prev_end + 1:
+            new_end = None if cur_end is None else max(prev_end, cur_end)
+            merged[-1] = (prev_start, new_end)
+        else:
+            merged.append((cur_start, cur_end))
+    return merged
+
+
+def _intervals_cover(intervals: list[tuple[int, int | None]], start: int, end: int | None) -> bool:
+    for iv_start, iv_end in intervals:
+        if iv_start <= start and (iv_end is None or (end is not None and end <= iv_end)):
+            return True
+    return False
+
+
+def _read_state_records(state_path: Path) -> list[dict[str, object]]:
+    raw = _load_guard_state(state_path)
+    items = raw.get("records")
+    if not isinstance(items, list):
+        return []
+    records: list[dict[str, object]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        rpath = item.get("resolved_path")
+        start = item.get("start_line")
+        end = item.get("end_line")
+        mtime = item.get("mtime_ns")
+        if not isinstance(rpath, str) or not rpath:
+            continue
+        if not isinstance(start, int) or isinstance(start, bool) or start < 1:
+            continue
+        if end is not None and (not isinstance(end, int) or isinstance(end, bool) or end < start):
+            continue
+        if not isinstance(mtime, int) or isinstance(mtime, bool) or mtime < 0:
+            continue
+        records.append(
+            {
+                "resolved_path": rpath,
+                "start_line": start,
+                "end_line": end,
+                "mtime_ns": mtime,
+            }
+        )
+    return records
+
+
+def _duplicate_read_reason(raw_path: str, req_start: int, req_end: int | None, is_full_file: bool) -> str:
+    if is_full_file:
+        return (
+            f"groundhog-agency: all lines of {raw_path} "
+            "were already read in this conversation (file unchanged)"
+        )
+    end_label = "EOF" if req_end is None else str(req_end)
+    return (
+        f"groundhog-agency: lines {req_start}-{end_label} of {raw_path} "
+        "were already read in this conversation (file unchanged)"
+    )
+
+
+def _check_and_record_read(
+    data: dict[str, object],
+    project: Path,
+    *,
+    raw_path: str,
+    resolved: Path,
+    mtime_ns: int,
+    req_start: int,
+    req_end: int | None,
+    is_full_file: bool,
+    line_count: int | None,
+) -> str | None:
+    agency = _safe_agency_dir(project)
+    if agency is None:
+        return None
+
+    state_file = f"agy-reads-{_conversation_key(data)}.json"
+    state_path = agency / state_file
+    if _is_symlink_safe(state_path):
+        return None
+
+    resolved_path = str(resolved)
+    records = _read_state_records(state_path)
+    matching: list[tuple[int, int | None]] = []
+    others: list[dict[str, object]] = []
+    for rec in records:
+        if rec["resolved_path"] == resolved_path:
+            if rec["mtime_ns"] == mtime_ns:
+                start_val = rec["start_line"]
+                end_val = rec["end_line"]
+                assert isinstance(start_val, int)
+                assert end_val is None or isinstance(end_val, int)
+                matching.append((start_val, end_val))
+        else:
+            others.append(rec)
+
+    if matching:
+        merged = _merge_read_intervals(matching)
+        covered = _intervals_cover(merged, req_start, req_end)
+        if not covered and req_end is None:
+            if line_count is None:
+                line_count = _count_text_lines(resolved)
+            if line_count is not None:
+                covered = _intervals_cover(merged, req_start, max(req_start, line_count))
+        if covered:
+            return _duplicate_read_reason(raw_path, req_start, req_end, is_full_file)
+
+    new_intervals = _merge_read_intervals([*matching, (req_start, req_end)])
+    updated_for_file: list[dict[str, object]] = [
+        {
+            "resolved_path": resolved_path,
+            "start_line": iv_start,
+            "end_line": iv_end,
+            "mtime_ns": mtime_ns,
+        }
+        for iv_start, iv_end in new_intervals
+    ]
+    updated_records = [*others, *updated_for_file]
+    updated_records = updated_records[-_MAX_READ_RECORDS:] if _MAX_READ_RECORDS > 0 else []
+    _save_guard_state(agency, state_file, {"records": updated_records})
+    return None
+
+
 def handle_pretool_read(data: dict[str, object]) -> dict[str, object]:
     """Handle Antigravity PreToolUse on ``read_file``."""
     _name, args = _extract_tool_call(data)
@@ -319,26 +472,52 @@ def handle_pretool_read(data: dict[str, object]) -> dict[str, object]:
                 "reason": f"groundhog-agency: cannot read credentials ({raw_path})",
             }
 
-    start_line = _extract_line_bound(args, ("StartLine", "startLine", "start_line"))
-    end_line = _extract_line_bound(args, ("EndLine", "endLine", "end_line"))
-    if start_line is not None or end_line is not None:
-        return {"decision": "allow"}
-
     target = _resolve_target_path(raw_path, project)
-    if not target.is_file():
+    try:
+        st = target.stat()
+        if not stat.S_ISREG(st.st_mode):
+            return {"decision": "allow"}
+        resolved = target.resolve()
+    except OSError:
         return {"decision": "allow"}
 
-    line_count = _count_text_lines(target)
-    if line_count is None or line_count <= READ_LINE_LIMIT:
+    raw_start = _extract_line_bound(args, ("StartLine", "startLine", "start_line"))
+    raw_end = _extract_line_bound(args, ("EndLine", "endLine", "end_line"))
+    is_full_file = raw_start is None and raw_end is None
+
+    line_count: int | None = None
+    if is_full_file:
+        line_count = _count_text_lines(resolved)
+        if line_count is not None and line_count > READ_LINE_LIMIT:
+            outline = _format_outline(resolved)
+            reason = (
+                f"groundhog-agency: {raw_path} is {line_count} lines (>{READ_LINE_LIMIT}). "
+                f"Re-call read_file with StartLine and EndLine.\n"
+                f"repomap.py outline {raw_path}:\n{outline}"
+            )
+            return {"decision": "deny", "reason": reason}
+
+    req_start = 1 if raw_start is None else _parse_positive_int(raw_start)
+    if req_start is None:
+        return {"decision": "allow"}
+    req_end = None if raw_end is None else _parse_positive_int(raw_end)
+    if raw_end is not None and (req_end is None or req_end < req_start):
         return {"decision": "allow"}
 
-    outline = _format_outline(target)
-    reason = (
-        f"groundhog-agency: {raw_path} is {line_count} lines (>{READ_LINE_LIMIT}). "
-        f"Re-call read_file with StartLine and EndLine.\n"
-        f"repomap.py outline {raw_path}:\n{outline}"
+    deny_reason = _check_and_record_read(
+        data,
+        project,
+        raw_path=raw_path,
+        resolved=resolved,
+        mtime_ns=st.st_mtime_ns,
+        req_start=req_start,
+        req_end=req_end,
+        is_full_file=is_full_file,
+        line_count=line_count,
     )
-    return {"decision": "deny", "reason": reason}
+    if deny_reason is not None:
+        return {"decision": "deny", "reason": deny_reason}
+    return {"decision": "allow"}
 
 
 def _truncate_text(text: str, max_chars: int) -> str:
