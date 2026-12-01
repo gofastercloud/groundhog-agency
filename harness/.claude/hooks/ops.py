@@ -10,6 +10,7 @@ Replaces repetitive orchestrator tool turns with single-shot subcommands:
   digest Combine `gtq.py` verdict metrics with open issue counts and open agent-authored PR summary
   handoff Spawn a fresh Antigravity continuation session after updating `STATUS.md`
   ws     Create, diff, inspect, and safely clean CoW per-ticket workspaces under `.ws/t-<N>`
+  board  Render local multi-project Kanban board via CLI (`--cli`) or loopback web UI (`--serve`)
 
 Stdlib only (Python 3.9+). Outputs compact JSON on stdout.
 """
@@ -88,6 +89,7 @@ def _load_gtq() -> ModuleType:
 gtq = _load_gtq()
 _workspace_mod: ModuleType | None = None
 _board_mod: ModuleType | None = None
+_board_ui_mod: ModuleType | None = None
 
 
 def _load_workspace() -> ModuleType:
@@ -122,6 +124,19 @@ def _load_board() -> ModuleType | None:
     except Exception:
         return None
     return _board_mod
+
+
+def _load_board_ui() -> ModuleType:
+    global _board_ui_mod
+    if _board_ui_mod is None:
+        name = "board_ui_for_ops"
+        spec = importlib.util.spec_from_file_location(name, HERE / "board_ui.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+        _board_ui_mod = mod
+    return _board_ui_mod
 
 
 def _emit_board_event(project: Path, *, repo_slug: str | None = None, **kwargs: Any) -> None:
@@ -1763,6 +1778,21 @@ def cmd_ws_clean(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_board(args: argparse.Namespace) -> int:
+    if args.cli and args.serve:
+        raise ValueError("cannot combine --cli and --serve")
+    board_ui = _load_board_ui()
+    if args.serve:
+        return int(board_ui.serve_board(port=args.port, agency_dir=args.agency_dir))
+    state = board_ui.load_board_state(
+        agency_dir=args.agency_dir,
+        repo=args.repo,
+        harness=args.harness,
+    )
+    print(board_ui.format_cli_board(state))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     default_project = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
     parser = argparse.ArgumentParser(
@@ -1875,6 +1905,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws_clean.add_argument("--path", default=None, help="explicit workspace path under <project>/.ws/")
     p_ws_clean.add_argument("--project", default=default_project, help="repository root")
     p_ws_clean.set_defaults(fn=cmd_ws_clean)
+
+    p_board = sub.add_parser("board", help="Display multi-project Kanban board via CLI or local web UI")
+    p_board.add_argument(
+        "--cli",
+        action="store_true",
+        help="print compact terminal Kanban summary (default)",
+    )
+    p_board.add_argument(
+        "--serve",
+        action="store_true",
+        help="serve local web Kanban UI strictly on 127.0.0.1",
+    )
+    p_board.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="loopback port for --serve (default: 8765)",
+    )
+    p_board.add_argument("--repo", default=None, help="filter by repository slug (owner/repo)")
+    p_board.add_argument(
+        "--harness",
+        choices=["claude", "agy", "codex", "unknown"],
+        default=None,
+        help="filter by harness (claude, agy, codex)",
+    )
+    p_board.add_argument("--agency-dir", default=None, help=argparse.SUPPRESS)
+    p_board.set_defaults(fn=cmd_board)
 
     return parser
 
