@@ -69,6 +69,12 @@ AUTONOMOUS_ALLOW: tuple[str, ...] = (
     "Bash(agent-gh pr merge --squash --auto --delete-branch *)",
     "Bash(agent-git push -u origin agent/*)",
     "Bash(agent-git pull --ff-only --prune)",
+    "Bash(agency-ops sync)",
+    "Bash(agency-ops sync *)",
+    "Bash(agency-ops pick)",
+    "Bash(agency-ops pick *)",
+    "Bash(agency-ops claim *)",
+    "Bash(agency-ops ship *)",
 )
 # Mirrors the plain-gh polling denies for the broker.
 AUTONOMOUS_DENY: tuple[str, ...] = ("Bash(agent-gh pr checks --watch*)", "Bash(agent-gh run watch*)")
@@ -100,6 +106,13 @@ AGENTS_FILES: list[tuple[str, str]] = [
     ("core/skills/handoff/SKILL.md", ".agents/skills/handoff/SKILL.md"),
     (".claude/hooks/kb.py", ".agents/kb.py"),
     (".claude/hooks/gtq.py", ".agents/gtq.py"),
+    (".claude/hooks/ops.py", ".agents/ops.py"),
+    (".claude/hooks/precheck.py", ".agents/precheck.py"),
+    (".claude/hooks/repomap.py", ".agents/repomap.py"),
+    (".claude/hooks/trim.py", ".agents/trim.py"),
+    (".claude/hooks/agy_hooks.py", ".agents/agy_hooks.py"),
+    ("core/hooks.json", ".agents/hooks.json"),
+    ("core/workflows/next_batch.py.tmpl", ".agents/workflows/next_batch.py"),
 ]
 
 # Claude Code adapter files (.claude/).
@@ -120,6 +133,11 @@ CLAUDE_FILES: list[tuple[str, str]] = [
     (".claude/hooks/gtq.py", ".claude/hooks/gtq.py"),
     (".claude/hooks/dash.py", ".claude/hooks/dash.py"),
     (".claude/hooks/kb.py", ".claude/hooks/kb.py"),
+    (".claude/hooks/ops.py", ".claude/hooks/ops.py"),
+    (".claude/hooks/precheck.py", ".claude/hooks/precheck.py"),
+    (".claude/hooks/repomap.py", ".claude/hooks/repomap.py"),
+    (".claude/hooks/trim.py", ".claude/hooks/trim.py"),
+    (".claude/hooks/agy_hooks.py", ".claude/hooks/agy_hooks.py"),
     ("core/orchestrator.md", ".claude/groundhog-agency.md"),
 ]
 
