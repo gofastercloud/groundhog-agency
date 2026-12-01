@@ -55,7 +55,9 @@ def test_settings_cost_controls_present() -> None:
     env = s["env"]
     assert isinstance(env, dict)
     assert env["CLAUDE_CODE_FORK_SUBAGENT"] == "0"
-    assert 100_000 <= int(env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]) <= 400_000
+    assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "150000"
+    assert env["CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS"] == "3000"
+    assert s["bashOutputMaxChars"] == 4000
     assert s["promptCacheTtl"] == "1h", "idle compaction needs the 1h main-session cache"
     assert s["subagentPromptCacheTtl"] == "5m"
     deny = s["permissions"]["deny"]  # type: ignore[index]
@@ -315,10 +317,151 @@ def test_install_vendor_subset(tmp_path: Path) -> None:
 def test_install_non_claude_vendors_include_agents_tools(tmp_path: Path, vendor: str) -> None:
     repo = make_repo(tmp_path)
     installer.install(repo, vendors=(vendor,))
-    assert (repo / ".agents" / "kb.py").is_file()
-    assert (repo / ".agents" / "gtq.py").is_file()
+    for tool in ("kb.py", "gtq.py", "ops.py", "precheck.py", "repomap.py", "trim.py", "agy_hooks.py"):
+        assert (repo / ".agents" / tool).is_file(), tool
+    assert (repo / ".agents" / "hooks.json").is_file()
+    assert (repo / ".agents" / "workflows" / "next_batch.py").is_file()
+    assert (repo / ".agents" / "hooks.json").read_bytes() == (HARNESS / "core" / "hooks.json").read_bytes()
+    assert (repo / ".agents" / "workflows" / "next_batch.py").read_bytes() == (
+        HARNESS / "core" / "workflows" / "next_batch.py.tmpl"
+    ).read_bytes()
     assert not (repo / ".claude" / "hooks").exists()
     assert not (repo / ".claude").exists()
+
+
+def test_install_claude_vendor_includes_wave_tools_without_agents_dir(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    installer.install(repo, vendors=("claude",))
+    for tool in (
+        "gtq.py",
+        "dash.py",
+        "kb.py",
+        "ops.py",
+        "precheck.py",
+        "repomap.py",
+        "trim.py",
+        "agy_hooks.py",
+    ):
+        dst = repo / ".claude" / "hooks" / tool
+        assert dst.is_file(), tool
+        assert dst.read_bytes() == (HARNESS / ".claude" / "hooks" / tool).read_bytes()
+    assert not (repo / ".agents").exists()
+
+
+def test_next_batch_workflow_template_compiles_with_top_level_await() -> None:
+    tmpl = HARNESS / "core" / "workflows" / "next_batch.py.tmpl"
+    assert tmpl.is_file()
+    src = tmpl.read_text(encoding="utf-8")
+    assert "Dave" not in src
+    for lineno, line in enumerate(src.splitlines(), 1):
+        assert not line.endswith((" ", "\t")), f"{tmpl}:{lineno} has trailing whitespace"
+    code = compile(src, str(tmpl), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+    assert code is not None
+    assert "ops.py" in src and "pick" in src and "ship" in src
+    assert "precheck.py" in src
+    assert "parallel(" in src and 'workspace="share"' in src
+    assert "schema=" in src and "PASS" in src and "FAIL" in src
+
+
+def test_next_batch_workflow_executes_tiering_retry_and_ship(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    repo = make_repo(tmp_path)
+    installer.install(repo, vendors=("antigravity",))
+    workflow_path = repo / ".agents" / "workflows" / "next_batch.py"
+    code = compile(
+        workflow_path.read_text(encoding="utf-8"), str(workflow_path), "exec", ast.PyCF_ALLOW_TOP_LEVEL_AWAIT
+    )
+
+    monkeypatch.setenv("AGENCY_PROJECT_DIR", str(repo))
+    monkeypatch.setenv("AGENCY_RUN_ALL", "0")
+
+    agent_calls: list[dict[str, object]] = []
+    cmd_calls: list[list[str]] = []
+    review_attempts = 0
+
+    async def fake_agent(prompt: str, **kwargs: object) -> dict[str, object]:
+        nonlocal review_attempts
+        agent_calls.append({"prompt": prompt, **kwargs})
+        role = kwargs.get("role")
+        if role == "implementer":
+            num = 1 if "#1" in prompt else 2
+            return {
+                "ticket": num,
+                "branch": f"agent/implementer/t-{num}-demo",
+                "commit": "abc1234",
+                "verify": "pass",
+                "changed": ["app.py"],
+            }
+        assert role == "reviewer"
+        review_attempts += 1
+        if "#1" in prompt and review_attempts == 1:
+            return {
+                "verdict": "FAIL",
+                "reason": "missing edge test",
+                "findings": [{"severity": "major", "location": "app.py:1", "problem": "p", "fix": "f"}],
+            }
+        return {"verdict": "PASS", "reason": "ok", "findings": []}
+
+    async def fake_parallel(items: list[object], fn: object) -> list[object]:
+        return [await fn(item) for item in items]  # type: ignore[operator]
+
+    def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        cmd_calls.append(cmd)
+        joined = " ".join(cmd)
+        if "ops.py" in joined and "sync" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"pulled": True, "failed_prs": []}), "")
+        if "ops.py" in joined and "pick" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps(
+                    {
+                        "selected": [
+                            {"number": 1, "title": "Small", "size": "S", "expected_files": ["a.py"]},
+                            {"number": 2, "title": "Med", "size": "M", "expected_files": ["b.py"]},
+                        ]
+                    }
+                ),
+                "",
+            )
+        if "ops.py" in joined and "claim" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"claimed": int(cmd[4])}), "")
+        if "repomap.py" in joined and "pack" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, f"# #{cmd[4]}: packed", "")
+        if "precheck.py" in joined:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"passed": True, "verify_ok": True, "diff": "+x"}), ""
+            )
+        if "ops.py" in joined and "ship" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"ticket": int(cmd[4]), "pr_url": "https://example.invalid/pr/1"}), ""
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    ns: dict[str, object] = {"agent": fake_agent, "parallel": fake_parallel, "phase": lambda _n: None}
+    asyncio.run(eval(code, ns))
+
+    summary = ns["WORKFLOW_SUMMARY"]
+    assert isinstance(summary, dict)
+    assert summary["processed"] == 2
+    assert summary["stop_reason"] == "batch-complete"
+
+    impl_calls = [c for c in agent_calls if c["role"] == "implementer"]
+    assert len(impl_calls) == 3  # 2 initial + 1 escalated retry for #1
+    assert all(c["workspace"] == "share" for c in impl_calls)
+    assert impl_calls[0]["model"] == "flash"  # Size S
+    assert impl_calls[1]["model"] == "pro"  # Size M
+    assert impl_calls[2]["model"] == "pro"  # Escalated retry on FAIL
+    assert "1. [major] app.py:1 - p - f" in str(impl_calls[2]["prompt"])
+
+    rev_calls = [c for c in agent_calls if c["role"] == "reviewer"]
+    assert len(rev_calls) == 3
+    assert all(isinstance(c["schema"], dict) for c in rev_calls)
+    assert any("ops.py" in " ".join(c) and "ship" in c for c in cmd_calls)
 
 
 def test_agents_gtq_verdict_metrics_report_work_without_claude_dir(tmp_path: Path) -> None:
@@ -1098,12 +1241,16 @@ def test_merge_rules_never_touch_a_users_own_settings(tmp_path: Path) -> None:
 
 def test_autonomous_allow_rules_stay_narrow() -> None:
     for rule in installer.AUTONOMOUS_ALLOW:
-        assert rule.startswith(("Bash(agent-gh ", "Bash(agent-git ")), rule
+        assert rule.startswith(("Bash(agent-gh ", "Bash(agent-git ", "Bash(agency-ops ")), rule
         inner = rule[len("Bash(") : -1]
         assert "*" not in inner[:-1], f"wildcard before the end: {rule}"
-        assert not inner.startswith(("agent-gh api", "agent-gh *", "agent-git *")), rule
+        assert not inner.startswith(("agent-gh api", "agent-gh *", "agent-git *", "agency-ops *")), rule
     merge = [r for r in installer.AUTONOMOUS_ALLOW if "pr merge" in r]
     assert merge == ["Bash(agent-gh pr merge --squash --auto --delete-branch *)"]
+    ops_rules = [r for r in installer.AUTONOMOUS_ALLOW if "agency-ops" in r]
+    assert ops_rules, "AUTONOMOUS_ALLOW must include narrow agency-ops rules"
+    assert any("agency-ops pick" in r for r in ops_rules)
+    assert any("agency-ops ship" in r for r in ops_rules)
 
 
 def test_ruleset_requires_named_checks() -> None:
