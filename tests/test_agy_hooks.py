@@ -6,6 +6,8 @@ import ast
 import importlib.util
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 from datetime import UTC
@@ -93,7 +95,8 @@ def test_hooks_json_schema_matches_antigravity_contract() -> None:
         assert isinstance(entry["hooks"], list) and entry["hooks"]
         for handler in entry["hooks"]:
             assert handler["type"] == "command"
-            assert handler["command"].startswith("python3 -I .agents/agy_hooks.py ")
+            assert handler["command"].startswith("python3 -I ./agy_hooks.py ")
+            assert ".agents/agy_hooks.py" not in handler["command"]
             assert ".claude/hooks/" not in handler["command"]
             assert isinstance(handler["timeout"], int) and handler["timeout"] > 0
 
@@ -103,7 +106,8 @@ def test_hooks_json_schema_matches_antigravity_contract() -> None:
     assert isinstance(post_tool[0]["hooks"], list) and post_tool[0]["hooks"]
     for handler in post_tool[0]["hooks"]:
         assert handler["type"] == "command"
-        assert handler["command"].startswith("python3 -I .agents/agy_hooks.py ")
+        assert handler["command"].startswith("python3 -I ./agy_hooks.py ")
+        assert ".agents/agy_hooks.py" not in handler["command"]
         assert ".claude/hooks/" not in handler["command"]
         assert isinstance(handler["timeout"], int) and handler["timeout"] > 0
 
@@ -113,9 +117,52 @@ def test_hooks_json_schema_matches_antigravity_contract() -> None:
     assert "matcher" not in pre_inv[0]
     assert "hooks" not in pre_inv[0]
     assert pre_inv[0]["type"] == "command"
-    assert pre_inv[0]["command"].startswith("python3 -I .agents/agy_hooks.py ")
+    assert pre_inv[0]["command"].startswith("python3 -I ./agy_hooks.py ")
+    assert ".agents/agy_hooks.py" not in pre_inv[0]["command"]
     assert ".claude/hooks/" not in pre_inv[0]["command"]
     assert isinstance(pre_inv[0]["timeout"], int) and pre_inv[0]["timeout"] > 0
+
+
+def test_hooks_json_commands_resolve_from_agents_cwd(tmp_path: Path) -> None:
+    agents_dir = tmp_path / ".agents"
+    agents_dir.mkdir()
+    hooks_dir = AGY_HOOKS_PATH.parent
+    shutil.copy2(HOOKS_JSON_PATH, agents_dir / "hooks.json")
+    for script_name in ("agy_hooks.py", "gtq.py", "repomap.py"):
+        shutil.copy2(hooks_dir / script_name, agents_dir / script_name)
+    raw = json.loads((agents_dir / "hooks.json").read_text(encoding="utf-8"))
+    group = raw["groundhog-agency"]
+
+    handlers: list[dict[str, Any]] = []
+    for entry in group["PreToolUse"] + group["PostToolUse"]:
+        handlers.extend(entry["hooks"])
+    handlers.extend(group["PreInvocation"])
+
+    for handler in handlers:
+        parts = shlex.split(handler["command"])
+        script_args = [tok for tok in parts[1:] if not tok.startswith("-")]
+        assert script_args
+        assert (agents_dir / script_args[0]).is_file(), f"missing {script_args[0]} relative to .agents/"
+
+    payload = json.dumps(
+        {
+            "cwd": str(tmp_path),
+            "workspacePaths": [str(tmp_path)],
+            "toolCall": {"name": "read_file", "args": {"Path": "missing.py"}},
+        }
+    )
+    read_cmd = next(e["hooks"][0]["command"] for e in group["PreToolUse"] if e["matcher"] == "read_file")
+    proc = subprocess.run(
+        read_cmd,
+        shell=True,
+        cwd=agents_dir,
+        input=payload,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["decision"] == "allow"
 
 
 # ------------------------------------------------------------------ PreToolUse: run_command
