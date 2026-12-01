@@ -105,6 +105,23 @@ def _run_workflow(
     return ns, parallel_calls, cmd_calls, phases
 
 
+def test_workflow_templates_pass_ruff_check() -> None:
+    ruff = shutil.which("ruff")
+    if not ruff:
+        pytest.skip("ruff not on PATH")
+    workflows_dir = ROOT / "harness" / "core" / "workflows"
+    for tmpl in sorted(workflows_dir.glob("*.py.tmpl")):
+        src = tmpl.read_text(encoding="utf-8")
+        proc = subprocess.run(
+            [ruff, "check", "--no-cache", "--stdin-filename", tmpl.stem, "-"],
+            input=src,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{tmpl.name} failed ruff:\n{proc.stdout}\n{proc.stderr}"
+
+
 def test_next_batch_prefers_args_over_env_vars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     arg_repo = tmp_path / "arg_repo"
     env_repo = tmp_path / "env_repo"

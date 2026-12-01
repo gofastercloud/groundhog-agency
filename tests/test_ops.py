@@ -508,3 +508,55 @@ def test_ship_refuses_default_branch_and_reads_config_policy(
     real_which = shutil.which
     monkeypatch.setattr(ops.shutil, "which", lambda name: None if name == "groundhog" else real_which(name))
     assert ops.detect_repo_policy(repo) == "human-review"
+
+
+def test_pick_includes_groundhog_agent_bot_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ops = _load_ops()
+    (tmp_path / ".github").mkdir()
+    (tmp_path / ".github" / "CODEOWNERS").write_text("* @alice\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        ops.shutil,
+        "which",
+        lambda name: f"/usr/local/bin/{name}" if name in {"agent-gh", "groundhog"} else None,
+    )
+    list_authors: list[str] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        bin_name = Path(cmd[0]).name
+        if bin_name == "groundhog" and cmd[1:3] == ["agent-git", "status"]:
+            return _proc(
+                "App ID:          5944418\n"
+                "Bot committer:   gofastercloud-agent[bot] <8168910+alice@users.noreply.github.com>\n"
+            )
+        if bin_name == "agent-gh" and cmd[1:3] == ["issue", "list"]:
+            author = cmd[cmd.index("--author") + 1]
+            list_authors.append(author)
+            if author == "app/gofastercloud-agent":
+                return _proc(
+                    json.dumps(
+                        [
+                            {
+                                "number": 44,
+                                "title": "Bot-authored ticket",
+                                "labels": [{"name": "ready-for-agent"}],
+                                "body": (
+                                    "## Expected files\n- docs/index.html\n\n"
+                                    "## Blocked by\nnone\n\n## Size\nM\n"
+                                ),
+                            }
+                        ]
+                    )
+                )
+            return _proc("[]")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(ops.subprocess, "run", fake_run)
+    rc = ops.main(["pick", "--project", str(tmp_path), "--max", "3"])
+    assert rc == 0
+    assert list_authors == ["alice", "app/gofastercloud-agent"]
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out["owners"] == ["alice", "app/gofastercloud-agent"]
+    assert [t["number"] for t in out["selected"]] == [44]
