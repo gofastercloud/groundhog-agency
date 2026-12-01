@@ -117,6 +117,7 @@ AGENTS_FILES: list[tuple[str, str]] = [
     (".claude/hooks/kb.py", ".agents/kb.py"),
     (".claude/hooks/gtq.py", ".agents/gtq.py"),
     (".claude/hooks/ops.py", ".agents/ops.py"),
+    (".claude/hooks/workspace.py", ".agents/workspace.py"),
     (".claude/hooks/precheck.py", ".agents/precheck.py"),
     (".claude/hooks/repomap.py", ".agents/repomap.py"),
     (".claude/hooks/trim.py", ".agents/trim.py"),
@@ -147,6 +148,7 @@ CLAUDE_FILES: list[tuple[str, str]] = [
     (".claude/hooks/dash.py", ".claude/hooks/dash.py"),
     (".claude/hooks/kb.py", ".claude/hooks/kb.py"),
     (".claude/hooks/ops.py", ".claude/hooks/ops.py"),
+    (".claude/hooks/workspace.py", ".claude/hooks/workspace.py"),
     (".claude/hooks/precheck.py", ".claude/hooks/precheck.py"),
     (".claude/hooks/repomap.py", ".claude/hooks/repomap.py"),
     (".claude/hooks/trim.py", ".claude/hooks/trim.py"),
@@ -948,7 +950,7 @@ def install(
         res.paths.append(".github/CODEOWNERS")
 
     ignore_entries = (".agency/", ".worktrees/")
-    exclude_entries = (*ignore_entries, ".agents/__pycache__/")
+    exclude_entries = (*ignore_entries, ".agents/__pycache__/", ".ws/")
     gitignore = target / ".gitignore"
     _check_dest(target, gitignore)
     added_ignores = _ensure_ignore_entries(gitignore, ignore_entries, dry=dry)
