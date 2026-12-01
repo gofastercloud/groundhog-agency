@@ -117,6 +117,48 @@ def test_push_guard_reports_what_was_wrong(repo: Path) -> None:
     assert reason and ".github/workflows/x.yml" in reason
 
 
+def test_diff_problems_allows_harness_source_claude_files(repo: Path) -> None:
+    git(repo, "switch", "-qc", "t-4-harness-src", "main")
+    (repo / "harness" / ".claude" / "hooks").mkdir(parents=True)
+    (repo / "harness" / ".claude" / "hooks" / "gtq.py").write_text("# source\n")
+    (repo / "harness" / ".claude" / "settings.json").write_text("{}\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "edit harness source")
+    git(repo, "switch", "-q", "main")
+
+    assert gtq.diff_problems(repo, "origin/main", "t-4-harness-src") == []
+    assert gtq.main_tool_denial("Bash", {"command": "agent-git push -u origin t-4-harness-src"}, repo) is None
+
+
+@pytest.mark.parametrize(
+    "relpath",
+    [
+        ".claude/hooks/gtq.py",
+        ".agents/ops.py",
+        ".github/workflows/ci.yml",
+        ".agency/usage.json",
+        ".mcp.json",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "STATUS.md",
+        "packages/web/CLAUDE.md",
+        "packages/web/AGENTS.md",
+    ],
+)
+def test_diff_problems_blocks_root_and_instruction_protected_paths(repo: Path, relpath: str) -> None:
+    branch = f"t-prot-{relpath.replace('/', '-').replace('.', '_')}"
+    git(repo, "switch", "-qc", branch, "main")
+    target = repo / relpath
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("x\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", f"touch {relpath}")
+    git(repo, "switch", "-q", "main")
+
+    problems = gtq.diff_problems(repo, "origin/main", branch)
+    assert any(relpath in p for p in problems), f"expected {relpath} to be blocked, got {problems}"
+
+
 def test_default_branch_from_origin_head(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GTQ_DEFAULT_BRANCH", raising=False)
     (repo / ".git" / "refs" / "remotes" / "origin" / "HEAD").write_text("ref: refs/remotes/origin/trunk\n")
