@@ -47,12 +47,12 @@ With Groundhog installed, `agency-install` automatically uses `agent-git`/`agent
 | Skill | What it does |
 |---|---|
 | `/spec <idea>` | Consults `~/.agency-kb` for past patterns and pitfalls, grills you (≤10 Qs), creates a `spec` issue + small vertical-slice tickets (`S`/`M`, acceptance criteria, expected files, blockers), and links all tickets from the spec issue via `agent-gh issue comment` (user-invoked only; Codex `allow_implicit_invocation: false`). |
-| `/next [N]` | Syncs `main` (`agent-git pull --ff-only --prune`), inspects open `agent-authored` PRs for failed CI checks (labelling failed tickets `needs-human`), then claims up to `N` (default 2, max 3) unblocked, file-disjoint `ready-for-agent` tickets authored by the trusted maintainer → spawns `implementer`s in isolated worktrees → fresh-context `reviewer` grades each diff → logs verdict → ships PR (and queues `agent-gh pr merge --squash --auto --delete-branch` on autonomous repos). |
+| `/next [N]` | Syncs `main` (`agent-git pull --ff-only --prune`), inspects open `agent-authored` PRs for failed CI checks (labelling failed tickets `needs-human`), then claims up to `N` (default 2, max 3) unblocked, file-disjoint `ready-for-agent` tickets authored by the trusted maintainer → packs ticket context via `repomap.py pack` → spawns `implementer`s in isolated worktrees → runs deterministic `precheck.py` gate → fresh-context `reviewer` grades each diff → logs verdict → ships PR (and queues `agent-gh pr merge --squash --auto --delete-branch` on autonomous repos). |
 | `/next-all [max]` | Runs `/next` continuously batch-by-batch (default cap 10) until the backlog is drained, a blocker or human-review cap (3 draft PRs) is hit, or context/usage limits trigger. |
 | `/full-auto <idea>` | Opt-in one-shot mode (user-invoked only; Codex `allow_implicit_invocation: false`): consults KB + scouts repo, writes spec + `ready-for-agent` tickets without pausing, links tickets via `agent-gh issue comment`, drains them with `/next-all`, and finishes with `/retro`. |
-| `/architect [path]` | Surveys git-churn hotspots to find shallow modules, leaky abstractions, and deepening refactor candidates (never edits code directly; user-invoked only; Codex `allow_implicit_invocation: false`). |
+| `/architect [path]` | Surveys git-churn hotspots (via `.agents/workflows/architect_audit.py` on Antigravity) to find shallow modules, leaky abstractions, and deepening refactor candidates (never edits code directly; user-invoked only; Codex `allow_implicit_invocation: false`). |
 | `/frontend-design <brief>` | Vendor-agnostic anti-slop UI, typography, layout, and mandatory desktop + mobile screenshot self-verification rules (derived from Google DeepMind `demolab` guidance; **mandatory and auto-applied** on every UI, styling, or rendered-media ticket). |
-| `/research <question>` | Budgeted (8–12 steps/track) parallel primary-source research using `researcher` (`WebSearch`/`WebFetch`, read-only, no `Bash`) and `scout`, with straggler cancellation before `/spec`. |
+| `/research <question>` | Budgeted (8–12 steps/track) parallel primary-source research (via `.agents/workflows/research_batch.py` on Antigravity) using `researcher` (`WebSearch`/`WebFetch`, read-only, no `Bash`) and `scout`, with straggler cancellation before `/spec`. |
 | `/retro [scope]` | Reviews recent PRs and `.agency/verdicts.csv`, distils reusable patterns, library notes, and pitfalls into `~/.agency-kb/`, and suggests `AGENTS.md` updates. |
 | `/handoff` | Rewrites `STATUS.md` (≤40 lines), records daily spend, and on Antigravity invisibly spawns a continuation session via `agency-ops handoff` (or prompts `/clear` elsewhere). |
 
@@ -60,9 +60,10 @@ With Groundhog installed, `agency-install` automatically uses `agent-git`/`agent
 
 Every ticket branch is graded by a fresh-context, read-only `reviewer` with no build history:
 
-- **Spec & standards**: checks the diff against every acceptance criterion, repository conventions (`AGENTS.md` / `CLAUDE.md`), security boundaries, and test quality, then runs the verify command independently (inside offline `agent-box` by default when available).
+- **`precheck.py` fast-path**: when the orchestrator supplies a passing `precheck.py` receipt (`verify_ok: true`) and filtered diff, `reviewer` completes a **1–2 turn read-only spec and security audit** directly from the receipt, filtered diff, and targeted file reads — skipping redundant worktree setup and verify re-runs. It falls back to full temporary-worktree verification (inside offline `agent-box` by default when available) only when no passing receipt is provided.
+- **Spec & standards**: checks the diff against every acceptance criterion, repository conventions (`AGENTS.md` / `CLAUDE.md`), security boundaries, and test quality.
 - **Visual acceptance check (UI / layout / media tickets)**: whenever a diff changes visible UI, styling, or rendered media, `implementer` must apply `/frontend-design` and attach desktop + mobile screenshot paths/notes, and `reviewer` inspects the rendered screenshots or clips directly (layout, contrast, alignment, overflow, font/scale caps, anti-slop clutter, hero composition) and returns `FAIL` on violations or missing visual verification.
-- **Protected-path blocker**: any unexpected edit to `.claude/`, `.agents/`, `.github/workflows/`, `.github/CODEOWNERS`, `AGENTS.md`, `CLAUDE.md`, `STATUS.md`, dependency manifests, or lockfiles is an automatic `FAIL`.
+- **Protected-path rules**: edits to protected paths are an automatic `FAIL` **unless explicitly listed in the ticket's `## Expected files`**. In `gtq.py`, `DIFF_PROTECTED_PATH` anchors `.claude/`, `.agents/`, `.git/`, `.github/`, `.agency/`, `.mcp.json`, and `STATUS.md` at the repository root (so source fixtures or harness copies inside subdirectories are not falsely flagged), while keeping nested `AGENTS.md`, `CLAUDE.md`, and `CLAUDE.local.md` protected everywhere. Dependency manifests and lockfiles remain blocked unless listed in `## Expected files`.
 
 ### Recommended Vendor-Agnostic Model Tiering
 
@@ -88,24 +89,37 @@ The workflow remains vendor-agnostic while routing each runtime to its native in
 | **Outer-loop continuity (`/full-auto`)** | Pair with `/goal` across outer phases | Sequential phases + `/next-all` | Sequential phases + `/next-all` |
 | **PR watch & digest scheduling** | `/schedule` & `/automation` | `/loop` | Codex cron |
 
-- **`/swarm` vs `next_batch.py`:** use `next_batch.py` (Antigravity `run_workflow` on `.agents/workflows/next_batch.py`, or `/next` + `agency-ops` on Claude Code and Codex) to parallelise **disjoint vertical-slice tickets** into separate isolated worktrees and PRs. Reserve `/swarm` for **tightly coupled single-PR work** where multiple agents must collaborate on one shared change.
-- **Scheduled monitoring & digests (`agency-ops`):** `agency-ops` is the bare wrapper for `ops.py` (falling back to `python3 -I .agents/ops.py` or `python3 -I .claude/hooks/ops.py` when absent). Pair `agency-ops watch` (open PR/CI status without `git pull`) and `agency-ops digest` (summarise verdict metrics, open issues, and open PRs in JSON or `--format markdown`) with Antigravity `/schedule` & `/automation`, Claude Code `/loop`, or Codex cron:
+- **Workflows (`next_batch.py`, `research_batch.py`, `architect_audit.py`) vs `/swarm`:** on Antigravity, `run_workflow` scripts in `.agents/workflows/` fan out deterministic parallel work with structured JSON outputs:
+  - `next_batch.py` (or `/next` + `agency-ops` on Claude Code and Codex): parallelises **disjoint vertical-slice tickets** into separate isolated worktrees and PRs.
+  - `research_batch.py`: runs budgeted parallel `/research` tracks with schema-validated findings and citations.
+  - `architect_audit.py`: audits top git-churn hotspots in parallel for `/architect`.
+  - Reserve `/swarm` for **tightly coupled single-PR work** where multiple agents must collaborate on one shared change.
+- **Deterministic orchestration & scheduled monitoring (`agency-ops`):** `agency-ops` is the bare wrapper for `ops.py` (falling back to `python3 -I .agents/ops.py` or `python3 -I .claude/hooks/ops.py` when absent). Core batch subcommands (`sync`, `pick`, `claim`, `ship`) replace multi-turn shell glue in `/next`, while `watch` (open PR/CI status without `git pull`) and `digest` (summarise verdict metrics, open issues, and open PRs in JSON or `--format markdown`) pair with Antigravity `/schedule` & `/automation`, Claude Code `/loop`, or Codex cron:
 
 ```bash
+agency-ops sync
+agency-ops pick --max 2
+agency-ops claim 42 --branch agent/implementer/t-42-slug
+agency-ops ship 42 --branch agent/implementer/t-42-slug --title "Fix bug (#42)" --body-file /tmp/pr-body.md
 agency-ops watch
 agency-ops watch --prs 42,43
 agency-ops digest --days 7 --format markdown
 ```
 
-### Antigravity Invisible Auto-Handoff & Transcript Guards
+### Antigravity Hooks, Auto-Handoff & Transcript Guards (`agy_hooks.py`)
 
-When an Antigravity session approaches or crosses its context ceiling, `agy_hooks.py` (`PreInvocation` transcript guards) uses **non-locking defaults** instead of surfacing user-facing termination errors:
+Antigravity's `.agents/hooks.json` routes four hook events through `agy_hooks.py` (stdlib-only, `python3 -I` safe) for safety, token hygiene, and invisible auto-handoff:
 
-- **`agency-ops handoff`** (fallback `python3 -I .agents/ops.py handoff`): after `/handoff` rewrites `STATUS.md`, spawns a fresh Antigravity continuation session invisibly via `ConversationService/CreateConversation`, marks `ctx_handoff_completed: true` in `.agency/agy-guards-<conv>.json`, and lets the current turn end silently. Supports `--dry-run`, `--title`, `--model` (or `AGENCY_HANDOFF_MODEL`), `--project`, `--status`, `--prompt`, and `--conversation-id`; exits `0` with `{"spawned": false, "runtime": "non-antigravity"}` outside Antigravity.
-- **`AGENCY_CTX_HALT_MODE`** (default `"handoff"`): crossing `AGENCY_CTX_HALT_TOKENS` (default `180000`) injects an agent-only `systemMessage` directing `/handoff` + `agency-ops handoff` without terminating. Set `"terminate"` to restore the legacy hard halt.
-- **`AGENCY_CTX_HANDOFF_GRACE_TURNS`** (default `3`): silent allow turns granted while the agent updates `STATUS.md` and runs `agency-ops handoff` before re-injecting a non-locking reminder.
-- **`AGENCY_MODEL_SWITCH_MODE`** (default `"warn"`): advises `/handoff` via `systemMessage` on mid-thread model switches past `AGENCY_MODEL_SWITCH_CTX_TOKENS` (default `50000`), avoiding errors during Antigravity plan-to-execution transitions. Set `"terminate"` for one-shot termination.
-- **`AGENCY_IDLE_RESET_MODE`** (default `"warn"`): advises `/handoff` via `systemMessage` on cold resume past `AGENCY_IDLE_RESET_SECS` (default `300`) and `AGENCY_IDLE_CTX_TOKENS` (default `80000`). Set `"terminate"` for one-shot termination.
+- **`pretool-read` (`PreToolUse` on `read_file`)**: denies unbounded whole-file reads exceeding `READ_LINE_LIMIT = 250` lines and replies with a `repomap.py outline` symbol map so the agent re-reads only the required line range. Also enforces conversation-scoped, mtime-aware duplicate-read blocking (tracked in `.agency/agy-reads-<conv>.json`) to stop redundant re-reads of unchanged files.
+- **`pretool-command` (`PreToolUse` on `run_command`)**: applies `gtq.py` safety guards (including `CRED_IN_CMD` secret/credential checks and subagent boundary enforcement) and transparently wraps noisy commands (`pytest`, `make verify`, `git diff`, `git status`) with `trim.py` to cap output bloat without altering exit codes.
+- **`posttool` (`PostToolUse` on `edit_file` / `write_file`)**: automatically runs `ruff check --fix` and `ruff format` on edited `.py` files so formatting and simple lint issues are fixed immediately.
+- **`preinvocation` (`PreInvocation` turn circuit breaker & transcript guards)**: enforces turn limits (`AGY_TURN_WARN=25`, `AGY_TURN_STOP=40`) and uses **non-locking defaults** when a session approaches its context ceiling instead of surfacing user-facing termination errors:
+  - **`agency-ops handoff`** (fallback `python3 -I .agents/ops.py handoff`): after `/handoff` rewrites `STATUS.md`, spawns a fresh Antigravity continuation session invisibly via `ConversationService/CreateConversation`, marks `ctx_handoff_completed: true` in `.agency/agy-guards-<conv>.json`, and lets the current turn end silently. Supports `--dry-run`, `--title`, `--model` (or `AGENCY_HANDOFF_MODEL`), `--project`, `--status`, `--prompt`, and `--conversation-id`; exits `0` with `{"spawned": false, "runtime": "non-antigravity"}` outside Antigravity.
+  - **`AGENCY_CTX_WARN_TOKENS=120000`** / **`AGENCY_CTX_HALT_TOKENS=180000`**: warn and handoff context thresholds.
+  - **`AGENCY_CTX_HALT_MODE`** (default `"handoff"`): crossing `AGENCY_CTX_HALT_TOKENS` injects an agent-only `systemMessage` directing `/handoff` + `agency-ops handoff` without terminating. Set `"terminate"` to restore the legacy hard halt.
+  - **`AGENCY_CTX_HANDOFF_GRACE_TURNS`** (default `3`): silent allow turns granted while the agent updates `STATUS.md` and runs `agency-ops handoff` before re-injecting a non-locking reminder.
+  - **`AGENCY_MODEL_SWITCH_MODE`** (default `"warn"`): advises `/handoff` via `systemMessage` on mid-thread model switches past `AGENCY_MODEL_SWITCH_CTX_TOKENS=50000`, avoiding errors during Antigravity plan-to-execution transitions. Set `"terminate"` for one-shot termination.
+  - **`AGENCY_IDLE_RESET_MODE`** (default `"warn"`): advises `/handoff` via `systemMessage` on cold resume past `AGENCY_IDLE_RESET_SECS=300` and `AGENCY_IDLE_CTX_TOKENS=80000`. Set `"terminate"` for one-shot termination.
 
 ---
 
@@ -150,7 +164,27 @@ AGENT_NAME="Bot" agent-git commit -m "feat: ..." && agent-git push -u origin ...
 
 ---
 
-## 4. Cross-Project Knowledge Base ("Second Brain")
+## 4. Token-Efficiency CLI Reference
+
+Three stdlib-only scripts (installed to `.agents/` and `.claude/hooks/`) cut discovery, review, and command-output tokens across all three vendors:
+
+| Tool | Subcommands / Usage | What it does |
+|---|---|---|
+| `repomap.py` | `outline <file>`, `map [--budget 1500]`, `pack <N>` | Extracts `symbol:start-end` line ranges (AST for `.py`, regex for TS/JS/Go/Rust/MD), caches a token-budgeted repo symbol map in `.agency/repomap.txt`, and packs ticket `#N` + map + expected-file outlines into one compact prompt payload. |
+| `precheck.py` | `--ticket <N> --branch <ref> [--verify "make verify"]` | Zero-token deterministic pre-review gate: checks out the branch in a temporary worktree, runs verify (preferring offline `agent-box`), checks protected paths (`gtq.diff_problems`), `## Expected files` scope, and newly skipped/deleted tests, then prints a JSON receipt + filtered diff for `reviewer`'s 1–2 turn fast-path. |
+| `trim.py` | `trim.py -- <cmd...>` | Transparent CLI output compressor: auto-detects `rtk` on `PATH` for supported tools (`pytest`, `git`, `gh`, `ruff`, `cargo`, `npm`) and falls back to stdlib compression (strips ANSI/spinners, collapses passing `pytest` output, trims `git status`/`git diff` boilerplate, caps output at 4,000 characters with head+tail preservation while keeping exit codes and failure lines intact). |
+
+```bash
+python3 -I .agents/repomap.py outline src/app.py
+python3 -I .agents/repomap.py map --budget 1500
+python3 -I .agents/repomap.py pack 42
+python3 -I .agents/precheck.py --ticket 42 --branch agent/implementer/t-42-slug
+python3 -I .agents/trim.py -- pytest -q
+```
+
+---
+
+## 5. Cross-Project Knowledge Base ("Second Brain")
 
 Learnings live as plain, git-friendly Markdown files with YAML frontmatter in `~/.agency-kb/` (override with `AGENCY_KB_DIR`), searchable offline via Okapi BM25 (`kb.py` — zero vector DB, zero API keys). Shared skills use bare `agency-kb` and fall back to `.agents/kb.py` (so Codex-only and Antigravity-only installs work without `.claude/hooks/`):
 
@@ -172,7 +206,7 @@ Categories: `pattern`, `library`, `pitfall`, `retro`. You can `git init ~/.agenc
 
 ---
 
-## 5. Factory Quality Metrics & Spend Reports
+## 6. Factory Quality Metrics & Spend Reports
 
 Every reviewer verdict is logged to `.agency/verdicts.csv`, and Claude Code session spend is logged to `.agency/ledger.csv`. Shared skills use bare `agency-gtq` and fall back to `.agents/gtq.py` (no `.claude/hooks/` dependency for Codex or Antigravity):
 
@@ -186,7 +220,7 @@ agency-gtq report --ledger .agency/ledger.csv --by ticket
 
 ---
 
-## 6. Live Terminal Dashboard
+## 7. Live Terminal Dashboard
 
 ```bash
 python3 .claude/hooks/dash.py up --vendor claude             # tmux: Claude Code left, dashboard right
@@ -199,7 +233,7 @@ python3 .claude/hooks/dash.py --once                         # one snapshot
 
 ---
 
-## 7. Antigravity Plugin Scoping (Turn-1 Token Reduction)
+## 8. Antigravity Plugin Scoping (Turn-1 Token Reduction)
 
 Antigravity loads every enabled global plugin in `~/.gemini/config/plugins/` on Turn 1 of every conversation, injecting its skill descriptions and MCP server catalogues regardless of whether the current repository uses them. Workspace `.agents/plugins.json` `exclude` rules cannot filter globally installed plugins, so `agy_plugins.py` + `install.py --agy-plugins` lets you move heavy or project-specific plugins into a stash directory (`~/.gemini/plugins-stash` by default) and opt in per workspace:
 
@@ -221,24 +255,24 @@ To use a custom stash path, pass `--stash-dir <path>` to `agy_plugins.py` and `-
 
 ---
 
-## 8. Installer Flags Reference
+## 9. Installer Flags Reference
 
 - `--dry-run`: preview files, readiness checks, labels, ruleset, and PR without changing anything.
 - `--offline`: file-only install (no GitHub API calls).
 - `--force`: overwrite harness files that differ (never touches an existing `.claude/settings.json`; writes `.claude/settings.groundhog-agency.json` beside it and exits `2` so `--ship` halts until merged).
-- `--vendors all|claude,antigravity,codex`: install only selected vendor adapters (Codex/Antigravity installs include `.agents/kb.py`, `.agents/gtq.py`, and `.agents/agy_plugins.py` with no `.claude/` directory).
+- `--vendors all|claude,antigravity,codex`: install only selected vendor adapters (Codex/Antigravity installs include `.agents/{kb,gtq,ops,precheck,repomap,trim,agy_hooks,agy_plugins}.py`, `.agents/hooks.json`, and `.agents/workflows/*.py` — `next_batch.py`, `research_batch.py`, `architect_audit.py` — with no `.claude/` directory).
 - `--agy-plugins <names>`: comma-separated plugin names to generate or update in `.agents/plugins.json` (`entries` + `include_only`).
 - `--agy-plugins-dir <path>`: stash directory path recorded in `.agents/plugins.json` (default: `~/.gemini/plugins-stash`).
 - `--owner @user`: explicit `CODEOWNERS` handle (auto-detected from `origin` when omitted).
 - `--human-review`: force 1 required approval + `CODEOWNERS` review + `needs-human-review` label.
-- `--required-check NAME` (repeatable): add a required CI status check to the default-branch ruleset (e.g. `--required-check verify` matching `.github/workflows/verify.yml`). On an `autonomous` repo using `agent-git`/`agent-gh`, it also turns on `allow_auto_merge` and writes narrow trailing-wildcard `AUTONOMOUS_ALLOW` + `AUTONOMOUS_DENY` rules into `.claude/settings.json` so `/next` can queue `agent-gh pr merge --squash --auto --delete-branch` without prompting; GitHub merges only after those checks pass. Without it, autonomous merges ask each time. Personal `gh` logins never get these rules.
+- `--required-check NAME` (repeatable): add a required CI status check to the default-branch ruleset (e.g. `--required-check verify` matching `.github/workflows/verify.yml`). On an `autonomous` repo using `agent-git`/`agent-gh`, it also turns on `allow_auto_merge` and writes narrow trailing-wildcard `AUTONOMOUS_ALLOW` + `AUTONOMOUS_DENY` rules into `.claude/settings.json` (covering `agent-gh`, `agent-git`, and `agency-ops` `sync`/`pick`/`claim`/`ship`/`handoff` subcommands) so `/next` can orchestrate batches and queue `agent-gh pr merge --squash --auto --delete-branch` without prompting; GitHub merges only after those checks pass. Without it, autonomous merges ask each time. Personal `gh` logins never get these rules.
 - `--no-labels` / `--no-ruleset`: skip individual GitHub setup steps.
 - `--link-skills`: install personal `agency-<name>` skill copies (marked with `.groundhog-agency`) into `~/.claude/skills/` (Claude Code), `~/.gemini/config/skills/` (Antigravity), and `~/.agents/skills/` (Codex), so they never shadow a repo's own `/spec` etc. Re-run to update after pulling this repo. Removes legacy links left in `~/.codex/skills/` and `~/.gemini/antigravity/skills/`.
 - `--ship`: selectively stage and commit only installer-written/managed paths (never `git add -A`), push `agent/setup/groundhog-agency`, open a draft PR (standalone or `human-review`) or squash-merge (`autonomous` with `agent-git`/`agent-gh`), and switch back to the auto-detected default branch (`origin/HEAD`, falling back to `main`).
 
 ---
 
-## 9. Security & Legacy Compatibility
+## 10. Security & Legacy Compatibility
 
 - Read **[SECURITY.md](SECURITY.md)** before enabling autonomous merges on any repository.
 - Existing repositories that still carry a legacy `.claude/groupthinq.md` orchestrator file or `<!-- groupthinQ:start -->` marker remain recognised by `gtq.py` and `install.py` for smooth upgrades; new installations use `.claude/groundhog-agency.md` and `<!-- groundhog-agency:start -->`.
