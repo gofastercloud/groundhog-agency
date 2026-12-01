@@ -613,3 +613,104 @@ def test_gtq_py312_ruff_and_py39_compat() -> None:
         check=False,
     )
     assert proc.returncode == 0, f"ruff py312 failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_agency_root_resolves_worktree_and_falls_back_in_non_git(tmp_path: Path) -> None:
+    env = os.environ | {
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.invalid",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.invalid",
+    }
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=primary, check=True, env=env)
+    (primary / "f.txt").write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=primary, check=True, env=env)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=primary, check=True, env=env)
+    wt = tmp_path / "linked-wt"
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", "t-109-gtq", str(wt)], cwd=primary, check=True, env=env
+    )
+
+    assert gtq.agency_root(wt) == primary.resolve()
+    d = gtq.agency_dir(wt)
+    assert d == (primary / ".agency").resolve()
+    assert not (wt / ".agency").exists()
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert gtq.agency_root(plain) == plain
+    assert gtq.agency_dir(plain) == (plain / ".agency").resolve()
+
+
+def test_metrics_reports_hook_savings_from_events_jsonl_and_skips_malformed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Missing events.jsonl -> no hook_savings key, no error.
+    m_empty = gtq.compute_metrics(tmp_path)
+    assert "hook_savings" not in m_empty
+
+    agency = tmp_path / ".agency"
+    agency.mkdir(mode=0o700)
+    events = agency / "events.jsonl"
+    events.write_text(
+        "\n".join(
+            [
+                json.dumps({"ts": T0, "event": "read_dedup_block", "path": "a.py"}),
+                "not-valid-json{{{",
+                json.dumps(["a", "list", "not", "dict"]),
+                json.dumps({"ts": T0, "event": "read_dedup_block", "path": "b.py"}),
+                json.dumps({"ts": T0, "event": "read_limit_block", "path": "big.py", "lines": 400}),
+                json.dumps(
+                    {
+                        "ts": T0,
+                        "event": "trim_saved",
+                        "raw_chars": 5000,
+                        "trimmed_chars": 800,
+                        "saved_chars": 4200,
+                        "cmd": "pytest -q",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "ts": T0,
+                        "event": "trim_saved",
+                        "raw_chars": 2000,
+                        "trimmed_chars": 1200,
+                        "saved_chars": 800,
+                        "cmd": "git diff",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Works even when no verdicts exist yet.
+    assert gtq.main(["metrics", "--project", str(tmp_path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["hook_savings"] == {
+        "events": {"read_dedup_block": 2, "read_limit_block": 1, "trim_saved": 2},
+        "total_events": 5,
+        "saved_chars": 5000,
+    }
+
+    assert gtq.main(["metrics", "--project", str(tmp_path)]) == 0
+    text_no_verdicts = capsys.readouterr().out
+    assert "Hook savings:" in text_no_verdicts
+    assert "read_dedup_block=2" in text_no_verdicts
+    assert "read_limit_block=1" in text_no_verdicts
+    assert "trim_saved=2" in text_no_verdicts
+    assert "saved_chars=5000" in text_no_verdicts
+
+    # Also works when verdicts are present.
+    assert gtq.append_verdict(tmp_path, ticket="#109", attempt=1, result="PASS", reason="ok") is not None
+    assert gtq.main(["metrics", "--project", str(tmp_path)]) == 0
+    text_with_verdicts = capsys.readouterr().out
+    assert "Tickets reviewed:" in text_with_verdicts
+    assert "Hook savings:" in text_with_verdicts
+    assert "saved_chars=5000" in text_with_verdicts
