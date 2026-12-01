@@ -52,6 +52,7 @@ DEFAULT_MODEL_SWITCH_MODE = "warn"
 _TRANSCRIPT_TAIL_BYTES = 2_000_000
 _MAX_GUARD_MARKERS = 32
 _MAX_READ_RECORDS = 200
+_MAX_SEEN_CALL_IDS = 64
 _MAX_OUTLINE_LINES = 40
 _MAX_OUTLINE_CHARS = 1500
 _MAX_RUFF_CHARS = 1500
@@ -97,17 +98,60 @@ def _read_stdin_json() -> dict[str, object]:
     return parsed
 
 
+def _workspace_roots(data: dict[str, object]) -> list[Path]:
+    roots: list[Path] = []
+    for key in ("workspaceRoots", "workspacePaths"):
+        raw = data.get(key)
+        if isinstance(raw, list):
+            for entry in raw:
+                if isinstance(entry, str) and entry.strip():
+                    roots.append(Path(os.path.expanduser(entry.strip())))
+    return roots
+
+
 def _resolve_project(data: dict[str, object]) -> Path:
-    roots = data.get("workspaceRoots")
-    if isinstance(roots, list):
-        for entry in roots:
-            if isinstance(entry, str) and entry.strip():
-                return Path(os.path.expanduser(entry.strip()))
+    roots = _workspace_roots(data)
+    if roots:
+        return roots[0]
     for key in ("workingDirectory", "cwd"):
         val = data.get(key)
         if isinstance(val, str) and val.strip():
             return Path(os.path.expanduser(val.strip()))
     return Path.cwd()
+
+
+def _is_duplicate_workspace_hook(
+    data: dict[str, object], project: Path, *, script_path: Path | None = None
+) -> bool:
+    """Return True when another workspace root's ``.agents/agy_hooks.py`` owns this event.
+
+    In multi-root Antigravity workspaces where multiple roots have ``groundhog-agency``
+    installed, Antigravity invokes every root's ``.agents/hooks.json`` for the same event.
+    Only the primary root (the first candidate among ``project`` and ``workspacePaths`` /
+    ``workspaceRoots`` that has both ``.agents/agy_hooks.py`` and ``.agents/hooks.json``)
+    should execute; secondary roots no-op to prevent duplicate state writes and self-denials.
+    """
+    resolved_script = (script_path if script_path is not None else Path(__file__)).resolve()
+    if resolved_script.parent.name != ".agents":
+        return False
+    hook_root = resolved_script.parent.parent
+
+    seen: set[Path] = set()
+    candidates: list[Path] = []
+    for cand in (project, *_workspace_roots(data)):
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            candidates.append(resolved)
+
+    for cand in candidates:
+        agents_dir = cand / ".agents"
+        if (agents_dir / "agy_hooks.py").is_file() and (agents_dir / "hooks.json").is_file():
+            return cand != hook_root
+    return False
 
 
 def _extract_tool_call(data: dict[str, object]) -> tuple[str, dict[str, object]]:
@@ -121,6 +165,19 @@ def _extract_tool_call(data: dict[str, object]) -> tuple[str, dict[str, object]]
     raw_args = data.get("toolInput") or data.get("tool_input") or data.get("args")
     args = raw_args if isinstance(raw_args, dict) else {}
     return name, args
+
+
+def _extract_tool_call_id(data: dict[str, object]) -> str:
+    tool_call = data.get("toolCall")
+    if isinstance(tool_call, dict):
+        val = tool_call.get("id")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for key in ("toolCallId", "tool_call_id"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
 
 
 def _extract_command(args: dict[str, object]) -> tuple[str, str]:
@@ -233,6 +290,8 @@ def handle_pretool_command(data: dict[str, object]) -> dict[str, object]:
         return {"decision": "allow"}
 
     project = _resolve_project(data)
+    if _is_duplicate_workspace_hook(data, project):
+        return {"decision": "allow"}
 
     if gtq.CRED_IN_CMD.search(cmd):
         return {
@@ -419,6 +478,12 @@ def _check_and_record_read(
         return None
 
     resolved_path = str(resolved)
+    raw_state = _load_guard_state(state_path)
+    seen_call_ids = _string_list(raw_state.get("seen_call_ids"))
+    tool_call_id = _extract_tool_call_id(data)
+    if tool_call_id and tool_call_id in seen_call_ids:
+        return None
+
     records = _read_state_records(state_path)
     matching: list[tuple[int, int | None]] = []
     others: list[dict[str, object]] = []
@@ -456,7 +521,12 @@ def _check_and_record_read(
     ]
     updated_records = [*others, *updated_for_file]
     updated_records = updated_records[-_MAX_READ_RECORDS:] if _MAX_READ_RECORDS > 0 else []
-    _save_guard_state(agency, state_file, {"records": updated_records})
+    new_state: dict[str, object] = {"records": updated_records}
+    if tool_call_id:
+        seen_call_ids = [*seen_call_ids, tool_call_id][-_MAX_SEEN_CALL_IDS:]
+    if seen_call_ids:
+        new_state["seen_call_ids"] = seen_call_ids
+    _save_guard_state(agency, state_file, new_state)
     return None
 
 
@@ -468,6 +538,9 @@ def handle_pretool_read(data: dict[str, object]) -> dict[str, object]:
         return {"decision": "allow"}
 
     project = _resolve_project(data)
+    if _is_duplicate_workspace_hook(data, project):
+        return {"decision": "allow"}
+
     for cand in _path_candidates(raw_path, project):
         if gtq.CRED_PATH.search(cand):
             return {
@@ -538,6 +611,8 @@ def handle_posttool(data: dict[str, object]) -> dict[str, object]:
         return {}
 
     project = _resolve_project(data)
+    if _is_duplicate_workspace_hook(data, project):
+        return {}
     target = _resolve_target_path(raw_path, project)
     if target.suffix != ".py" or not target.is_file():
         return {}
@@ -987,6 +1062,8 @@ def _read_turn_count(state_path: Path) -> int:
 def handle_preinvocation(data: dict[str, object]) -> dict[str, object]:
     """Handle Antigravity PreInvocation guards and per-ticket turn circuit breaker."""
     project = _resolve_project(data)
+    if _is_duplicate_workspace_hook(data, project):
+        return {"decision": "allow"}
     warn_threshold = max(1, _env_int("AGY_TURN_WARN", DEFAULT_TURN_WARN))
     stop_threshold = max(1, _env_int("AGY_TURN_STOP", DEFAULT_TURN_STOP))
 
