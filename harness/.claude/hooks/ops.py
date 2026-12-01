@@ -17,6 +17,7 @@ Stdlib only (Python 3.9+). Outputs compact JSON on stdout.
 from __future__ import annotations
 
 import argparse
+import base64
 import fnmatch
 import importlib.util
 import json
@@ -65,6 +66,12 @@ _GITHUB_REMOTE_PATTERNS = (
     re.compile(r"^git@github\.com:([^/]+/[^/]+?)(?:\.git)?$"),
     re.compile(r"^https?://(?:[^@]+@)?github\.com/([^/]+/[^/]+?)(?:\.git)?/?$"),
     re.compile(r"^ssh://git@github\.com/([^/]+/[^/]+?)(?:\.git)?/?$"),
+)
+
+GRAPHQL_MAX_FILES = 50
+GRAPHQL_MAX_PAYLOAD_BYTES = 25 * 1024 * 1024
+_CREATE_COMMIT_MUTATION = (
+    "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }"
 )
 
 
@@ -157,15 +164,23 @@ def _resolve_bin(primary: str, fallback: str) -> str:
     return found
 
 
-def _run(cmd: Sequence[str], cwd: Path, *, timeout: int = 60) -> str:
-    proc = subprocess.run(
-        list(cmd),
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+def _run(
+    cmd: Sequence[str],
+    cwd: Path,
+    *,
+    timeout: int = 60,
+    input_text: str | None = None,
+) -> str:
+    kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "capture_output": True,
+        "text": True,
+        "timeout": timeout,
+        "check": False,
+    }
+    if input_text is not None:
+        kwargs["input"] = input_text
+    proc = subprocess.run(list(cmd), **kwargs)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "command failed").strip().splitlines()
         msg = detail[-1] if detail else "command failed"
@@ -825,30 +840,260 @@ def _extract_pr_ref(pr_output: str, fallback: str) -> str:
     return text or fallback
 
 
+def _slugify_branch(text: str, max_len: int = 40) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    if len(slug) > max_len:
+        slug = slug[:max_len].rstrip("-")
+    return slug or "change"
+
+
+def _workspace_diff_problems(ws_diff: dict[str, Any]) -> list[str]:
+    problems: list[str] = []
+    for path in ws_diff.get("changed_files") or []:
+        if gtq.DIFF_PROTECTED_PATH.search(path):
+            problems.append(f"protected path {path}")
+    for path in ws_diff.get("symlinks") or []:
+        problems.append(f"symlink, submodule or mode change: mode 120000 {path}")
+    for item in ws_diff.get("mode_changes") or []:
+        old_m = item.get("old_mode", "")
+        new_m = item.get("new_mode", "")
+        path = item.get("path", "")
+        problems.append(f"symlink, submodule or mode change: mode change {old_m} => {new_m} {path}")
+    return problems
+
+
+def _ws_payload_bytes(ws_dir: Path, ws_diff: dict[str, Any]) -> int:
+    total = 0
+    for rel in list(ws_diff.get("additions") or []) + list(ws_diff.get("modifications") or []):
+        total += (ws_dir / rel).stat().st_size
+    return total
+
+
+def _can_use_graphql_commit(
+    gh_bin: str,
+    slug: str | None,
+    ws_dir: Path,
+    ws_diff: dict[str, Any],
+) -> bool:
+    if Path(gh_bin).name != "agent-gh":
+        return False
+    if not slug:
+        return False
+    if ws_diff.get("binary_paths"):
+        return False
+    if len(ws_diff.get("changed_files") or []) > GRAPHQL_MAX_FILES:
+        return False
+    return _ws_payload_bytes(ws_dir, ws_diff) <= GRAPHQL_MAX_PAYLOAD_BYTES
+
+
+def _commit_ws_graphql(
+    gh_bin: str,
+    project: Path,
+    slug: str,
+    branch: str,
+    base_commit: str,
+    headline: str,
+    ws_dir: Path,
+    ws_diff: dict[str, Any],
+) -> str:
+    _run(
+        [
+            gh_bin,
+            "api",
+            "--method",
+            "POST",
+            f"repos/{slug}/git/refs",
+            "-f",
+            f"ref=refs/heads/{branch}",
+            "-f",
+            f"sha={base_commit}",
+        ],
+        cwd=project,
+    )
+
+    add_paths = sorted(set(ws_diff.get("additions") or []) | set(ws_diff.get("modifications") or []))
+    del_paths = sorted(set(ws_diff.get("deletions") or []))
+    file_changes: dict[str, Any] = {}
+    if add_paths:
+        file_changes["additions"] = [
+            {
+                "path": rel,
+                "contents": base64.b64encode((ws_dir / rel).read_bytes()).decode("ascii"),
+            }
+            for rel in add_paths
+        ]
+    if del_paths:
+        file_changes["deletions"] = [{"path": rel} for rel in del_paths]
+
+    payload = {
+        "query": _CREATE_COMMIT_MUTATION,
+        "variables": {
+            "input": {
+                "branch": {
+                    "repositoryNameWithOwner": slug,
+                    "branchName": branch,
+                },
+                "message": {"headline": headline},
+                "fileChanges": file_changes,
+                "expectedHeadOid": base_commit,
+            }
+        },
+    }
+    raw = _run(
+        [gh_bin, "api", "graphql", "--input", "-"],
+        cwd=project,
+        input_text=json.dumps(payload),
+    )
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"invalid GraphQL response: {exc}") from exc
+    if isinstance(data, dict) and data.get("errors"):
+        raise RuntimeError(f"GraphQL createCommitOnBranch error: {data['errors']}")
+    commit = ((data.get("data") or {}).get("createCommitOnBranch") or {}).get("commit") or {}
+    return str(commit.get("oid") or "")
+
+
+def _https_origin_url(project: Path, slug: str | None) -> str | None:
+    proc = subprocess.run(
+        ["git", "remote", "get-url", "origin"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    url = proc.stdout.strip()
+    if slug and url.startswith(("git@github.com:", "ssh://git@github.com/")):
+        return f"https://github.com/{slug}.git"
+    return url or None
+
+
+def _commit_ws_git_fallback(
+    git_bin: str,
+    project: Path,
+    slug: str | None,
+    branch: str,
+    base_commit: str,
+    headline: str,
+    ws_dir: Path,
+    ws_diff: dict[str, Any],
+) -> None:
+    with tempfile.TemporaryDirectory(prefix="agency-ops-ship-") as tmp_root:
+        tmp_repo = Path(tmp_root) / "repo"
+        _run(["git", "clone", "--shared", "--no-checkout", str(project), str(tmp_repo)], cwd=project)
+        origin_url = _https_origin_url(project, slug)
+        if origin_url:
+            _run(["git", "remote", "set-url", "origin", origin_url], cwd=tmp_repo)
+        _run(["git", "checkout", "-q", "-b", branch, base_commit], cwd=tmp_repo)
+
+        for rel in ws_diff.get("deletions") or []:
+            target = tmp_repo / rel
+            if target.exists() or target.is_symlink():
+                target.unlink()
+        for rel in list(ws_diff.get("additions") or []) + list(ws_diff.get("modifications") or []):
+            src = ws_dir / rel
+            dst = tmp_repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst, follow_symlinks=False)
+
+        _run(["git", "add", "-A"], cwd=tmp_repo)
+        _run(
+            [
+                "git",
+                "-c",
+                "user.name=groundhog-agent",
+                "-c",
+                "user.email=agent@groundhog.local",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                headline,
+            ],
+            cwd=tmp_repo,
+        )
+        problems = gtq.diff_problems(tmp_repo, base_commit, branch)
+        if problems:
+            raise RuntimeError("refusing to ship: " + "; ".join(problems))
+        _run([git_bin, "push", "-u", "origin", branch], cwd=tmp_repo)
+
+
 def cmd_ship(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
     ticket = _parse_ticket_number(args.ticket)
-    branch = args.branch.strip()
     default = gtq.default_branch(project)
-    _validate_branch_name(branch, default)
-
-    diff_base = args.base or f"origin/{default}"
-    problems = gtq.diff_problems(project, diff_base, branch)
-    if problems:
-        print(
-            f"refusing to ship `{branch}`: " + "; ".join(problems),
-            file=sys.stderr,
-        )
-        return 1
-
-    git_bin = _resolve_bin("agent-git", "git")
-    gh_bin = _resolve_bin("agent-gh", "gh")
-    policy = args.policy or detect_repo_policy(project)
     base_branch = args.base.removeprefix("origin/") if args.base else default
 
-    _run([git_bin, "push", "-u", "origin", branch], cwd=project)
+    ws_arg = getattr(args, "ws", None)
+    ws_dir: Path | None = None
+    commit_method = "git-fallback"
 
-    title = args.title or _fetch_issue_title(gh_bin, project, ticket)
+    if ws_arg:
+        ws_mod = _load_workspace()
+        ws_dir = ws_mod.validate_ws_path(project, Path(ws_arg))
+        ws_diff = ws_mod.diff_workspace(project, ws_dir)
+        if not ws_diff.get("changed_files"):
+            print(f"refusing to ship `{ws_dir}`: workspace has no changes", file=sys.stderr)
+            return 1
+        problems = _workspace_diff_problems(ws_diff)
+        if problems:
+            print(f"refusing to ship `{ws_dir}`: " + "; ".join(problems), file=sys.stderr)
+            return 1
+
+        git_bin = _resolve_bin("agent-git", "git")
+        gh_bin = _resolve_bin("agent-gh", "gh")
+        policy = args.policy or detect_repo_policy(project)
+        title = args.title or _fetch_issue_title(gh_bin, project, ticket)
+        branch = (
+            args.branch.strip() if args.branch else f"agent/implementer/t-{ticket}-{_slugify_branch(title)}"
+        )
+        _validate_branch_name(branch, default)
+
+        base_commit = str(ws_diff["base_commit"])
+        slug = detect_github_slug(project)
+        headline = f"{title} (#{ticket})"
+
+        if _can_use_graphql_commit(gh_bin, slug, ws_dir, ws_diff):
+            assert slug is not None
+            try:
+                _commit_ws_graphql(gh_bin, project, slug, branch, base_commit, headline, ws_dir, ws_diff)
+                commit_method = "graphql"
+            except RuntimeError:
+                _commit_ws_git_fallback(
+                    git_bin, project, slug, branch, base_commit, headline, ws_dir, ws_diff
+                )
+                commit_method = "git-fallback"
+        else:
+            _commit_ws_git_fallback(git_bin, project, slug, branch, base_commit, headline, ws_dir, ws_diff)
+            commit_method = "git-fallback"
+    else:
+        if not args.branch:
+            raise ValueError("specify either a branch name or --ws <path>")
+        branch = args.branch.strip()
+        _validate_branch_name(branch, default)
+
+        diff_base = args.base or f"origin/{default}"
+        problems = gtq.diff_problems(project, diff_base, branch)
+        if problems:
+            print(
+                f"refusing to ship `{branch}`: " + "; ".join(problems),
+                file=sys.stderr,
+            )
+            return 1
+
+        git_bin = _resolve_bin("agent-git", "git")
+        gh_bin = _resolve_bin("agent-gh", "gh")
+        policy = args.policy or detect_repo_policy(project)
+
+        _run([git_bin, "push", "-u", "origin", branch], cwd=project)
+        title = args.title or _fetch_issue_title(gh_bin, project, ticket)
+
     body_text = _build_pr_body(ticket, args.verdict or "", args.reason or "")
 
     fd, tmp_name = tempfile.mkstemp(prefix=f"agency-ops-pr-{ticket}-", suffix=".md")
@@ -900,19 +1145,23 @@ def cmd_ship(args: argparse.Namespace) -> int:
         )
         _emit_board_event(project, ticket=ticket, event="needs_human", title=title, pr_url=pr_url)
 
-    print(
-        _compact_json(
-            {
-                "ticket": ticket,
-                "branch": branch,
-                "policy": policy,
-                "pr_url": pr_url,
-                "pr_ref": pr_ref,
-                "draft": policy == "human-review",
-                "merged_queued": merged_queued,
-            }
-        )
-    )
+    ws_cleaned = False
+    if ws_dir is not None:
+        ws_cleaned = bool(_load_workspace().clean_workspace(project, ws_dir).get("cleaned"))
+
+    payload: dict[str, Any] = {
+        "ticket": ticket,
+        "branch": branch,
+        "policy": policy,
+        "pr_url": pr_url,
+        "pr_ref": pr_ref,
+        "draft": policy == "human-review",
+        "merged_queued": merged_queued,
+        "commit_method": commit_method,
+    }
+    if ws_dir is not None:
+        payload["ws_cleaned"] = ws_cleaned
+    print(_compact_json(payload))
     return 0
 
 
@@ -1544,7 +1793,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ship = sub.add_parser("ship", help="Validate diff, push branch, open PR, and update labels")
     p_ship.add_argument("ticket", help="issue number (e.g. 32 or #32)")
-    p_ship.add_argument("branch", help="ticket branch name")
+    p_ship.add_argument(
+        "branch",
+        nargs="?",
+        default=None,
+        help="ticket branch name (optional when --ws is given)",
+    )
+    p_ship.add_argument("--ws", default=None, help="CoW workspace path under <project>/.ws/")
     p_ship.add_argument("--project", default=default_project, help="repository root")
     p_ship.add_argument("--title", default=None, help="override PR title")
     p_ship.add_argument("--verdict", default="", help="reviewer verdict (e.g. PASS)")

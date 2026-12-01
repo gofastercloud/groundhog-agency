@@ -425,3 +425,147 @@ def test_tdd_test_file_outside_expected_files_is_allowed_with_note(
     assert res["passed"] is True, res["blockers"]
     assert res["blockers"] == []
     assert any("tests/test_docs_site.py" in n for n in res["notes"])
+
+
+WORKSPACE_PATH = Path(__file__).resolve().parents[1] / "harness" / ".claude" / "hooks" / "workspace.py"
+
+
+def _load_workspace() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("workspace_for_precheck_test", WORKSPACE_PATH)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["workspace_for_precheck_test"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_ws_pass_path_runs_verify_in_workspace_without_worktree(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    precheck = _load()
+    ws_mod = _load_workspace()
+    monkeypatch.setattr(precheck.shutil, "which", lambda _name: None)
+
+    created = ws_mod.create_workspace(repo, 120)
+    ws_dir = Path(created["ws_dir"])
+    (ws_dir / "app.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n\n# " + ("x" * 300) + "\n"
+    )
+
+    seen_cwds: list[Path] = []
+    real_run = precheck.subprocess.run
+
+    def spy_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if (isinstance(cmd, list) and cmd[:2] == ["sh", "-c"]) or (cmd and cmd[0] == "python3"):
+            seen_cwds.append(Path(str(kwargs.get("cwd"))))
+        return real_run(cmd, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(precheck.subprocess, "run", spy_run)
+
+    ticket_body = "## Expected files\n- `app.py`\n"
+    rc = precheck.main(
+        [
+            "--project",
+            str(repo),
+            "--ticket",
+            "120",
+            "--ws",
+            str(ws_dir),
+            "--verify",
+            "python3 -c 'import pathlib; assert pathlib.Path(\"app.py\").is_file()'",
+            "--max-diff-chars",
+            "120",
+        ],
+        ticket_body=ticket_body,
+    )
+    assert rc == 0
+    raw = capsys.readouterr().out.strip()
+    assert "\n" not in raw
+    data = json.loads(raw)
+    assert data["passed"] is True
+    assert data["verify_ok"] is True
+    assert data["blockers"] == []
+    assert data["ws"] == str(ws_dir)
+    assert "app.py" in data["diff_stat"]
+    assert len(data["diff"]) < 250
+    assert "truncated" in data["diff"]
+    assert seen_cwds == [ws_dir]
+    assert not (repo / ".worktrees").exists()
+
+
+def test_ws_protected_path_symlink_and_mode_failures(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    precheck = _load()
+    ws_mod = _load_workspace()
+    monkeypatch.setattr(precheck.shutil, "which", lambda _name: None)
+
+    # Protected path
+    ws1 = Path(ws_mod.create_workspace(repo, 121)["ws_dir"])
+    (ws1 / ".github" / "workflows").mkdir(parents=True)
+    (ws1 / ".github" / "workflows" / "ci.yml").write_text("on: push\n")
+    res1 = precheck.run_precheck(
+        121, ws=ws1, project=repo, verify="true", expected_files=[".github/workflows/ci.yml"]
+    )
+    assert res1["passed"] is False
+    assert any(".github/workflows/ci.yml" in b for b in res1["blockers"])
+    assert res1["diff"] == ""
+
+    # Symlink
+    ws2 = Path(ws_mod.create_workspace(repo, 122)["ws_dir"])
+    (ws2 / "badlink").symlink_to("/etc/passwd")
+    res2 = precheck.run_precheck(122, ws=ws2, project=repo, verify="true", expected_files=["badlink"])
+    assert res2["passed"] is False
+    assert any("120000" in b or "symlink" in b for b in res2["blockers"])
+
+    # Mode change
+    ws3 = Path(ws_mod.create_workspace(repo, 123)["ws_dir"])
+    os.chmod(ws3 / "app.py", 0o755)
+    res3 = precheck.run_precheck(123, ws=ws3, project=repo, verify="true", expected_files=["app.py"])
+    assert res3["passed"] is False
+    assert any("mode change" in b for b in res3["blockers"])
+
+
+def test_ws_expected_files_drift_and_tdd_test_allowance(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    precheck = _load()
+    ws_mod = _load_workspace()
+    monkeypatch.setattr(precheck.shutil, "which", lambda _name: None)
+
+    ws_dir = Path(ws_mod.create_workspace(repo, 124)["ws_dir"])
+    (ws_dir / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 0\n")
+    (ws_dir / "tests" / "test_extra.py").write_text("def test_ok() -> None:\n    assert True\n")
+
+    body = "## Expected files\n- `app.py`\n"
+    res_ok = precheck.run_precheck(124, ws=ws_dir, project=repo, verify="true", ticket_body=body)
+    assert res_ok["passed"] is True, res_ok["blockers"]
+    assert any("tests/test_extra.py" in n for n in res_ok["notes"])
+
+    (ws_dir / "extra.py").write_text("y = 1\n")
+    res_drift = precheck.run_precheck(124, ws=ws_dir, project=repo, verify="true", ticket_body=body)
+    assert res_drift["passed"] is False
+    assert any("outside expected files: extra.py" in b for b in res_drift["blockers"])
+
+
+def test_ws_ast_test_regression_detection(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    precheck = _load()
+    ws_mod = _load_workspace()
+    monkeypatch.setattr(precheck.shutil, "which", lambda _name: None)
+
+    ws_dir = Path(ws_mod.create_workspace(repo, 125)["ws_dir"])
+    (ws_dir / "tests" / "test_app.py").write_text(
+        "import pytest\nfrom app import add\n\n@pytest.mark.skip(reason='no')\n"
+        "def test_add() -> None:\n    assert add(1, 2) == 3\n"
+    )
+    res = precheck.run_precheck(125, ws=ws_dir, project=repo, verify="true")
+    assert res["passed"] is False
+    assert any("skip" in b for b in res["blockers"])
+    assert any("test_zero" in b for b in res["blockers"])
+
+
+def test_cli_branch_and_ws_are_mutually_exclusive(repo: Path) -> None:
+    precheck = _load()
+    with pytest.raises(SystemExit) as exc_none:
+        precheck.main(["--project", str(repo), "--ticket", "126"])
+    assert exc_none.value.code != 0
+
+    with pytest.raises(SystemExit) as exc_both:
+        precheck.main(["--project", str(repo), "--ticket", "126", "--branch", "main", "--ws", ".ws/t-126"])
+    assert exc_both.value.code != 0
