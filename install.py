@@ -42,6 +42,9 @@ _MANAGED_BLOCK_RE = re.compile(
 OWNER_RE = re.compile(r"@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:/[A-Za-z0-9._-]+)?")
 ALL_VENDORS = ("claude", "antigravity", "codex")
 DEFAULT_AGY_PLUGINS_DIR = "~/.gemini/plugins-stash"
+DEFAULT_ANTIGRAVITY_WORKTREES_DIR = Path.home() / ".gemini" / "antigravity" / "worktrees"
+_AGENCY_BRANCH_PREFIXES: tuple[str, ...] = ("agent/", "workflow-self-", "subagent-")
+_PROTECTED_BRANCHES: frozenset[str] = frozenset({"main", "master"})
 _GITHUB_REMOTE_PATTERNS = (
     re.compile(r"^git@github\.com:([^/]+/[^/]+?)(?:\.git)?$"),
     re.compile(r"^https?://(?:[^@]+@)?github\.com/([^/]+/[^/]+?)(?:\.git)?/?$"),
@@ -174,6 +177,18 @@ class Result:
     skipped: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     unmerged: bool = False
+
+
+@dataclass
+class MigrationResult:
+    default_branch: str = ""
+    worktrees_removed: list[str] = field(default_factory=list)
+    worktrees_pruned: bool = False
+    branches_deleted: list[str] = field(default_factory=list)
+    branches_preserved: list[str] = field(default_factory=list)
+    exclude_added: list[str] = field(default_factory=list)
+    repo_registered: bool = False
+    notes: list[str] = field(default_factory=list)
 
 
 class UnsafePath(Exception):
@@ -1060,6 +1075,408 @@ def check_drift(target: Path, vendors: tuple[str, ...] = ALL_VENDORS) -> list[st
     return drifts
 
 
+def _git_cmd(
+    target: Path,
+    args: Sequence[str],
+    *,
+    git_bin: str = "git",
+    timeout: int = 15,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [git_bin, *args],
+        cwd=target,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+        env=env,
+    )
+
+
+def _parse_worktree_porcelain(output: str) -> list[dict[str, str]]:
+    entries: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if current:
+                entries.append(current)
+                current = {}
+            continue
+        key, _, value = line.partition(" ")
+        current[key] = value.strip()
+    if current:
+        entries.append(current)
+    return entries
+
+
+def _is_under_root(path: Path, root: Path) -> bool:
+    resolved_root = root.resolve()
+    resolved_path = path.resolve()
+    return resolved_path != resolved_root and resolved_path.is_relative_to(resolved_root)
+
+
+def _gitdir_belongs_to_repo(wt_dir: Path, git_worktrees_dir: Path) -> bool:
+    git_file = wt_dir / ".git"
+    if not git_file.is_file() or git_file.is_symlink():
+        return False
+    try:
+        first_line = git_file.read_text(encoding="utf-8").splitlines()[0].strip()
+    except (OSError, IndexError, UnicodeDecodeError):
+        return False
+    if not first_line.startswith("gitdir:"):
+        return False
+    raw_gitdir = first_line.split(":", 1)[1].strip()
+    if not raw_gitdir:
+        return False
+    gitdir_path = Path(raw_gitdir)
+    if not gitdir_path.is_absolute():
+        gitdir_path = wt_dir / gitdir_path
+    return _is_under_root(gitdir_path, git_worktrees_dir)
+
+
+def _discover_legacy_worktrees(
+    target: Path,
+    agy_root: Path,
+    *,
+    git_bin: str = "git",
+) -> tuple[list[tuple[Path, bool]], set[str]]:
+    resolved_target = target.resolve()
+    local_roots = (resolved_target / ".worktrees", resolved_target / ".agency" / "wt")
+    legacy_roots = (*local_roots, agy_root.expanduser().resolve())
+    git_worktrees_dir = (resolved_target / ".git" / "worktrees").resolve()
+
+    stale: list[tuple[Path, bool]] = []
+    seen: set[Path] = set()
+    kept_branches: set[str] = set()
+
+    wt_proc = _git_cmd(resolved_target, ["worktree", "list", "--porcelain"], git_bin=git_bin)
+    if wt_proc.returncode == 0:
+        entries = _parse_worktree_porcelain(wt_proc.stdout)
+        for idx, entry in enumerate(entries):
+            raw_wt = entry.get("worktree", "")
+            if not raw_wt:
+                continue
+            wt_path = Path(raw_wt).resolve()
+            if idx == 0 or wt_path == resolved_target:
+                continue
+            if any(_is_under_root(wt_path, root) for root in legacy_roots):
+                if wt_path not in seen:
+                    seen.add(wt_path)
+                    stale.append((wt_path, True))
+            else:
+                branch_ref = entry.get("branch", "")
+                if branch_ref.startswith("refs/heads/"):
+                    kept_branches.add(branch_ref.removeprefix("refs/heads/"))
+
+    # Also detect orphaned directories under repo-local legacy worktree roots.
+    for root in local_roots:
+        if not root.is_dir() or root.is_symlink():
+            continue
+        for child in sorted(root.iterdir()):
+            if child.is_symlink() or not child.is_dir():
+                continue
+            resolved_child = child.resolve()
+            if resolved_child not in seen:
+                seen.add(resolved_child)
+                stale.append((resolved_child, False))
+
+    # Also detect orphaned Antigravity worktree directories whose .git points to this repo.
+    resolved_agy = agy_root.expanduser()
+    if resolved_agy.is_dir() and not resolved_agy.is_symlink():
+        for level1 in sorted(resolved_agy.iterdir()):
+            if level1.is_symlink() or not level1.is_dir():
+                continue
+            if _gitdir_belongs_to_repo(level1, git_worktrees_dir):
+                resolved_l1 = level1.resolve()
+                if resolved_l1 not in seen:
+                    seen.add(resolved_l1)
+                    stale.append((resolved_l1, False))
+                continue
+            for level2 in sorted(level1.iterdir()):
+                if level2.is_symlink() or not level2.is_dir():
+                    continue
+                if _gitdir_belongs_to_repo(level2, git_worktrees_dir):
+                    resolved_l2 = level2.resolve()
+                    if resolved_l2 not in seen:
+                        seen.add(resolved_l2)
+                        stale.append((resolved_l2, False))
+
+    return stale, kept_branches
+
+
+def _detect_migration_default_branch(
+    target: Path,
+    local_branches: Sequence[str],
+    *,
+    git_bin: str = "git",
+) -> str:
+    proc = _git_cmd(target, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], git_bin=git_bin)
+    if proc.returncode == 0:
+        ref = proc.stdout.strip().removeprefix("origin/")
+        if ref and ref in local_branches:
+            return ref
+    for candidate in ("main", "master"):
+        if candidate in local_branches:
+            return candidate
+    return detect_default_branch(target, git_bin=git_bin)
+
+
+def _list_local_branches(target: Path, *, git_bin: str = "git") -> dict[str, tuple[str, str]]:
+    """Return ``{branch: (head_oid, upstream_track)}`` for all local branches."""
+    git_env = os.environ.copy()
+    git_env.pop("LC_ALL", None)
+    git_env["LC_MESSAGES"] = "C"
+    proc = _git_cmd(
+        target,
+        ["for-each-ref", "--format=%(refname:short)%09%(objectname)%09%(upstream:track)", "refs/heads"],
+        git_bin=git_bin,
+        env=git_env,
+    )
+    if proc.returncode != 0:
+        return {}
+    branches: dict[str, tuple[str, str]] = {}
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.rstrip("\r\n")
+        if not line.strip():
+            continue
+        parts = line.split("\t", 2)
+        branch = parts[0].strip()
+        if not branch:
+            continue
+        oid = parts[1].strip() if len(parts) > 1 else ""
+        track = parts[2].strip() if len(parts) > 2 else ""
+        branches[branch] = (oid, track)
+    return branches
+
+
+def _is_track_gone(track: str) -> bool:
+    return track == "[gone]" or track.endswith(": gone]")
+
+
+def _merged_pr_heads(target: Path, repo_slug: str) -> dict[str, set[str]]:
+    """Return ``{headRefName: {headRefOid, ...}}`` for merged PRs via agent-gh/gh."""
+    gh_bin = shutil.which("agent-gh") or shutil.which("gh")
+    if gh_bin is None:
+        return {}
+    try:
+        proc = subprocess.run(
+            [
+                gh_bin,
+                "pr",
+                "list",
+                "--repo",
+                repo_slug,
+                "--state",
+                "merged",
+                "--limit",
+                "200",
+                "--json",
+                "headRefName,headRefOid",
+            ],
+            cwd=target,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if proc.returncode != 0:
+        return {}
+    try:
+        parsed = json.loads(proc.stdout)
+    except ValueError:
+        return {}
+    if not isinstance(parsed, list):
+        return {}
+    heads: dict[str, set[str]] = {}
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("headRefName") or "").strip()
+        if not name:
+            continue
+        oid = str(item.get("headRefOid") or "").strip()
+        heads.setdefault(name, set()).add(oid)
+    return heads
+
+
+def _is_merged_via_pr(branch: str, oid: str, merged_prs: dict[str, set[str]]) -> bool:
+    pr_oids = merged_prs.get(branch)
+    if not pr_oids:
+        return False
+    return "" in pr_oids or (bool(oid) and oid in pr_oids)
+
+
+def _prune_agency_branches(
+    target: Path,
+    branch_info: dict[str, tuple[str, str]],
+    default_branch: str,
+    protected: set[str],
+    *,
+    dry: bool,
+    offline: bool,
+    repo_slug: str | None,
+    git_bin: str,
+    res: MigrationResult,
+) -> None:
+    has_default = default_branch in branch_info
+    if not has_default:
+        res.notes.append(
+            f"Default branch {default_branch!r} not found locally; preserving all agency branches."
+        )
+
+    candidates: list[str] = []
+    for branch in sorted(branch_info):
+        if branch in protected or not branch.startswith(_AGENCY_BRANCH_PREFIXES):
+            continue
+        if not has_default:
+            res.branches_preserved.append(branch)
+            continue
+        candidates.append(branch)
+
+    merged_branches: set[str] = set()
+    unresolved: list[tuple[str, str]] = []
+    for branch in candidates:
+        oid, track = branch_info[branch]
+        if _is_track_gone(track):
+            merged_branches.add(branch)
+            continue
+        merged_proc = _git_cmd(
+            target,
+            ["merge-base", "--is-ancestor", f"refs/heads/{branch}", f"refs/heads/{default_branch}"],
+            git_bin=git_bin,
+        )
+        if merged_proc.returncode == 0:
+            merged_branches.add(branch)
+        else:
+            unresolved.append((branch, oid))
+
+    if unresolved and not offline and repo_slug:
+        merged_prs = _merged_pr_heads(target, repo_slug)
+        for branch, oid in unresolved:
+            if _is_merged_via_pr(branch, oid, merged_prs):
+                merged_branches.add(branch)
+
+    for branch in candidates:
+        if branch not in merged_branches:
+            res.branches_preserved.append(branch)
+            continue
+        if not dry:
+            del_proc = _git_cmd(target, ["branch", "-D", branch], git_bin=git_bin)
+            if del_proc.returncode != 0:
+                detail = (del_proc.stderr or del_proc.stdout).strip()
+                res.notes.append(f"Failed to delete branch {branch}: {detail}")
+                res.branches_preserved.append(branch)
+                continue
+        res.branches_deleted.append(branch)
+
+
+def migrate_workspaces(
+    target: Path,
+    *,
+    dry: bool = False,
+    offline: bool = False,
+    antigravity_worktrees_root: Path | None = None,
+    agency_dir: Path | None = None,
+    repo_slug: str | None = None,
+    repo_policy: str = "unknown",
+    git_bin: str = "git",
+) -> MigrationResult:
+    """Safely migrate a repository from legacy worktrees to `.ws/` CoW workspaces."""
+    resolved_target = target.resolve()
+    if not (resolved_target / ".git").exists():
+        raise SystemExit(f"{resolved_target} is not a git repository")
+
+    agy_root = (
+        antigravity_worktrees_root
+        if antigravity_worktrees_root is not None
+        else DEFAULT_ANTIGRAVITY_WORKTREES_DIR
+    )
+    res = MigrationResult()
+
+    stale_worktrees, kept_branches = _discover_legacy_worktrees(resolved_target, agy_root, git_bin=git_bin)
+    for wt_path, is_registered in stale_worktrees:
+        if not dry:
+            if is_registered and wt_path.exists():
+                rm_proc = _git_cmd(
+                    resolved_target,
+                    ["worktree", "remove", "--force", str(wt_path)],
+                    git_bin=git_bin,
+                )
+                if rm_proc.returncode != 0 and wt_path.is_dir() and not wt_path.is_symlink():
+                    shutil.rmtree(wt_path)
+            elif not is_registered and wt_path.is_dir() and not wt_path.is_symlink():
+                shutil.rmtree(wt_path)
+        res.worktrees_removed.append(str(wt_path))
+
+    if not dry:
+        prune_proc = _git_cmd(resolved_target, ["worktree", "prune"], git_bin=git_bin)
+        if prune_proc.returncode == 0:
+            res.worktrees_pruned = True
+        else:
+            detail = (prune_proc.stderr or prune_proc.stdout).strip()
+            res.notes.append(f"git worktree prune failed: {detail}")
+    else:
+        res.worktrees_pruned = bool(res.worktrees_removed)
+
+    branch_info = _list_local_branches(resolved_target, git_bin=git_bin)
+    local_branches = sorted(branch_info)
+    default_branch = _detect_migration_default_branch(resolved_target, local_branches, git_bin=git_bin)
+    res.default_branch = default_branch
+
+    head_proc = _git_cmd(resolved_target, ["symbolic-ref", "--short", "HEAD"], git_bin=git_bin)
+    current_branch = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+
+    protected = {*_PROTECTED_BRANCHES, default_branch, *kept_branches}
+    if current_branch:
+        protected.add(current_branch)
+
+    effective_slug = (
+        repo_slug if repo_slug is not None else (None if offline else detect_github_repo(resolved_target))
+    )
+    _prune_agency_branches(
+        resolved_target,
+        branch_info,
+        default_branch,
+        protected,
+        dry=dry,
+        offline=offline,
+        repo_slug=effective_slug,
+        git_bin=git_bin,
+        res=res,
+    )
+
+    git_dir = resolved_target / ".git"
+    if git_dir.is_dir():
+        exclude = git_dir / "info" / "exclude"
+        _check_dest(resolved_target, exclude)
+        res.exclude_added = _ensure_ignore_entries(exclude, (".ws/",), dry=dry)
+
+    board = _load_board()
+    if board is not None:
+        try:
+            existing_repos = board.load_repos(agency_dir=agency_dir)
+            already_registered = any(
+                str(item.get("path") or "") == str(resolved_target) for item in existing_repos
+            )
+            if not already_registered:
+                if not dry:
+                    board.register_repo(
+                        resolved_target,
+                        slug=repo_slug,
+                        policy=repo_policy,
+                        agency_dir=agency_dir,
+                    )
+                res.repo_registered = True
+        except Exception as exc:
+            res.notes.append(f"Board registry skipped: {exc}")
+
+    return res
+
+
 NEXT_STEPS = """\
 Next steps (run these yourself; the installer makes no network calls):
   agent-gh label create agent-authored  --color 0E8A16 --description "Authored by an autonomous agent" --force
@@ -1085,6 +1502,11 @@ def main(argv: list[str] | None = None) -> int:
         "--check",
         action="store_true",
         help="read-only drift check for selected --vendors (exits 1 if drift found, 0 if clean)",
+    )
+    p.add_argument(
+        "--migrate-workspaces",
+        action="store_true",
+        help="migrate a repository from legacy worktrees to .ws/ CoW workspaces (supports --dry-run)",
     )
     p.add_argument("--owner", help="GitHub @user or @org/team (auto-detected from origin if omitted)")
     p.add_argument(
@@ -1156,6 +1578,49 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"drift: {item}")
             return 1
         print(f"ok: no drift ({', '.join(vendors)})")
+        return 0
+    if a.migrate_workspaces:
+        slug = None if a.offline else detect_github_repo(target)
+        cfg = {} if a.offline else load_agent_git_config()
+        policy = detect_repo_policy(slug, cfg, a.human_review)
+        try:
+            mres = migrate_workspaces(
+                target,
+                dry=a.dry_run,
+                offline=a.offline,
+                repo_slug=slug,
+                repo_policy=policy,
+            )
+        except UnsafePath as exc:
+            print(f"refusing to migrate: {exc}", file=sys.stderr)
+            return 1
+        wt_lbl = "would remove worktree" if a.dry_run else "removed worktree"
+        for wt in mres.worktrees_removed:
+            print(f"{wt_lbl}: {wt}")
+        if mres.worktrees_pruned:
+            print("would prune worktrees" if a.dry_run else "pruned worktrees")
+        br_lbl = "would delete branch" if a.dry_run else "deleted branch"
+        for br in mres.branches_deleted:
+            print(f"{br_lbl}: {br}")
+        for br in mres.branches_preserved:
+            print(f"preserved unmerged branch: {br}")
+        if mres.exclude_added:
+            ex_lbl = "would update .git/info/exclude" if a.dry_run else "updated .git/info/exclude"
+            print(f"{ex_lbl}: {', '.join(mres.exclude_added)}")
+        if mres.repo_registered:
+            reg_lbl = "would register repo" if a.dry_run else "registered repo"
+            print(f"{reg_lbl}: {target}")
+        for note in mres.notes:
+            print(f"NOTE: {note}")
+        if not (
+            mres.worktrees_removed
+            or mres.branches_deleted
+            or mres.branches_preserved
+            or mres.exclude_added
+            or mres.repo_registered
+            or mres.notes
+        ):
+            print("ok: workspace migration already clean")
         return 0
     agy_plugins = parse_agy_plugins(a.agy_plugins) if a.agy_plugins is not None else None
     slug = None if a.offline else detect_github_repo(target)
