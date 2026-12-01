@@ -8,3 +8,4 @@ __pycache__/
 .claude/settings.json
 Running an agent agency on Claude research brief and plan.md
 
+.worktrees/
