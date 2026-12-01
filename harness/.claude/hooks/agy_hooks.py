@@ -5,7 +5,7 @@ Implements Antigravity's camelCase stdin/stdout JSON contract for:
   pretool-command  PreToolUse on run_command: safety guards + trim.py overwrite wrapping
   pretool-read     PreToolUse on read_file: deny unbounded reads >250 lines with repomap outline
   posttool         PostToolUse on edit_file|write_file: fast ruff check --fix + ruff format
-  preinvocation    PreInvocation: per-ticket turn circuit breaker (warn + clean stop)
+  preinvocation    PreInvocation: turn circuit breaker + context, cold-resume, and model-switch guards
   pretool          Generic PreToolUse dispatcher routing by toolCall.name
 
 Stdlib only (Python 3.9+). Works under ``python3 -I`` isolated mode.
@@ -22,6 +22,7 @@ if sys.version_info < (3, 9):  # noqa: UP036 (hooks may run on any python3 on PA
 import argparse
 import importlib.util
 import json
+import math
 import os
 import re
 import shlex
@@ -29,6 +30,7 @@ import shutil
 import subprocess
 import time
 from contextlib import suppress
+from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
 
@@ -37,6 +39,14 @@ HERE = Path(__file__).resolve().parent
 READ_LINE_LIMIT = 250
 DEFAULT_TURN_WARN = 25
 DEFAULT_TURN_STOP = 40
+DEFAULT_CTX_WARN_TOKENS = 120_000
+DEFAULT_CTX_HALT_TOKENS = 180_000
+DEFAULT_IDLE_RESET_SECS = 300
+DEFAULT_IDLE_CTX_TOKENS = 80_000
+DEFAULT_MODEL_SWITCH_CTX_TOKENS = 50_000
+DEFAULT_MODEL_SWITCH_MODE = "terminate"
+_TRANSCRIPT_TAIL_BYTES = 2_000_000
+_MAX_GUARD_MARKERS = 32
 _MAX_OUTLINE_LINES = 40
 _MAX_OUTLINE_CHARS = 1500
 _MAX_RUFF_CHARS = 1500
@@ -425,6 +435,282 @@ def _ticket_key(data: dict[str, object], project: Path) -> tuple[str, str]:
     return "default", "session"
 
 
+def _nonneg_int(val: object) -> int:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return max(0, val)
+    return 0
+
+
+def _parse_created_at(val: object) -> float:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        fval = float(val)
+        return fval if math.isfinite(fval) and fval > 0 else 0.0
+    if not isinstance(val, str) or not val.strip():
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    ts = dt.timestamp()
+    return ts if math.isfinite(ts) and ts > 0 else 0.0
+
+
+def read_latest_planner_response(
+    transcript_path: object, *, max_bytes: int = _TRANSCRIPT_TAIL_BYTES
+) -> dict[str, object]:
+    """Tail-read ``transcriptPath`` and return the latest ``PLANNER_RESPONSE`` summary.
+
+    Fails open (returns ``{}``) when ``transcriptPath`` is absent, empty, or malformed.
+    """
+    if isinstance(transcript_path, Path):
+        path = transcript_path
+    elif isinstance(transcript_path, str) and transcript_path.strip():
+        path = Path(os.path.expanduser(transcript_path.strip()))
+    else:
+        return {}
+
+    try:
+        if not path.is_file():
+            return {}
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            if size <= 0:
+                return {}
+            start = max(0, size - max(1, max_bytes))
+            fh.seek(start)
+            raw = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return {}
+
+    lines = raw.splitlines()
+    if start > 0:
+        lines = lines[1:]
+
+    for line in reversed(lines):
+        if "PLANNER_RESPONSE" not in line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict) or rec.get("type") != "PLANNER_RESPONSE":
+            continue
+        inp = _nonneg_int(rec.get("input_tokens"))
+        read = _nonneg_int(rec.get("cache_read_tokens"))
+        raw_created = rec.get("created_at")
+        created_at = raw_created.strip() if isinstance(raw_created, str) else ""
+        raw_step = rec.get("step_index")
+        if not isinstance(raw_step, int) or isinstance(raw_step, bool):
+            raw_step = rec.get("stepIdx")
+        step_index = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
+        raw_model = rec.get("model")
+        model = raw_model.strip() if isinstance(raw_model, str) else ""
+        return {
+            "tokens": inp + read,
+            "input_tokens": inp,
+            "cache_read_tokens": read,
+            "created_at": created_at,
+            "created_ts": _parse_created_at(raw_created),
+            "model": model,
+            "step_index": step_index,
+        }
+    return {}
+
+
+def _safe_agency_dir(project: Path) -> Path | None:
+    try:
+        return gtq.agency_dir(project)
+    except OSError:
+        return None
+
+
+def _conversation_key(data: dict[str, object]) -> str:
+    for key in ("conversationId", "sessionId", "session_id"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            safe = re.sub(r"[^A-Za-z0-9_-]", "", val.strip())[:64]
+            if safe:
+                return safe
+    return "default"
+
+
+def _load_guard_state(state_path: Path) -> dict[str, object]:
+    try:
+        loaded = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _save_guard_state(agency: Path | None, filename: str, state: dict[str, object]) -> bool:
+    if agency is None:
+        return False
+    try:
+        gtq._write_atomic(agency, filename, json.dumps(state, separators=(",", ":")))
+    except OSError:
+        return False
+    return True
+
+
+def _string_list(val: object) -> list[str]:
+    if not isinstance(val, list):
+        return []
+    return [item for item in val if isinstance(item, str)]
+
+
+def _terminate_response(msg: str) -> dict[str, object]:
+    return {
+        "injectSteps": [{"errorMessage": {"userMessage": msg}}],
+        "terminationBehavior": "terminate",
+    }
+
+
+def _system_warning_response(messages: list[str]) -> dict[str, object]:
+    return {
+        "injectSteps": [{"systemMessage": {"systemMessage": msg}} for msg in messages],
+        "terminationBehavior": "",
+    }
+
+
+def _claim_marker(
+    agency: Path | None, state_file: str, state: dict[str, object], bucket: str, marker: str
+) -> tuple[bool, bool]:
+    """Record ``marker`` in ``state[bucket]`` if unseen; return ``(is_new, saved)``."""
+    markers = _string_list(state.get(bucket))
+    if marker in markers:
+        return False, False
+    state[bucket] = [*markers, marker][-_MAX_GUARD_MARKERS:]
+    return True, _save_guard_state(agency, state_file, state)
+
+
+def _step_marker_key(latest: dict[str, object]) -> str:
+    step_val = latest.get("step_index")
+    if isinstance(step_val, int) and not isinstance(step_val, bool):
+        return str(step_val)
+    if latest.get("created_at"):
+        return f"ts:{latest['created_at']}"
+    return "unknown"
+
+
+def _check_cold_resume(
+    latest: dict[str, object],
+    tokens: int,
+    step_key: str,
+    agency: Path | None,
+    state_file: str,
+    state: dict[str, object],
+) -> dict[str, object] | None:
+    idle_secs = max(0, _env_int("AGENCY_IDLE_RESET_SECS", DEFAULT_IDLE_RESET_SECS))
+    idle_ctx = max(1, _env_int("AGENCY_IDLE_CTX_TOKENS", DEFAULT_IDLE_CTX_TOKENS))
+    created_ts_raw = latest.get("created_ts")
+    created_ts = float(created_ts_raw) if isinstance(created_ts_raw, (int, float)) else 0.0
+    if created_ts <= 0 or tokens <= idle_ctx:
+        return None
+    elapsed = time.time() - created_ts
+    if elapsed <= idle_secs:
+        return None
+    is_new, saved = _claim_marker(agency, state_file, state, "cold_resume_steps", step_key)
+    if not (is_new and saved):
+        return None
+    return _terminate_response(
+        f"groundhog-agency: idle {int(elapsed)}s (>{idle_secs}s) with {tokens:,} cached tokens; "
+        "prompt cache likely expired. Start a fresh session from STATUS.md to avoid a "
+        "cold-cache rebuild, or retry immediately to continue."
+    )
+
+
+def _check_model_switch(
+    data: dict[str, object],
+    latest: dict[str, object],
+    tokens: int,
+    step_key: str,
+    agency: Path | None,
+    state_file: str,
+    state: dict[str, object],
+) -> tuple[dict[str, object] | None, str | None]:
+    switch_ctx = max(1, _env_int("AGENCY_MODEL_SWITCH_CTX_TOKENS", DEFAULT_MODEL_SWITCH_CTX_TOKENS))
+    switch_mode = os.environ.get("AGENCY_MODEL_SWITCH_MODE", DEFAULT_MODEL_SWITCH_MODE).strip().lower()
+    raw_model = data.get("modelName")
+    model_name = raw_model.strip() if isinstance(raw_model, str) else ""
+    prev_raw = latest.get("model")
+    prev_model = prev_raw.strip() if isinstance(prev_raw, str) else ""
+    if (
+        not model_name
+        or model_name.lower() == "auto"
+        or not prev_model
+        or model_name == prev_model
+        or tokens <= switch_ctx
+    ):
+        return None, None
+    switch_marker = f"{step_key}:{model_name}"
+    is_new, saved = _claim_marker(agency, state_file, state, "model_switch_markers", switch_marker)
+    if not is_new:
+        return None, None
+    if switch_mode == "warn":
+        if agency is None or saved:
+            return None, (
+                f"groundhog-agency: mid-session model switch ({prev_model} -> {model_name}) "
+                f"at {tokens:,} tokens invalidates prompt cache. "
+                "Use pinned models per session/subagent."
+            )
+        return None, None
+    if saved:
+        return (
+            _terminate_response(
+                f"groundhog-agency: mid-session model switch ({prev_model} -> {model_name}) "
+                f"at {tokens:,} tokens invalidates prompt cache. Use pinned models per "
+                "session/subagent, or retry immediately to continue."
+            ),
+            None,
+        )
+    return None, None
+
+
+def _evaluate_transcript_guards(data: dict[str, object], project: Path) -> dict[str, object] | None:
+    """Enforce context-ceiling, cold-resume, and model-switch guards from ``transcriptPath``."""
+    latest = read_latest_planner_response(data.get("transcriptPath"))
+    if not latest:
+        return None
+
+    tokens = _nonneg_int(latest.get("tokens"))
+    ctx_warn = max(1, _env_int("AGENCY_CTX_WARN_TOKENS", DEFAULT_CTX_WARN_TOKENS))
+    ctx_halt = max(1, _env_int("AGENCY_CTX_HALT_TOKENS", DEFAULT_CTX_HALT_TOKENS))
+    if tokens >= ctx_halt:
+        return _terminate_response(
+            f"groundhog-agency: context ceiling reached ({tokens:,} tokens >= {ctx_halt:,}). "
+            "Run /handoff and start a fresh session from STATUS.md."
+        )
+
+    agency = _safe_agency_dir(project)
+    state_file = f"agy-guards-{_conversation_key(data)}.json"
+    state = _load_guard_state(agency / state_file) if agency is not None else {}
+    step_key = _step_marker_key(latest)
+
+    cold_halt = _check_cold_resume(latest, tokens, step_key, agency, state_file, state)
+    if cold_halt is not None:
+        return cold_halt
+
+    warnings: list[str] = []
+    switch_halt, switch_warn = _check_model_switch(data, latest, tokens, step_key, agency, state_file, state)
+    if switch_halt is not None:
+        return switch_halt
+    if switch_warn:
+        warnings.append(switch_warn)
+
+    if tokens >= ctx_warn and not bool(state.get("ctx_warned")):
+        state["ctx_warned"] = True
+        if agency is None or _save_guard_state(agency, state_file, state):
+            warnings.append(
+                f"groundhog-agency: context is {tokens:,} tokens (>= {ctx_warn:,}). "
+                "Wrap up the current step and run /handoff before hitting the ceiling."
+            )
+
+    return _system_warning_response(warnings) if warnings else None
+
+
 def _read_turn_count(state_path: Path) -> int:
     try:
         loaded = json.loads(state_path.read_text(encoding="utf-8"))
@@ -438,14 +724,14 @@ def _read_turn_count(state_path: Path) -> int:
 
 
 def handle_preinvocation(data: dict[str, object]) -> dict[str, object]:
-    """Handle Antigravity PreInvocation per-ticket turn circuit breaker."""
+    """Handle Antigravity PreInvocation guards and per-ticket turn circuit breaker."""
     project = _resolve_project(data)
     warn_threshold = max(1, _env_int("AGY_TURN_WARN", DEFAULT_TURN_WARN))
     stop_threshold = max(1, _env_int("AGY_TURN_STOP", DEFAULT_TURN_STOP))
 
     state_key, label = _ticket_key(data, project)
     filename = f"agy-turns-{state_key}.json"
-    agency = gtq.agency_dir(project)
+    agency = _safe_agency_dir(project)
     prev_turns = _read_turn_count(agency / filename) if agency is not None else 0
 
     turns = prev_turns + 1
@@ -469,6 +755,18 @@ def handle_preinvocation(data: dict[str, object]) -> dict[str, object]:
                 f"for {label}; stop and report progress or blockers to the maintainer."
             ),
         }
+
+    guard_res = _evaluate_transcript_guards(data, project)
+    if guard_res is not None:
+        if guard_res.get("terminationBehavior") != "terminate" and turns >= warn_threshold:
+            turn_msg = (
+                f"groundhog-agency: turn {turns}/{stop_threshold} for {label} — "
+                "wrap up verification and commit, or report blockers."
+            )
+            steps = guard_res.get("injectSteps")
+            if isinstance(steps, list):
+                steps.append({"systemMessage": {"systemMessage": turn_msg}})
+        return guard_res
 
     if turns >= warn_threshold:
         msg = (
