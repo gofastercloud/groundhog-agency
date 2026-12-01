@@ -6,6 +6,8 @@ Replaces repetitive orchestrator tool turns with single-shot subcommands:
   pick   Filter CODEOWNERS-authored ready tickets, resolve blockers, order, check disjoint files
   claim  Swap `ready-for-agent` for `in-progress` via `agent-gh` (with `gh` fallback)
   ship   Validate diff via `gtq.diff_problems`, check repo policy, push, open PR, queue merge/labels
+  watch  Check open agent-authored or specific PRs without `git pull` and label failed tickets
+  digest Combine `gtq.py` verdict metrics with open issue counts and open agent-authored PR summary
 
 Stdlib only (Python 3.9+). Outputs compact JSON on stdout.
 """
@@ -23,7 +25,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections import Counter
+import time
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -45,6 +48,9 @@ TICKET_BRANCH_RE = re.compile(r"\bt-(\d+)\b")
 
 FAILED_CONCLUSIONS = frozenset({"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"})
 FAILED_STATES = frozenset({"FAILURE", "ERROR"})
+PASSING_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
+PENDING_STATES = frozenset({"PENDING", "EXPECTED"})
+_PR_JSON_FIELDS = "number,title,headRefName,body,state,mergedAt,statusCheckRollup,isDraft"
 SIZE_RANK = {"XL": 4, "L": 3, "M": 2, "S": 1}
 
 _GITHUB_REMOTE_PATTERNS = (
@@ -744,6 +750,327 @@ def cmd_ship(args: argparse.Namespace) -> int:
     return 0
 
 
+def _fetch_open_agent_prs(gh_bin: str, project: Path, *, limit: int = 50) -> list[dict[str, Any]]:
+    raw = _run(
+        [
+            gh_bin,
+            "pr",
+            "list",
+            "--label",
+            "agent-authored",
+            "--state",
+            "open",
+            "--json",
+            _PR_JSON_FIELDS,
+            "--limit",
+            str(limit),
+        ],
+        cwd=project,
+    )
+    rows = json.loads(raw or "[]")
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def _parse_pr_numbers(raw: str) -> list[int]:
+    numbers: list[int] = []
+    seen: set[int] = set()
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        cleaned = token.lstrip("#")
+        if not cleaned.isdigit() or int(cleaned) <= 0:
+            raise ValueError(f"invalid PR number: {token!r}")
+        num = int(cleaned)
+        if num not in seen:
+            seen.add(num)
+            numbers.append(num)
+    if not numbers:
+        raise ValueError("no PR numbers provided")
+    return numbers
+
+
+def _classify_pr(pr: dict[str, Any]) -> str:
+    state = str(pr.get("state") or "").upper()
+    merged_at = pr.get("mergedAt")
+    if state == "MERGED" or (merged_at is not None and str(merged_at).strip() != ""):
+        return "merged"
+    if _pr_has_failed_checks(pr):
+        return "failed"
+    rollup = pr.get("statusCheckRollup")
+    if not isinstance(rollup, list) or not rollup:
+        return "pending"
+    saw_check = False
+    for check in rollup:
+        if not isinstance(check, dict):
+            continue
+        saw_check = True
+        check_status = str(check.get("status") or "").upper()
+        if check_status and check_status != "COMPLETED":
+            return "pending"
+        check_state = str(check.get("state") or "").upper()
+        if check_state in PENDING_STATES:
+            return "pending"
+        conclusion = str(check.get("conclusion") or "").upper()
+        if conclusion in PASSING_CONCLUSIONS or check_state == "SUCCESS":
+            continue
+        return "pending"
+    return "passing" if saw_check else "pending"
+
+
+def _issue_labels(gh_bin: str, project: Path, ticket: int) -> set[str]:
+    raw = _run([gh_bin, "issue", "view", str(ticket), "--json", "labels"], cwd=project)
+    data = json.loads(raw or "{}")
+    items = data.get("labels") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return set()
+    labels: set[str] = set()
+    for item in items:
+        name = str(item.get("name", "") if isinstance(item, dict) else item).strip().lower()
+        if name:
+            labels.add(name)
+    return labels
+
+
+def _ensure_needs_human_label(gh_bin: str, project: Path, ticket: int, checked_tickets: set[int]) -> None:
+    if ticket in checked_tickets:
+        return
+    checked_tickets.add(ticket)
+    if "needs-human" in _issue_labels(gh_bin, project, ticket):
+        return
+    _run([gh_bin, "issue", "edit", "--add-label", "needs-human", str(ticket)], cwd=project)
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    """Check open agent-authored PRs (or specific PR numbers) without pulling."""
+    project = Path(args.project).resolve()
+    gh_bin = _resolve_bin("agent-gh", "gh")
+
+    if args.prs is not None:
+        prs: list[dict[str, Any]] = []
+        for pr_num in _parse_pr_numbers(args.prs):
+            raw = _run(
+                [gh_bin, "pr", "view", str(pr_num), "--json", _PR_JSON_FIELDS],
+                cwd=project,
+            )
+            data = json.loads(raw or "{}")
+            if isinstance(data, dict):
+                data.setdefault("number", pr_num)
+                prs.append(data)
+    else:
+        prs = _fetch_open_agent_prs(gh_bin, project)
+
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "merged": [],
+        "passing": [],
+        "pending": [],
+        "failed": [],
+    }
+    checked_tickets: set[int] = set()
+
+    for pr in prs:
+        status = _classify_pr(pr)
+        ticket = _extract_ticket_from_pr(pr)
+        if status == "failed" and ticket is not None:
+            _ensure_needs_human_label(gh_bin, project, ticket, checked_tickets)
+        buckets[status].append(
+            {
+                "pr": pr.get("number"),
+                "ticket": ticket,
+                "title": pr.get("title", ""),
+            }
+        )
+
+    print(
+        _compact_json(
+            {
+                "checked": len(prs),
+                "merged": buckets["merged"],
+                "passing": buckets["passing"],
+                "pending": buckets["pending"],
+                "failed": buckets["failed"],
+                "needs_attention": bool(buckets["failed"]),
+            }
+        )
+    )
+    return 0
+
+
+def _windowed_metrics(project: Path, days: int) -> dict[str, Any]:
+    if days < 0:
+        raise ValueError(f"days must be non-negative: {days}")
+    if days == 0:
+        return dict(gtq.compute_metrics(project))
+
+    since = time.time() - days * 86400
+    verdicts = [row for row in gtq.read_verdicts(project) if gtq._ts(row.get("recorded_at")) >= since]
+    by_ticket: dict[str, list[dict[str, str]]] = defaultdict(list)
+    for row in verdicts:
+        by_ticket[row["ticket"]].append(row)
+
+    total = len(by_ticket)
+    first_pass = 0
+    retry_pass = 0
+    escalated = 0
+    for rows in by_ticket.values():
+        ordered = sorted(rows, key=lambda r: int(gtq._num(r.get("attempt") or 1)))
+        if ordered[0].get("result") == "PASS":
+            first_pass += 1
+        elif any(r.get("result") == "PASS" for r in ordered[1:]):
+            retry_pass += 1
+        else:
+            escalated += 1
+
+    ledger_rows = [
+        row
+        for row in gtq.read_ledger(project / ".agency" / "ledger.csv")
+        if gtq._ts(row.get("ended_at")) >= since
+    ]
+    ticket_usd: dict[str, float] = defaultdict(float)
+    for row in ledger_rows:
+        ticket_id = str(row.get("ticket") or "").strip()
+        if ticket_id:
+            ticket_usd[ticket_id] += gtq._num(row.get("usd"))
+
+    avg_usd = (sum(ticket_usd.values()) / len(ticket_usd)) if ticket_usd else None
+    return {
+        "tickets_reviewed": total,
+        "first_pass": first_pass,
+        "retry_pass": retry_pass,
+        "escalated": escalated,
+        "first_pass_rate": round(first_pass / total, 3) if total else None,
+        "passed_tickets": first_pass + retry_pass,
+        "avg_usd_per_ticket": round(avg_usd, 4) if avg_usd is not None else None,
+    }
+
+
+def _count_open_issues_by_label(gh_bin: str, project: Path, label: str) -> int:
+    raw = _run(
+        [
+            gh_bin,
+            "issue",
+            "list",
+            "--state",
+            "open",
+            "--label",
+            label,
+            "--json",
+            "number,title",
+            "--limit",
+            "100",
+        ],
+        cwd=project,
+    )
+    rows = json.loads(raw or "[]")
+    return len(rows) if isinstance(rows, list) else 0
+
+
+def _format_digest_markdown(payload: dict[str, Any]) -> str:
+    days = int(payload["days"])
+    window_label = f"last {days} days" if days > 0 else "all time"
+    verdicts = payload["verdicts"]
+    issues = payload["issues"]
+    prs = payload["prs"]
+
+    rate = verdicts.get("first_pass_rate")
+    if rate is None:
+        rate_str = "n/a"
+    else:
+        rate_str = f"{float(rate):.0%} ({verdicts['first_pass']}/{verdicts['tickets_reviewed']})"
+
+    lines = [
+        f"# Agency Digest ({window_label})",
+        "",
+        "## Verdicts",
+        f"- Tickets reviewed: {verdicts['tickets_reviewed']}",
+        f"- First-pass rate: {rate_str}",
+        f"- Retries passed: {verdicts['retry_pass']}",
+        f"- Escalations: {verdicts['escalated']}",
+    ]
+    avg_usd = verdicts.get("avg_usd_per_ticket")
+    if avg_usd is not None:
+        lines.append(f"- Avg USD / ticket: ${float(avg_usd):.2f}")
+
+    lines.extend(
+        [
+            "",
+            "## Open Issues",
+            f"- ready-for-agent: {issues['ready_for_agent']}",
+            f"- in-progress: {issues['in_progress']}",
+            f"- needs-human: {issues['needs_human']}",
+            "",
+            f"## Open Agent-Authored PRs ({prs['open_count']})",
+        ]
+    )
+    if prs["open_count"] == 0:
+        lines.append("- None.")
+    else:
+        lines.append(
+            f"- Passing: {prs['passing']} | Pending: {prs['pending']} | "
+            f"Failed: {prs['failed']} | Draft: {prs['draft']}"
+        )
+        for item in prs["items"]:
+            ticket_note = f" (ticket #{item['ticket']})" if item.get("ticket") is not None else ""
+            lines.append(f"- #{item['pr']}{ticket_note}: {item['title']} [{item['status']}]")
+    return "\n".join(lines)
+
+
+def cmd_digest(args: argparse.Namespace) -> int:
+    """Combine gtq verdict metrics with open issue counts and open agent-authored PR summary."""
+    project = Path(args.project).resolve()
+    days = int(args.days)
+    verdicts = _windowed_metrics(project, days)
+
+    gh_bin = _resolve_bin("agent-gh", "gh")
+    issues = {
+        "ready_for_agent": _count_open_issues_by_label(gh_bin, project, "ready-for-agent"),
+        "in_progress": _count_open_issues_by_label(gh_bin, project, "in-progress"),
+        "needs_human": _count_open_issues_by_label(gh_bin, project, "needs-human"),
+    }
+
+    open_prs = _fetch_open_agent_prs(gh_bin, project)
+    pr_counts: Counter[str] = Counter()
+    draft_count = 0
+    pr_items: list[dict[str, Any]] = []
+    for pr in open_prs:
+        status = _classify_pr(pr)
+        is_draft = bool(pr.get("isDraft"))
+        pr_counts[status] += 1
+        if is_draft:
+            draft_count += 1
+        pr_items.append(
+            {
+                "pr": pr.get("number"),
+                "ticket": _extract_ticket_from_pr(pr),
+                "title": pr.get("title", ""),
+                "status": status,
+                "draft": is_draft,
+            }
+        )
+
+    payload: dict[str, Any] = {
+        "days": days,
+        "verdicts": verdicts,
+        "issues": issues,
+        "prs": {
+            "open_count": len(pr_items),
+            "passing": pr_counts["passing"],
+            "pending": pr_counts["pending"],
+            "failed": pr_counts["failed"],
+            "draft": draft_count,
+            "items": pr_items,
+        },
+    }
+
+    if args.format == "markdown":
+        print(_format_digest_markdown(payload))
+    else:
+        print(_compact_json(payload))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     default_project = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
     parser = argparse.ArgumentParser(
@@ -782,6 +1109,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="override detected repo policy",
     )
     p_ship.set_defaults(fn=cmd_ship)
+
+    p_watch = sub.add_parser("watch", help="Check open agent-authored or specific PRs without pulling")
+    p_watch.add_argument("--project", default=default_project, help="repository root")
+    p_watch.add_argument("--prs", default=None, help="comma-separated PR numbers to check")
+    p_watch.set_defaults(fn=cmd_watch)
+
+    p_digest = sub.add_parser("digest", help="Summarise verdict metrics, open issues, and open PRs")
+    p_digest.add_argument("--project", default=default_project, help="repository root")
+    p_digest.add_argument("--days", type=int, default=7, help="verdict/ledger window in days (0 = all)")
+    p_digest.add_argument(
+        "--format",
+        choices=["json", "markdown"],
+        default="json",
+        help="output format (default: json)",
+    )
+    p_digest.set_defaults(fn=cmd_digest)
 
     return parser
 
