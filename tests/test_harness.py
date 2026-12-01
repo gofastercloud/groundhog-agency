@@ -124,10 +124,37 @@ def test_agent_frontmatter(path: Path) -> None:
     assert "Agent" not in fm["tools"], "no nested spawning"
 
 
-def test_reviewer_and_scout_cannot_edit() -> None:
-    for name in ("reviewer", "scout"):
+def test_reviewer_scout_and_researcher_cannot_edit() -> None:
+    for name in ("reviewer", "scout", "researcher"):
         tools = frontmatter(HARNESS / ".claude" / "agents" / f"{name}.md")["tools"]
         assert "Edit" not in tools and "Write" not in tools
+
+
+def test_researcher_can_search_the_web_but_not_run_commands() -> None:
+    tools = {
+        t.strip() for t in frontmatter(HARNESS / ".claude" / "agents" / "researcher.md")["tools"].split(",")
+    }
+    assert {"WebSearch", "WebFetch"} <= tools
+    assert "Bash" not in tools
+    assert "researcher" in (HARNESS / "core" / "skills" / "research" / "SKILL.md").read_text()
+    assert (HARNESS / "core" / "roles" / "researcher.md").is_file()
+
+
+def test_backlog_skills_never_trigger_on_casual_words() -> None:
+    for name in ("next", "next-all"):
+        desc = frontmatter(HARNESS / "core" / "skills" / name / "SKILL.md")["description"]
+        assert '"go"' not in desc and "never start it on your own initiative" in desc
+
+
+@pytest.mark.parametrize("name", ["spec", "full-auto", "architect"])
+def test_user_only_skills_are_user_only_in_codex_too(name: str) -> None:
+    fm = frontmatter(HARNESS / "core" / "skills" / name / "SKILL.md")
+    assert fm["disable-model-invocation"] == "true"
+    policy = (HARNESS / "core" / "skills" / name / "agents" / "openai.yaml").read_text()
+    assert "allow_implicit_invocation: false" in policy
+    assert (f"core/skills/{name}/agents/openai.yaml", f".agents/skills/{name}/agents/openai.yaml") in (
+        installer.AGENTS_FILES
+    )
 
 
 @pytest.mark.parametrize(
@@ -484,9 +511,11 @@ def test_roles_and_skills_enforce_bare_allowlist_clis() -> None:
     agents_block = (HARNESS / "templates" / "agents-block.md").read_text(encoding="utf-8")
     assert "agency-gtq" in agents_block and "agency-kb" in agents_block and "agency-install" in agents_block
 
+    # researcher has no shell, so the CLI rules don't apply to it (checked separately below).
     role_files = [
-        *(HARNESS / "core" / "roles").glob("*.md"),
-        *(HARNESS / ".claude" / "agents").glob("*.md"),
+        p
+        for p in (*(HARNESS / "core" / "roles").glob("*.md"), *(HARNESS / ".claude" / "agents").glob("*.md"))
+        if p.stem != "researcher"
     ]
     assert len(role_files) == 6
     for path in role_files:
@@ -820,6 +849,60 @@ def test_link_user_skills_refuses_symlinked_parent(tmp_path: Path, monkeypatch: 
     with pytest.raises(installer.UnsafePath, match="symlink"):
         installer.link_user_skills()
     assert list(outside.iterdir()) == []
+
+
+def test_link_user_skills_refuses_foreign_symlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (tmp_path / ".agents" / "skills").mkdir(parents=True)
+    (tmp_path / ".agents" / "skills" / "agency-next").symlink_to(elsewhere)
+    with pytest.raises(installer.UnsafePath, match="did not make"):
+        installer.link_user_skills()
+    assert (tmp_path / ".agents" / "skills" / "agency-next").is_symlink()
+
+
+def test_link_user_skills_installs_prefixed_copies_where_each_tool_looks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    # An old install's links, including the folders no tool (or a duplicate) reads.
+    for rel in (".codex/skills", ".gemini/antigravity/skills", ".claude/skills"):
+        (tmp_path / rel).mkdir(parents=True)
+        (tmp_path / rel / "agency-spec").symlink_to(HARNESS / "core" / "skills" / "spec")
+    keep = tmp_path / ".codex" / "skills" / "mine"
+    keep.mkdir()
+
+    installer.link_user_skills()
+    installer.link_user_skills()  # re-running updates its own copies
+
+    for rel in (".claude/skills", ".gemini/config/skills", ".agents/skills"):
+        for name in installer.USER_SKILL_NAMES:
+            dst = tmp_path / rel / f"agency-{name}"
+            assert dst.is_dir() and not dst.is_symlink(), dst
+            assert frontmatter(dst / "SKILL.md")["name"] == f"agency-{name}"
+            assert (dst / installer.USER_SKILL_MARKER).is_file()
+    assert (tmp_path / ".agents/skills/agency-spec/agents/openai.yaml").is_file()
+    assert not (tmp_path / ".codex/skills/agency-spec").exists()
+    assert not (tmp_path / ".gemini/antigravity/skills/agency-spec").exists()
+    assert keep.is_dir()
+    assert frontmatter(HARNESS / "core" / "skills" / "spec" / "SKILL.md")["name"] == "spec"
+
+
+def test_claude_md_imports_agents_md(tmp_path: Path) -> None:
+    """Claude Code reads only CLAUDE.md once one exists, so the block must import AGENTS.md."""
+    repo = make_repo(tmp_path)
+    installer.install(repo)
+    claude_md = (repo / "CLAUDE.md").read_text()
+    assert "\n@AGENTS.md\n" in claude_md
+    assert (repo / ".claude" / "agents" / "researcher.md").is_file()
+    assert (repo / ".agents" / "roles" / "researcher.md").is_file()
+
+    other = tmp_path / "other"
+    (other / ".git").mkdir(parents=True)
+    (other / "CLAUDE.md").write_text("# Mine\n@AGENTS.md\n")
+    installer.install(other)
+    assert (other / "CLAUDE.md").read_text().count("@AGENTS.md") == 1
 
 
 def test_hooks_and_installer_parse_with_python39_syntax() -> None:

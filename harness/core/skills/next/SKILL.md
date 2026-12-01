@@ -1,6 +1,6 @@
 ---
 name: next
-description: Dispatch the next ready tickets to implementers, review them, and ship PRs via agent-git and agent-gh. Use when the maintainer says "next", "go", or asks to work the backlog.
+description: Dispatch the next ready tickets to implementers, review them, and ship PRs via agent-git and agent-gh. Use only when the maintainer explicitly runs /next or asks to work the ticket backlog, or when /next-all or /full-auto calls for it; never start it on your own initiative.
 argument-hint: "[max tickets, default 2]"
 ---
 
