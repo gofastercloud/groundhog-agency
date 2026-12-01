@@ -4,18 +4,25 @@ description: Continuously work through ready-for-agent tickets batch by batch un
 argument-hint: "[max tickets, default 10]"
 ---
 
-Run the `/next` workflow continuously in batches (up to 3 disjoint unblocked tickets per batch) until a stop condition is reached. Cap total tickets processed in one run at `$ARGUMENTS` (default `10`).
+Run `/next` continuously in batches (up to 3 disjoint unblocked tickets per batch) until a stop condition is reached. Cap total tickets processed in one run at `$ARGUMENTS` (default `10`).
 
-## Loop
-1. Follow every rule and step in `/next` (`agent-git`, `agent-gh`, bare `agency-gtq` (`verdict`, `metrics`, `report`) and `agency-kb` (`search`, `add`, `list`), trusted maintainer `--author <owner>`, `implementer` in isolated worktree + offline `agent-box` verify, fresh-context `reviewer`, and per-repo `autonomous` vs `human-review` shipping).
-2. Always invoke allowlisted commands (`agent-git`, `agent-gh`, `agency-kb`, `agency-gtq`, `agency-install`, `make verify`) as bare standalone commands — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full binary paths (`/Users/.../.local/bin/...` or `~/.local/bin/...`).
+## Routing by runtime
+
+- **Antigravity (`run_workflow`):** execute `.agents/workflows/next_batch.py` via `run_workflow` with `AGENCY_RUN_ALL=1`, `AGENCY_BATCH_MAX=3`, and `AGENCY_TOTAL_MAX` set to `$ARGUMENTS` (default `10`). It runs the full `ops.py` (`sync`, `pick`, `claim`, `ship`), `repomap.py` (`pack`), `precheck.py` (`precheck`), size-tiered `implementer` (`S` → `flash`, `M` → `pro`, escalating on retry `#2`), and `reviewer` loop with stop conditions built in. Update `STATUS.md` from `WORKFLOW_SUMMARY` and emit the Final Report.
+- **Claude Code / Codex (`agency-ops`):** loop `/next` in batches of up to 3 using `agency-ops` (`sync`, `pick`, `claim`, `ship`), `pack` (`python3 -I .agents/repomap.py pack`), `precheck` (`python3 -I .agents/precheck.py`), and ticket-size model/effort cascading (`S` → `haiku`/`low` on Claude Code, `low` on Codex, `flash` on Antigravity; `M` → `sonnet`/`medium`, `pro` on Antigravity; escalating one tier on retry `#2`) until `$ARGUMENTS` (default `10`) tickets are processed or a Stop Condition triggers.
+
+## Loop Rules (Claude Code / Codex)
+
+1. Follow every rule in `/next`: `agent-git`, `agent-gh`, bare `agency-ops` (`sync`, `pick`, `claim`, `ship`), bare `agency-gtq` (`verdict`, `metrics`, `report`), bare `agency-kb` (`search`, `add`, `list`), trusted maintainer `--author <owner>`, `implementer` in isolated worktree (`Fast verify` for TDD, full `Verify` once at commit), `precheck` receipt + filtered diff to fresh-context `reviewer`, and `autonomous` vs `human-review` shipping.
+2. Always invoke allowlisted commands (`agent-git`, `agent-gh`, `agency-kb`, `agency-gtq`, `agency-install`, `agency-ops`, `make verify`) as bare standalone commands — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full binary paths (`/Users/.../.local/bin/...` or `~/.local/bin/...`).
 3. After each batch completes and `STATUS.md` is updated, check **Stop Conditions** before starting the next batch.
 4. Keep orchestrator responses between batches brief (≤4 lines) to preserve context.
 
 ## Stop Conditions (halt immediately when ANY triggers)
+
 1. **Backlog drained:** no open, unblocked `ready-for-agent` tickets remain.
 2. **Human gate / approval needed:**
-   - Any ticket reports `BLOCKED:` or fails `reviewer` twice → label it `needs-human`, record the question in `STATUS.md`, and **stop** so the maintainer can unblock it.
+   - Any ticket reports `BLOCKED:` or fails `precheck` / `reviewer` twice → label it `needs-human`, record the question in `STATUS.md`, and **stop** so the maintainer can unblock it.
    - On a `human-review` repo, once **3** open draft PRs are waiting for maintainer approval, **stop** (never flood the review queue).
    - Any ticket or diff touches protected paths (`.claude/`, `.agents/`, `.github/`, `AGENTS.md`, `CLAUDE.md`, `STATUS.md`) or asks for a new dependency, CI, IaC, or production change → **stop** and ask the maintainer.
 3. **Context budget (~150k tokens):** run `/handoff` (rewrite `STATUS.md` ≤40 lines) and **stop** so the next session continues cleanly from a fresh context.
@@ -23,4 +30,5 @@ Run the `/next` workflow continuously in batches (up to 3 disjoint unblocked tic
 5. **Ticket cap reached:** processed `$ARGUMENTS` (default `10`) tickets in this run → update `STATUS.md` and report summary.
 
 ## Final Report (at most 10 lines)
+
 List: tickets merged (with PR links), PRs awaiting human review, any `needs-human` blockers, remaining `ready-for-agent` count, and the stop reason.
