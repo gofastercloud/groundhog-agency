@@ -5,10 +5,16 @@ disable-model-invocation: true
 argument-hint: "<one-line idea>"
 ---
 
-Turn `$ARGUMENTS` into tickets an `implementer` can finish in one fresh session. Use `agent-gh` when installed (Groundhog), otherwise fall back to `gh`. Always invoke allowlisted commands (`agent-gh`, `agent-git`, `agency-kb`, `agency-gtq`, `agency-install`) as bare standalone commands (using `--repo <owner/repo>` and `--body-file <file>` for multi-line issue bodies) — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full binary paths (`/Users/.../.local/bin/...` or `~/.local/bin/...`).
+Turn `$ARGUMENTS` into tickets an `implementer` can finish in one fresh session. Use `agent-gh` when installed (Groundhog), otherwise fall back to `gh`. Always invoke allowlisted commands (`agent-gh`, `agent-git`, `agency-kb`, `agency-gtq`, `agency-install`, `agency-ops`, `make verify`) as bare standalone commands (using `--repo <owner/repo>` and `--body-file <file>` for multi-line issue bodies) — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full binary paths (`/Users/.../.local/bin/...` or `~/.local/bin/...`).
+
+## Routing by runtime
+
+- **Antigravity:** use `ask_question` (or `/grill-me` style structured multiple-choice questions) to resolve scope, non-goals, interfaces, and acceptance criteria in minimal round-trips.
+- **Claude Code:** use `AskUserQuestion` for structured multiple-choice decisions where clear options exist.
+- **Codex:** fall back to plain one-at-a-time text questions (at most 10) when no structured multiple-choice prompt tool is available.
 
 0. **Consult the knowledge base.** Prefer bare `agency-kb search "<keywords from idea>" --top 5` (or `agency-kb list`; falling back to `python3 .agents/kb.py search "<keywords from idea>" --top 5` only when `agency-kb` is absent) so proven patterns, preferred libraries, and past pitfalls from previous projects inform your design.
-1. **Grill.** Ask the maintainer one question at a time, at most 10, until scope, non-goals, interfaces, and the definition of done are unambiguous. Use the `scout` role for anything the code can answer; don't ask the maintainer what you can look up.
+1. **Grill.** Ask the maintainer one question at a time (structured multiple-choice via `ask_question` / `/grill-me` on Antigravity or `AskUserQuestion` on Claude Code; plain text fallback on Codex), at most 10, until scope, non-goals, interfaces, and the definition of done are unambiguous. Use the `scout` role for anything the code can answer; don't ask the maintainer what you can look up.
 2. **Spec.** Create one issue labelled `spec` via `agent-gh issue create --label spec`: goal, non-goals, decisions (with why), interfaces, risks. Keep it under 60 lines.
 3. **Tickets.** Slice into vertical slices: each one is a demonstrable behaviour that touches every layer it needs. One issue per slice, using `.github/ISSUE_TEMPLATE/ticket.md`:
    - acceptance criteria, testable;

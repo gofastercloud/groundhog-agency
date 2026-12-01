@@ -77,6 +77,26 @@ Map the three agency tiers onto whichever AI vendor you are running (`medium` is
 - **Mid-thread rule:** never switch models mid-thread past 50k context (use `/handoff` or spawn a fresh subagent instead).
 - **Read hygiene:** Batch independent read-only tool calls in one parallel turn; never re-read an unchanged file already in context.
 
+### Cross-Vendor Runtime Ergonomics
+
+The workflow remains vendor-agnostic while routing each runtime to its native interaction, verification, and scheduling primitives:
+
+| Capability | Antigravity | Claude Code | Codex |
+|---|---|---|---|
+| **Spec questioning (`/spec`)** | `ask_question` / `/grill-me` multiple-choice | `AskUserQuestion` multiple-choice | Plain one-at-a-time text fallback |
+| **Visual verification (`/frontend-design`)** | `/browser` subagent | Playwright / Chrome DevTools MCP | Headless Playwright CLI (`npx playwright screenshot`) |
+| **Outer-loop continuity (`/full-auto`)** | Pair with `/goal` across outer phases | Sequential phases + `/next-all` | Sequential phases + `/next-all` |
+| **PR watch & digest scheduling** | `/schedule` & `/automation` | `/loop` | Codex cron |
+
+- **`/swarm` vs `next_batch.py`:** use `next_batch.py` (Antigravity `run_workflow` on `.agents/workflows/next_batch.py`, or `/next` + `agency-ops` on Claude Code and Codex) to parallelise **disjoint vertical-slice tickets** into separate isolated worktrees and PRs. Reserve `/swarm` for **tightly coupled single-PR work** where multiple agents must collaborate on one shared change.
+- **Scheduled monitoring & digests (`agency-ops`):** `agency-ops` is the bare wrapper for `ops.py` (falling back to `python3 -I .agents/ops.py` or `python3 -I .claude/hooks/ops.py` when absent). Pair `agency-ops watch` (open PR/CI status without `git pull`) and `agency-ops digest` (summarise verdict metrics, open issues, and open PRs in JSON or `--format markdown`) with Antigravity `/schedule` & `/automation`, Claude Code `/loop`, or Codex cron:
+
+```bash
+agency-ops watch
+agency-ops watch --prs 42,43
+agency-ops digest --days 7 --format markdown
+```
+
 ---
 
 ## 3. Allowlist-Friendly CLI Wrappers
@@ -91,6 +111,7 @@ Prefer these bare, standalone commands whenever Groundhog or the harness is inst
 | `agent-gh` | Repo-scoped GitHub CLI via 1-hour GitHub App tokens |
 | `agency-kb` | Cross-project BM25 knowledge-base search and note creation |
 | `agency-gtq` | Verdict logging, factory quality metrics, and spend reports |
+| `agency-ops` | Deterministic orchestration (`sync`, `pick`, `claim`, `ship`, `watch`, `digest`) |
 | `agency-install` | Repository harness onboarding (`install.py` wrapper) |
 | `make verify` | Repository lint, type-check, and test verification target |
 
@@ -107,6 +128,8 @@ agent-git push -u origin agent/implementer/t-12-parser
 agent-gh pr create --base main --head agent/implementer/t-12-parser --label agent-authored --title "Add parser" --body-file /tmp/pr-body.md
 agency-kb search "bm25 tokeniser" --top 5
 agency-gtq metrics
+agency-ops watch
+agency-ops digest --days 7 --format markdown
 agency-install /path/to/repo --ship
 make verify
 
