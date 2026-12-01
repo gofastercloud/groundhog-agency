@@ -54,7 +54,7 @@ With Groundhog installed, `agency-install` automatically uses `agent-git`/`agent
 | `/frontend-design <brief>` | Vendor-agnostic anti-slop UI, typography, layout, and mandatory desktop + mobile screenshot self-verification rules (derived from Google DeepMind `demolab` guidance; **mandatory and auto-applied** on every UI, styling, or rendered-media ticket). |
 | `/research <question>` | Budgeted (8–12 steps/track) parallel primary-source research using `researcher` (`WebSearch`/`WebFetch`, read-only, no `Bash`) and `scout`, with straggler cancellation before `/spec`. |
 | `/retro [scope]` | Reviews recent PRs and `.agency/verdicts.csv`, distils reusable patterns, library notes, and pitfalls into `~/.agency-kb/`, and suggests `AGENTS.md` updates. |
-| `/handoff` | Rewrites `STATUS.md` (≤40 lines), prints today's spend, and resets cleanly for a fresh session. |
+| `/handoff` | Rewrites `STATUS.md` (≤40 lines), records daily spend, and on Antigravity invisibly spawns a continuation session via `agency-ops handoff` (or prompts `/clear` elsewhere). |
 
 ### Reviewer & Visual Acceptance Checks
 
@@ -97,6 +97,16 @@ agency-ops watch --prs 42,43
 agency-ops digest --days 7 --format markdown
 ```
 
+### Antigravity Invisible Auto-Handoff & Transcript Guards
+
+When an Antigravity session approaches or crosses its context ceiling, `agy_hooks.py` (`PreInvocation` transcript guards) uses **non-locking defaults** instead of surfacing user-facing termination errors:
+
+- **`agency-ops handoff`** (fallback `python3 -I .agents/ops.py handoff`): after `/handoff` rewrites `STATUS.md`, spawns a fresh Antigravity continuation session invisibly via `ConversationService/CreateConversation`, marks `ctx_handoff_completed: true` in `.agency/agy-guards-<conv>.json`, and lets the current turn end silently. Supports `--dry-run`, `--title`, `--model` (or `AGENCY_HANDOFF_MODEL`), `--project`, `--status`, `--prompt`, and `--conversation-id`; exits `0` with `{"spawned": false, "runtime": "non-antigravity"}` outside Antigravity.
+- **`AGENCY_CTX_HALT_MODE`** (default `"handoff"`): crossing `AGENCY_CTX_HALT_TOKENS` (default `180000`) injects an agent-only `systemMessage` directing `/handoff` + `agency-ops handoff` without terminating. Set `"terminate"` to restore the legacy hard halt.
+- **`AGENCY_CTX_HANDOFF_GRACE_TURNS`** (default `3`): silent allow turns granted while the agent updates `STATUS.md` and runs `agency-ops handoff` before re-injecting a non-locking reminder.
+- **`AGENCY_MODEL_SWITCH_MODE`** (default `"warn"`): advises `/handoff` via `systemMessage` on mid-thread model switches past `AGENCY_MODEL_SWITCH_CTX_TOKENS` (default `50000`), avoiding errors during Antigravity plan-to-execution transitions. Set `"terminate"` for one-shot termination.
+- **`AGENCY_IDLE_RESET_MODE`** (default `"warn"`): advises `/handoff` via `systemMessage` on cold resume past `AGENCY_IDLE_RESET_SECS` (default `300`) and `AGENCY_IDLE_CTX_TOKENS` (default `80000`). Set `"terminate"` for one-shot termination.
+
 ---
 
 ## 3. Allowlist-Friendly CLI Wrappers
@@ -111,7 +121,7 @@ Prefer these bare, standalone commands whenever Groundhog or the harness is inst
 | `agent-gh` | Repo-scoped GitHub CLI via 1-hour GitHub App tokens |
 | `agency-kb` | Cross-project BM25 knowledge-base search and note creation |
 | `agency-gtq` | Verdict logging, factory quality metrics, and spend reports |
-| `agency-ops` | Deterministic orchestration (`sync`, `pick`, `claim`, `ship`, `watch`, `digest`) |
+| `agency-ops` | Deterministic orchestration (`sync`, `pick`, `claim`, `ship`, `watch`, `digest`, `handoff`) |
 | `agency-install` | Repository harness onboarding (`install.py` wrapper) |
 | `make verify` | Repository lint, type-check, and test verification target |
 

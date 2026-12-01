@@ -812,7 +812,12 @@ def test_shared_skills_do_not_hardcode_claude_hooks() -> None:
             "agency-kb",
             "python3 .agents/kb.py",
         ),
-        "handoff": ("agency-gtq report", "python3 .agents/gtq.py report"),
+        "handoff": (
+            "agency-gtq report",
+            "python3 .agents/gtq.py report",
+            "agency-ops handoff",
+            "python3 -I .agents/ops.py handoff",
+        ),
     }
     for name, markers in expectations.items():
         text = (HARNESS / "core" / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
@@ -1299,6 +1304,31 @@ def test_autonomous_allow_rules_stay_narrow() -> None:
     assert ops_rules, "AUTONOMOUS_ALLOW must include narrow agency-ops rules"
     assert any("agency-ops pick" in r for r in ops_rules)
     assert any("agency-ops ship" in r for r in ops_rules)
+    assert "Bash(agency-ops handoff)" in installer.AUTONOMOUS_ALLOW
+    assert "Bash(agency-ops handoff *)" in installer.AUTONOMOUS_ALLOW
+
+
+def test_invisible_auto_handoff_docs_and_skill_contract() -> None:
+    handoff_skill = (HARNESS / "core" / "skills" / "handoff" / "SKILL.md").read_text(encoding="utf-8")
+    assert "agency-ops handoff" in handoff_skill
+    assert "python3 -I .agents/ops.py handoff" in handoff_skill
+    assert "ConversationService/CreateConversation" in handoff_skill
+    assert "spawned: false" in handoff_skill
+    assert "non-antigravity" in handoff_skill
+
+    orchestrator = (HARNESS / "core" / "orchestrator.md").read_text(encoding="utf-8")
+    assert "agency-ops handoff" in orchestrator
+    assert "Antigravity" in orchestrator and "context ceiling" in orchestrator.lower()
+
+    usage = (ROOT / "USAGE.md").read_text(encoding="utf-8")
+    assert "agency-ops handoff" in usage
+    for env_var in (
+        "AGENCY_CTX_HALT_MODE",
+        "AGENCY_CTX_HANDOFF_GRACE_TURNS",
+        "AGENCY_MODEL_SWITCH_MODE",
+        "AGENCY_IDLE_RESET_MODE",
+    ):
+        assert env_var in usage, env_var
 
 
 def test_ruleset_requires_named_checks() -> None:
