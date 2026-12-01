@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import csv
 import importlib.util
 import io
 import json
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -364,7 +368,6 @@ def test_cmd_guard_blocks_once(
 def test_cmd_guard_rearms_after_a_new_idle_gap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    import os
     import time as _time
 
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
@@ -483,3 +486,130 @@ def test_build_brief_prefers_groundhog_agency_and_falls_back_to_legacy_groupthin
     (tmp_path / ".claude" / "groundhog-agency.md").write_text("current orchestrator rules")
     brief = gtq.build_brief(tmp_path)
     assert "current orchestrator rules" in brief and "legacy orchestrator rules" not in brief
+
+
+def test_append_verdict_inserts_missing_trailing_newline(tmp_path: Path) -> None:
+    agency = tmp_path / ".agency"
+    agency.mkdir(mode=0o700)
+    verdicts = agency / "verdicts.csv"
+    header = ",".join(gtq.VERDICT_FIELDS)
+    verdicts.write_text(f"{header}\n2026-11-18T00:00:00,41,1,FAIL,missing test", encoding="utf-8")
+
+    assert gtq.append_verdict(tmp_path, ticket="#42", attempt=1, result="PASS", reason="ok") == verdicts
+    assert gtq.append_verdict(tmp_path, ticket="#43", attempt=2, result="FAIL", reason="retry") == verdicts
+
+    with verdicts.open(newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert [(r["ticket"], r["attempt"], r["result"], r["reason"]) for r in rows] == [
+        ("41", "1", "FAIL", "missing test"),
+        ("42", "1", "PASS", "ok"),
+        ("43", "2", "FAIL", "retry"),
+    ]
+    assert [(r["ticket"], r["attempt"], r["result"], r["reason"]) for r in gtq.read_verdicts(tmp_path)] == [
+        ("41", "1", "FAIL", "missing test"),
+        ("42", "1", "PASS", "ok"),
+        ("43", "2", "FAIL", "retry"),
+    ]
+    assert b"\r\n\r\n" not in verdicts.read_bytes()
+    assert b"\n\n" not in verdicts.read_bytes()
+
+    lf_proj = tmp_path / "lf_proj"
+    lf_agency = lf_proj / ".agency"
+    lf_agency.mkdir(parents=True, mode=0o700)
+    lf_verdicts = lf_agency / "verdicts.csv"
+    lf_verdicts.write_text(f"{header}\n2026-11-18T00:00:00,50,1,FAIL,prior\n", encoding="utf-8")
+    assert gtq.main(["verdict", "--project", str(lf_proj), "--ticket", "51", "--result", "PASS"]) == 0
+    assert [(r["ticket"], r["result"]) for r in gtq.read_verdicts(lf_proj)] == [
+        ("50", "FAIL"),
+        ("51", "PASS"),
+    ]
+    assert b"\n\n" not in lf_verdicts.read_bytes()
+    assert b"\r\n\r\n" not in lf_verdicts.read_bytes()
+
+
+def test_report_project_scopes_to_target_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    projects_dir = tmp_path / "projects"
+    monkeypatch.setattr(gtq, "PROJECTS_DIR", projects_dir)
+    proj_a = tmp_path / "repo_a"
+    proj_b = tmp_path / "repo_b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+    write_jsonl(
+        gtq.project_dir_for(str(proj_a)) / "a.jsonl",
+        [rec("a1", model="claude-sonnet-5-5", inp=100, out=10)],
+    )
+    b_main = write_jsonl(
+        gtq.project_dir_for(str(proj_b)) / "b.jsonl",
+        [rec("b1", model="claude-opus-5-5", inp=100, out=10)],
+    )
+    b_sub = write_jsonl(
+        b_main.with_suffix("") / "subagents" / "agent-bsub.jsonl",
+        [rec("b2", model="claude-opus-5-5", inp=200, out=20, sidechain=True)],
+    )
+    b_sub.with_suffix(".meta.json").write_text(json.dumps({"agentType": "implementer"}))
+
+    monkeypatch.chdir(proj_a)
+    assert gtq.main(["report", "--project", str(proj_b)]) == 0
+    out = capsys.readouterr().out
+    assert "implementer" in out
+
+    assert gtq.main(["report", "--project", "../repo_b", "--by", "models"]) == 0
+    out_rel = capsys.readouterr().out
+    assert "claude-opus-5-5" in out_rel
+    assert "claude-sonnet-5-5" not in out_rel
+
+    gtq.append_ledger(
+        proj_b / ".agency" / "ledger.csv",
+        [
+            {
+                "ended_at": gtq.datetime.now().isoformat(timespec="seconds"),
+                "session": "s-b",
+                "chain": "main",
+                "agent_type": "reviewer",
+                "usd": 0.5,
+            }
+        ],
+    )
+    assert gtq.main(["report", "--project", str(proj_b), "--ledger", ".agency/ledger.csv"]) == 0
+    assert "reviewer" in capsys.readouterr().out
+
+    cli_proc = subprocess.run(
+        [sys.executable, str(GTQ_PATH), "report", "--project", str(proj_b)],
+        cwd=proj_a,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GTQ_PROJECTS_DIR": str(projects_dir)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_proc.returncode == 0, cli_proc.stderr
+    assert "implementer" in cli_proc.stdout
+
+
+def test_gtq_py312_ruff_and_py39_compat() -> None:
+    src = GTQ_PATH.read_text(encoding="utf-8")
+    ast.parse(src, filename=str(GTQ_PATH), feature_version=(3, 9))
+
+    sibling_ruff = Path(sys.executable).with_name("ruff")
+    ruff = str(sibling_ruff) if sibling_ruff.is_file() else shutil.which("ruff")
+    assert ruff is not None, "ruff executable must be available"
+    proc = subprocess.run(
+        [
+            ruff,
+            "check",
+            "--no-cache",
+            "--isolated",
+            "--target-version",
+            "py312",
+            "--line-length",
+            "110",
+            "--select",
+            "E,F,I,UP,B,SIM,RUF",
+            str(GTQ_PATH),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"ruff py312 failed:\n{proc.stdout}\n{proc.stderr}"

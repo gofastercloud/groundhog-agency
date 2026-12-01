@@ -255,7 +255,8 @@ def find_rebuilds(reqs: list[Request], min_tokens: int = 20_000) -> list[Rebuild
     """Requests that re-wrote most of the previous context instead of reading it."""
     out: list[Rebuild] = []
     ordered = sorted(reqs, key=lambda r: r.ts)
-    for prev, cur in zip(ordered, ordered[1:]):  # pairwise needs 3.10
+    for idx in range(len(ordered) - 1):  # pairwise needs 3.10
+        prev, cur = ordered[idx], ordered[idx + 1]
         written = cur.w5 + cur.w1h
         if written < min_tokens or prev.ctx == 0:
             continue
@@ -1264,14 +1265,18 @@ def print_report(rows: list[dict[str, object]], by: str, top: int) -> None:
 def cmd_report(args: argparse.Namespace) -> int:
     since = time.time() - args.days * 86400 if args.days else 0.0
     if args.ledger:
+        ledger_path = Path(args.ledger)
+        if args.project and not ledger_path.is_absolute():
+            ledger_path = Path(args.project).resolve() / ledger_path
         rows: list[dict[str, object]] = [
-            dict(r) for r in read_ledger(Path(args.ledger)) if _ts(r.get("ended_at")) >= since
+            dict(r) for r in read_ledger(ledger_path) if _ts(r.get("ended_at")) >= since
         ]
     else:
         if args.all:
             paths = sorted(PROJECTS_DIR.glob("*/*.jsonl"))
         else:
-            paths = sorted(project_dir_for(args.cwd).glob("*.jsonl"))
+            project = str(Path(args.project).resolve()) if args.project else args.cwd
+            paths = sorted(project_dir_for(project).glob("*.jsonl"))
         rows = report_rows_from_transcripts(paths, since)
     if not rows:
         print("no usage found", file=sys.stderr)
@@ -1289,8 +1294,6 @@ def append_verdict(project: Path, *, ticket: str, attempt: int, result: str, rea
     if d is None:
         return None
     verdicts = d / "verdicts.csv"
-    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(verdicts, flags, 0o600)
     row = {
         "recorded_at": datetime.now().isoformat(timespec="seconds"),
         "ticket": csv_safe(ticket.lstrip("#")),
@@ -1298,10 +1301,23 @@ def append_verdict(project: Path, *, ticket: str, attempt: int, result: str, rea
         "result": result.upper(),
         "reason": csv_safe(reason.replace("\n", " ").strip()[:240]),
     }
+    flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(verdicts, flags, 0o600)
+    try:
+        size = os.fstat(fd).st_size
+        needs_newline = False
+        if size > 0:
+            os.lseek(fd, -1, os.SEEK_END)
+            needs_newline = os.read(fd, 1) != b"\n"
+    except BaseException:
+        os.close(fd)
+        raise
     with os.fdopen(fd, "a", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=VERDICT_FIELDS)
-        if os.fstat(fd).st_size == 0:
+        if size == 0:
             w.writeheader()
+        elif needs_newline:
+            fh.write("\n")
         w.writerow(row)
     return verdicts
 
@@ -1431,6 +1447,7 @@ def _main(argv: list[str]) -> int:
     rp.add_argument("--days", type=float, default=0, help="only the last N days")
     rp.add_argument("--top", type=int, default=20)
     rp.add_argument("--cwd", default=os.getcwd(), help="project whose transcripts to read")
+    rp.add_argument("--project", help="project path to scope reporting to (overrides --cwd)")
     rp.add_argument("--all", action="store_true", help="every project under ~/.claude/projects")
     rp.add_argument("--ledger", help="report from a ledger CSV instead of transcripts")
     rp.set_defaults(fn=cmd_report)
