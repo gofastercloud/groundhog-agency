@@ -1991,6 +1991,57 @@ def test_pretool_write_allows_normal_project_files_for_subagent(
     assert agy.handle_pretool_write(payload) == {"decision": "allow"}
 
 
+@pytest.mark.parametrize(
+    "template_path",
+    [
+        "harness/.claude/hooks/agy_hooks.py",
+        "harness/.claude/hooks/gtq.py",
+        "harness/.agents/hooks.json",
+        "harness/.github/workflows/ci.yml",
+        ".worktrees/t-105/harness/.claude/hooks/agy_hooks.py",
+    ],
+)
+def test_pretool_write_allows_nested_template_paths_for_subagent(
+    tmp_path: Path,
+    template_path: str,
+) -> None:
+    """Repo-relative DIFF_PROTECTED_PATH allows template sources under harness/."""
+    agy = _load()
+    for path_arg in (template_path, str(tmp_path / template_path)):
+        payload: dict[str, object] = {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "isSubagent": True,
+            "toolCall": {"name": "edit_file", "args": {"Path": path_arg}},
+        }
+        assert agy.handle_pretool_write(payload) == {"decision": "allow"}
+
+
+@pytest.mark.parametrize(
+    "nested_protected",
+    [
+        "packages/app/AGENTS.md",
+        "packages/app/CLAUDE.md",
+        ".worktrees/t-105/.agents/hooks.json",
+        ".worktrees/t-105/.claude/settings.json",
+        "../outside-repo/.github/workflows/ci.yml",
+    ],
+)
+def test_pretool_write_still_denies_nested_instructions_and_worktree_protected(
+    tmp_path: Path,
+    nested_protected: str,
+) -> None:
+    agy = _load()
+    payload: dict[str, object] = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(tmp_path),
+        "isSubagent": True,
+        "toolCall": {"name": "edit_file", "args": {"Path": nested_protected}},
+    }
+    res = agy.handle_pretool_write(payload)
+    assert res["decision"] == "deny"
+
+
 def test_pretool_write_normalises_traversal_and_symlinks(tmp_path: Path) -> None:
     agy = _load()
     src_dir = tmp_path / "src"
