@@ -1,0 +1,558 @@
+"""Tests for the Antigravity hooks adapter (agy_hooks.py and harness/core/hooks.json)."""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+HARNESS = ROOT / "harness"
+AGY_HOOKS_PATH = HARNESS / ".claude" / "hooks" / "agy_hooks.py"
+HOOKS_JSON_PATH = HARNESS / "core" / "hooks.json"
+
+
+def _load() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("agy_hooks", AGY_HOOKS_PATH)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["agy_hooks"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _git(repo: Path, *args: str) -> str:
+    env = os.environ | {
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.invalid",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.invalid",
+    }
+    res = subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True, env=env)
+    return res.stdout
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    r = tmp_path / "repo"
+    r.mkdir()
+    _git(r, "init", "-q", "-b", "main")
+    (r / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _git(r, "add", ".")
+    _git(r, "commit", "-qm", "init")
+    _git(r, "update-ref", "refs/remotes/origin/main", "HEAD")
+    (r / ".git" / "refs" / "remotes" / "origin" / "HEAD").write_text("ref: refs/remotes/origin/main\n")
+    _git(r, "switch", "-qc", "agent/implementer/t-36-feature")
+    (r / "app.py").write_text("x = 2\n", encoding="utf-8")
+    _git(r, "commit", "-qam", "work")
+    return r
+
+
+# ------------------------------------------------------------------ compatibility & schema
+
+
+def test_agy_hooks_parses_with_python39_syntax_and_is_stdlib_only() -> None:
+    source = AGY_HOOKS_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(AGY_HOOKS_PATH), feature_version=(3, 9))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert imported <= sys.stdlib_module_names
+
+
+def test_hooks_json_schema_matches_antigravity_contract() -> None:
+    assert HOOKS_JSON_PATH.is_file()
+    raw = json.loads(HOOKS_JSON_PATH.read_text(encoding="utf-8"))
+    assert isinstance(raw, dict) and raw
+    assert "groundhog-agency" in raw
+    group = raw["groundhog-agency"]
+    assert isinstance(group, dict)
+    assert group.get("enabled") is True
+
+    # Matcher-based events: PreToolUse and PostToolUse
+    pre_tool = group["PreToolUse"]
+    assert isinstance(pre_tool, list) and len(pre_tool) == 2
+    matchers = {entry["matcher"]: entry for entry in pre_tool}
+    assert set(matchers) == {"run_command", "read_file"}
+    for entry in pre_tool:
+        assert isinstance(entry["hooks"], list) and entry["hooks"]
+        for handler in entry["hooks"]:
+            assert handler["type"] == "command"
+            assert handler["command"].startswith("python3 -I .agents/agy_hooks.py ")
+            assert ".claude/hooks/" not in handler["command"]
+            assert isinstance(handler["timeout"], int) and handler["timeout"] > 0
+
+    post_tool = group["PostToolUse"]
+    assert isinstance(post_tool, list) and len(post_tool) == 1
+    assert post_tool[0]["matcher"] == "edit_file|write_file"
+    assert isinstance(post_tool[0]["hooks"], list) and post_tool[0]["hooks"]
+    for handler in post_tool[0]["hooks"]:
+        assert handler["type"] == "command"
+        assert handler["command"].startswith("python3 -I .agents/agy_hooks.py ")
+        assert ".claude/hooks/" not in handler["command"]
+        assert isinstance(handler["timeout"], int) and handler["timeout"] > 0
+
+    # Non-matcher lifecycle event: PreInvocation must be a flat array of command handlers
+    pre_inv = group["PreInvocation"]
+    assert isinstance(pre_inv, list) and len(pre_inv) == 1
+    assert "matcher" not in pre_inv[0]
+    assert "hooks" not in pre_inv[0]
+    assert pre_inv[0]["type"] == "command"
+    assert pre_inv[0]["command"].startswith("python3 -I .agents/agy_hooks.py ")
+    assert ".claude/hooks/" not in pre_inv[0]["command"]
+    assert isinstance(pre_inv[0]["timeout"], int) and pre_inv[0]["timeout"] > 0
+
+
+# ------------------------------------------------------------------ PreToolUse: run_command
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "git push -u origin agent/implementer/t-36-feature",
+        "agent-git push -u origin agent/implementer/t-36-feature",
+        "gh pr merge 36 --squash",
+        "agent-gh issue create --title x",
+        "cat ~/.ssh/id_rsa",
+        "printenv",
+        "echo x > .github/workflows/ci.yml",
+        "rm -rf .claude/hooks",
+    ],
+)
+def test_pretool_command_enforces_subagent_guards(repo: Path, cmd: str) -> None:
+    agy = _load()
+    payload = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(repo),
+        "agentType": "implementer",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+    }
+    res = agy.handle_pretool_command(payload)
+    assert res["decision"] == "deny"
+    assert res.get("reason")
+
+
+def test_pretool_command_main_session_allows_safe_push_denies_main_push(repo: Path) -> None:
+    agy = _load()
+    ok = agy.handle_pretool_command(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(repo),
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": "agent-git push -u origin agent/implementer/t-36-feature"},
+            },
+        }
+    )
+    assert ok == {"decision": "allow"}
+
+    bad = agy.handle_pretool_command(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(repo),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git push origin main"}},
+        }
+    )
+    assert bad["decision"] == "deny"
+
+
+def test_pretool_command_detects_antigravity_worktree_as_subagent(tmp_path: Path) -> None:
+    agy = _load()
+    wt = tmp_path / ".gemini" / "antigravity" / "worktrees" / "abc" / "subagent-Implementer-36"
+    wt.mkdir(parents=True)
+    res = agy.handle_pretool_command(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(wt),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "agent-git push -u origin t-36"}},
+        }
+    )
+    assert res["decision"] == "deny"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "pytest",
+        "pytest -q tests/test_agy_hooks.py",
+        "uv run pytest -q",
+        "python3 -m pytest -q",
+        "make verify",
+        "git diff",
+        "git diff main...HEAD",
+        "agent-git diff --stat",
+        "git -C sub diff",
+        "git status",
+        "git status --short",
+        "agent-git status",
+    ],
+)
+def test_pretool_command_wraps_verbose_commands_via_overwrite(repo: Path, cmd: str) -> None:
+    agy = _load()
+    res = agy.handle_pretool_command(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(repo),
+            "agentType": "implementer",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+        }
+    )
+    assert res["decision"] == "allow"
+    overwrite = res.get("overwrite")
+    assert isinstance(overwrite, dict)
+    rewritten = overwrite["CommandLine"]
+    assert "trim.py -- " in rewritten
+    assert rewritten.endswith(f"-- {cmd}")
+
+
+@pytest.mark.parametrize(
+    ("cmd", "agent_type"),
+    [
+        ("echo hello", "implementer"),
+        ("ruff check .", "implementer"),
+        ("agency-trim -- pytest -q", "implementer"),
+        ("python3 -I .agents/trim.py -- pytest -q", None),
+        ("git diff | head -n 5", "implementer"),
+        ("pytest -q && echo ok", "implementer"),
+    ],
+)
+def test_pretool_command_does_not_wrap_non_verbose_or_chained_commands(
+    repo: Path, cmd: str, agent_type: str | None
+) -> None:
+    agy = _load()
+    payload: dict[str, Any] = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(repo),
+        "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+    }
+    if agent_type is not None:
+        payload["agentType"] = agent_type
+    res = agy.handle_pretool_command(payload)
+    assert res == {"decision": "allow"}
+
+
+def test_pretool_command_overwrite_preserves_command_key(repo: Path) -> None:
+    agy = _load()
+    res = agy.handle_pretool_command(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(repo),
+            "toolCall": {"name": "run_command", "args": {"command": "git status"}},
+        }
+    )
+    assert res["decision"] == "allow"
+    assert "command" in res["overwrite"]
+    assert res["overwrite"]["command"].endswith("trim.py -- git status")
+
+
+# ------------------------------------------------------------------ PreToolUse: read_file
+
+
+def _make_python_file(path: Path, n_funcs: int) -> Path:
+    lines: list[str] = []
+    for idx in range(n_funcs):
+        lines.extend([f"def fn_{idx}(x: int) -> int:", "    y = x + 1", "    return y", ""])
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_pretool_read_allows_small_files_without_bounds(tmp_path: Path) -> None:
+    agy = _load()
+    small = tmp_path / "small.py"
+    small.write_text("".join(f"x_{i} = {i}\n" for i in range(250)), encoding="utf-8")
+
+    res = agy.handle_pretool_read(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "toolCall": {"name": "read_file", "args": {"Path": str(small)}},
+        }
+    )
+    assert res == {"decision": "allow"}
+
+
+def test_pretool_read_allows_large_files_when_bounded(tmp_path: Path) -> None:
+    agy = _load()
+    large = _make_python_file(tmp_path / "large.py", 70)  # 280 lines
+    assert len(large.read_text().splitlines()) > 250
+
+    res = agy.handle_pretool_read(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "toolCall": {
+                "name": "read_file",
+                "args": {"Path": str(large), "StartLine": 1, "EndLine": 40},
+            },
+        }
+    )
+    assert res == {"decision": "allow"}
+
+    res_start_only = agy.handle_pretool_read(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "toolCall": {"name": "read_file", "args": {"Path": str(large), "StartLine": 251}},
+        }
+    )
+    assert res_start_only == {"decision": "allow"}
+
+
+def test_pretool_read_denies_large_plain_text_without_symbols(tmp_path: Path) -> None:
+    agy = _load()
+    txt = tmp_path / "log.txt"
+    txt.write_text("".join(f"line {i}\n" for i in range(260)), encoding="utf-8")
+    res = agy.handle_pretool_read(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "toolCall": {"name": "read_file", "args": {"Path": "log.txt"}},
+        }
+    )
+    assert res["decision"] == "deny"
+    assert "StartLine" in str(res["reason"]) and "260" in str(res["reason"])
+
+
+def test_pretool_read_denies_large_unbounded_file_with_repomap_outline(tmp_path: Path) -> None:
+    agy = _load()
+    _make_python_file(tmp_path / "large.py", 70)  # 280 lines
+
+    res = agy.handle_pretool_read(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "toolCall": {"name": "read_file", "args": {"Path": "large.py"}},
+        }
+    )
+    assert res["decision"] == "deny"
+    reason = str(res["reason"])
+    assert "280" in reason
+    assert "StartLine" in reason and "EndLine" in reason
+    assert "fn_0:1-3" in reason
+
+
+def test_pretool_read_denies_credential_paths(tmp_path: Path) -> None:
+    agy = _load()
+    res = agy.handle_pretool_read(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "toolCall": {"name": "read_file", "args": {"Path": "~/.ssh/id_rsa"}},
+        }
+    )
+    assert res["decision"] == "deny"
+
+
+# ------------------------------------------------------------------ PostToolUse: edit_file|write_file
+
+
+def test_posttool_ignores_non_python_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agy = _load()
+    md = tmp_path / "notes.md"
+    md.write_text("# Notes\n", encoding="utf-8")
+
+    called = False
+
+    def fail_if_called(*args: Any, **kwargs: Any) -> Any:
+        nonlocal called
+        called = True
+        raise AssertionError("ruff should not run on non-py files")
+
+    monkeypatch.setattr(agy.subprocess, "run", fail_if_called)
+    res = agy.handle_posttool(
+        {
+            "hookEventName": "PostToolUse",
+            "cwd": str(tmp_path),
+            "toolCall": {"name": "write_file", "args": {"Path": str(md)}},
+        }
+    )
+    assert res == {}
+    assert not called
+
+
+def test_posttool_returns_empty_when_ruff_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agy = _load()
+    py = tmp_path / "mod.py"
+    py.write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(agy.shutil, "which", lambda _name: None)
+
+    res = agy.handle_posttool(
+        {
+            "hookEventName": "PostToolUse",
+            "cwd": str(tmp_path),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(py)}},
+        }
+    )
+    assert res == {}
+
+
+def test_posttool_runs_ruff_check_fix_and_format_and_returns_empty_when_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agy = _load()
+    py = tmp_path / "mod.py"
+    py.write_text("x=1\n", encoding="utf-8")
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(agy.shutil, "which", lambda name: "/usr/bin/ruff" if name == "ruff" else None)
+    monkeypatch.setattr(agy.subprocess, "run", fake_run)
+
+    res = agy.handle_posttool(
+        {
+            "hookEventName": "PostToolUse",
+            "cwd": str(tmp_path),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(py)}},
+        }
+    )
+    assert res == {}
+    assert calls == [
+        ["/usr/bin/ruff", "check", "--fix", str(py)],
+        ["/usr/bin/ruff", "format", str(py)],
+    ]
+
+
+def test_posttool_reports_unfixable_ruff_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agy = _load()
+    py = tmp_path / "broken.py"
+    py.write_text("print(unknown_var)\n", encoding="utf-8")
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[1] == "check":
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="broken.py:1:7: F821 Undefined name `unknown_var`\n", stderr=""
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(agy.shutil, "which", lambda name: "/usr/bin/ruff" if name == "ruff" else None)
+    monkeypatch.setattr(agy.subprocess, "run", fake_run)
+
+    res = agy.handle_posttool(
+        {
+            "hookEventName": "PostToolUse",
+            "cwd": str(tmp_path),
+            "toolCall": {"name": "write_file", "args": {"Path": str(py)}},
+        }
+    )
+    hook_out = res["hookSpecificOutput"]
+    assert isinstance(hook_out, dict)
+    assert hook_out["hookEventName"] == "PostToolUse"
+    assert "F821" in hook_out["additionalContext"]
+
+
+# ------------------------------------------------------------------ PreInvocation: circuit breaker
+
+
+def test_preinvocation_warns_and_breaks_per_ticket(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agy = _load()
+    monkeypatch.setenv("AGY_TURN_WARN", "3")
+    monkeypatch.setenv("AGY_TURN_STOP", "5")
+
+    payload = {"hookEventName": "PreInvocation", "cwd": str(repo), "conversationId": "conv-1"}
+
+    assert agy.handle_preinvocation(payload) == {"decision": "allow"}  # turn 1
+    assert agy.handle_preinvocation(payload) == {"decision": "allow"}  # turn 2
+
+    warn = agy.handle_preinvocation(payload)  # turn 3 -> warn
+    assert warn["decision"] == "allow"
+    assert "3/5" in str(warn.get("systemMessage", ""))
+    assert "3/5" in str(warn["hookSpecificOutput"]["additionalContext"])
+
+    warn2 = agy.handle_preinvocation(payload)  # turn 4 -> warn
+    assert warn2["decision"] == "allow"
+
+    stop = agy.handle_preinvocation(payload)  # turn 5 -> stop cleanly
+    assert stop["decision"] == "deny"
+    assert "5/5" in str(stop["reason"])
+    assert "t-36" in str(stop["reason"])
+
+    # Switching to another ticket branch uses an independent turn counter.
+    _git(repo, "switch", "-qc", "agent/implementer/t-37-other")
+    other = agy.handle_preinvocation(payload)
+    assert other == {"decision": "allow"}
+
+
+def test_preinvocation_falls_back_to_conversation_and_recovers_corrupt_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agy = _load()
+    monkeypatch.setenv("AGY_TURN_WARN", "2")
+    monkeypatch.setenv("AGY_TURN_STOP", "3")
+    agency = tmp_path / ".agency"
+    agency.mkdir()
+    (agency / "agy-turns-conv-c1.json").write_text("{corrupt", encoding="utf-8")
+
+    p1 = {"hookEventName": "PreInvocation", "cwd": str(tmp_path), "conversationId": "c1"}
+    p2 = {"hookEventName": "PreInvocation", "cwd": str(tmp_path), "conversationId": "c2"}
+    assert agy.handle_preinvocation(p1) == {"decision": "allow"}
+    assert agy.handle_preinvocation(p2) == {"decision": "allow"}
+    warn = agy.handle_preinvocation(p1)
+    assert warn["decision"] == "allow" and "2/3" in str(warn.get("systemMessage", ""))
+    stop = agy.handle_preinvocation(p1)
+    assert stop["decision"] == "deny" and "3/3" in str(stop["reason"])
+
+
+def test_cli_isolated_mode_and_fail_closed_on_bad_json(repo: Path) -> None:
+    proc = subprocess.run(
+        [sys.executable, "-I", str(AGY_HOOKS_PATH), "pretool-command"],
+        input="{not valid json",
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    out = json.loads(proc.stdout)
+    assert out["decision"] == "deny"
+
+    read_proc = subprocess.run(
+        [sys.executable, "-I", str(AGY_HOOKS_PATH), "pretool"],
+        input=json.dumps({"toolCall": {"name": "read_file", "args": {"Path": "app.py"}}}),
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert read_proc.returncode == 0
+    assert json.loads(read_proc.stdout) == {"decision": "allow"}
+
+    post_proc = subprocess.run(
+        [sys.executable, "-I", str(AGY_HOOKS_PATH), "posttool"],
+        input=json.dumps({"toolCall": {"name": "write_file", "args": {"Path": "README.md"}}}),
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert post_proc.returncode == 0
+    assert json.loads(post_proc.stdout) == {}
+
+    inv_proc = subprocess.run(
+        [sys.executable, "-I", str(AGY_HOOKS_PATH), "preinvocation"],
+        input=json.dumps({"conversationId": "cli-test"}),
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert inv_proc.returncode == 0
+    assert json.loads(inv_proc.stdout) == {"decision": "allow"}
