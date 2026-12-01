@@ -201,6 +201,50 @@ def test_pretool_command_enforces_subagent_guards(repo: Path, cmd: str) -> None:
     assert res.get("reason")
 
 
+def test_pretool_command_allows_nested_template_paths_but_denies_root_protected(repo: Path) -> None:
+    """Repo-relative command guard allows harness/ templates while blocking root protected paths."""
+    agy = _load()
+    allowed_cmds = [
+        (
+            "agent-git add harness/.claude/hooks/workspace.py "
+            "harness/.claude/hooks/ops.py install.py tests/test_workspace.py"
+        ),
+        f"cp /tmp/a.py {repo}/harness/.claude/hooks/workspace.py",
+        "python3 -m pytest tests/test_agy_hooks.py",
+    ]
+    for cmd in allowed_cmds:
+        res = agy.handle_pretool_command(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(repo),
+                "agentType": "implementer",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+            }
+        )
+        assert res["decision"] == "allow", f"unexpectedly denied: {cmd} -> {res}"
+
+    denied_cmds = [
+        "rm -rf .claude/hooks",
+        "rm -rf .agents/agy_hooks.py",
+        "cp foo harness/../.claude/settings.json",
+        "rm -rf .worktrees/t-1/.claude/settings.json",
+        f"cp foo {repo}/.claude/settings.json",
+        "cp foo /Users/someone/.claude/settings.json",
+        "python3 -c \"open('.claude/settings.json', 'w').write('x')\"",
+        "echo hi >.claude/x",
+    ]
+    for cmd in denied_cmds:
+        res = agy.handle_pretool_command(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(repo),
+                "agentType": "implementer",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+            }
+        )
+        assert res["decision"] == "deny", f"unexpectedly allowed: {cmd} -> {res}"
+
+
 def test_pretool_command_main_session_allows_safe_push_denies_main_push(repo: Path) -> None:
     agy = _load()
     ok = agy.handle_pretool_command(
