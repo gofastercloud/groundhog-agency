@@ -1,0 +1,423 @@
+"""Tests for Antigravity next_batch workflow Args precedence and parallel review."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import subprocess
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+TMPL = ROOT / "harness" / "core" / "workflows" / "next_batch.py.tmpl"
+SKILLS = ROOT / "harness" / "core" / "skills"
+
+
+def _compile_workflow() -> Any:
+    src = TMPL.read_text(encoding="utf-8")
+    return compile(src, str(TMPL), "exec", flags=__import__("ast").PyCF_ALLOW_TOP_LEVEL_AWAIT)
+
+
+def _setup_fake_tools(repo: Path) -> None:
+    agents = repo / ".agents"
+    agents.mkdir(parents=True, exist_ok=True)
+    for name in ("ops.py", "precheck.py", "repomap.py", "gtq.py"):
+        (agents / name).write_text("# stub\n", encoding="utf-8")
+
+
+def _run_workflow(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    env: dict[str, str],
+    args: dict[str, Any] | None = None,
+    tickets_by_pick: list[list[dict[str, Any]]],
+    agent_fn: Callable[..., Awaitable[dict[str, Any]]],
+    precheck_fn: Callable[[int, str, list[str]], dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[list[str]], list[str]]:
+    for key in ("AGENCY_PROJECT_DIR", "AGENCY_RUN_ALL", "AGENCY_BATCH_MAX", "AGENCY_TOTAL_MAX"):
+        monkeypatch.delenv(key, raising=False)
+    for key, val in env.items():
+        monkeypatch.setenv(key, val)
+
+    monkeypatch.setattr(shutil, "which", lambda name: name if name == "agent-gh" else None)
+
+    cmd_calls: list[list[str]] = []
+    parallel_calls: list[dict[str, Any]] = []
+    phases: list[str] = []
+    pick_idx = 0
+
+    def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        nonlocal pick_idx
+        cmd_calls.append(cmd)
+        joined = " ".join(cmd)
+        if "ops.py" in joined and "sync" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"pulled": True, "failed_prs": []}), "")
+        if "ops.py" in joined and "pick" in cmd:
+            batch = tickets_by_pick[pick_idx] if pick_idx < len(tickets_by_pick) else []
+            pick_idx += 1
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"selected": batch}), "")
+        if "ops.py" in joined and "claim" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"claimed": int(cmd[4])}), "")
+        if "repomap.py" in joined and "pack" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, f"# #{cmd[4]}: packed", "")
+        if "precheck.py" in joined:
+            ticket_num = int(cmd[cmd.index("--ticket") + 1])
+            branch = cmd[cmd.index("--branch") + 1]
+            payload = (
+                precheck_fn(ticket_num, branch, cmd)
+                if precheck_fn is not None
+                else {"passed": True, "verify_ok": True, "diff": "+x"}
+            )
+            return subprocess.CompletedProcess(
+                cmd, 0 if payload.get("passed") else 1, json.dumps(payload), ""
+            )
+        if "ops.py" in joined and "ship" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps(
+                    {"ticket": int(cmd[4]), "branch": cmd[5], "pr_url": f"https://example.invalid/{cmd[4]}"}
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    async def fake_parallel(items: list[Any], fn: Callable[[Any], Awaitable[Any]]) -> list[Any]:
+        current_phase = phases[-1] if phases else ""
+        parallel_calls.append({"phase": current_phase, "count": len(items), "items": list(items)})
+        return list(await asyncio.gather(*(fn(item) for item in items)))
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    ns: dict[str, Any] = {
+        "agent": agent_fn,
+        "parallel": fake_parallel,
+        "phase": lambda name: phases.append(str(name)),
+    }
+    if args is not None:
+        ns["args"] = args
+
+    code = _compile_workflow()
+    asyncio.run(eval(code, ns))
+    return ns, parallel_calls, cmd_calls, phases
+
+
+def test_next_batch_prefers_args_over_env_vars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    arg_repo = tmp_path / "arg_repo"
+    env_repo = tmp_path / "env_repo"
+    _setup_fake_tools(arg_repo)
+    _setup_fake_tools(env_repo)
+
+    async def fake_agent(prompt: str, **kwargs: object) -> dict[str, Any]:
+        if kwargs.get("role") == "implementer":
+            num = 1 if "#1" in prompt else 2
+            return {
+                "ticket": num,
+                "branch": f"agent/implementer/t-{num}-ok",
+                "commit": "abc123",
+                "verify": "pass",
+                "changed": ["a.py"],
+            }
+        return {"verdict": "PASS", "reason": "ok", "findings": []}
+
+    ns, _parallel_calls, cmd_calls, _phases = _run_workflow(
+        monkeypatch,
+        env={
+            "AGENCY_PROJECT_DIR": str(env_repo),
+            "AGENCY_RUN_ALL": "1",
+            "AGENCY_BATCH_MAX": "1",
+            "AGENCY_TOTAL_MAX": "1",
+        },
+        args={
+            "project": str(arg_repo),
+            "run_all": False,
+            "batch_max": 3,
+            "total_max": 2,
+        },
+        tickets_by_pick=[
+            [
+                {"number": 1, "title": "One", "size": "S"},
+                {"number": 2, "title": "Two", "size": "M"},
+            ]
+        ],
+        agent_fn=fake_agent,
+    )
+
+    assert ns["PROJECT"] == arg_repo.resolve()
+    assert ns["RUN_ALL"] is False
+    assert ns["MAX_PER_BATCH"] == 3
+    assert ns["MAX_TOTAL"] == 2
+    pick_cmds = [c for c in cmd_calls if "ops.py" in " ".join(c) and "pick" in c]
+    assert pick_cmds[0][pick_cmds[0].index("--max") + 1] == "2"
+    assert pick_cmds[0][pick_cmds[0].index("--project") + 1] == str(arg_repo.resolve())
+    assert ns["WORKFLOW_SUMMARY"]["processed"] == 2
+    assert ns["WORKFLOW_SUMMARY"]["stop_reason"] == "batch-complete"
+
+
+def test_next_batch_args_run_all_and_env_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "repo"
+    _setup_fake_tools(repo)
+
+    async def fake_agent(prompt: str, **kwargs: object) -> dict[str, Any]:
+        if kwargs.get("role") == "implementer":
+            for n in (1, 2, 3):
+                if f"#{n}" in prompt:
+                    return {
+                        "ticket": n,
+                        "branch": f"agent/implementer/t-{n}-ok",
+                        "commit": "abc123",
+                        "verify": "pass",
+                        "changed": ["a.py"],
+                    }
+        return {"verdict": "PASS", "reason": "ok", "findings": []}
+
+    # args enables run_all and clamps batch_max=5 -> 3 while env sets run_all=0
+    ns, _parallel_calls, _cmd_calls, _phases = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo), "AGENCY_RUN_ALL": "0", "AGENCY_BATCH_MAX": "1"},
+        args={"run_all": True, "batch_max": 5, "total_max": 3},
+        tickets_by_pick=[
+            [{"number": 1, "title": "One", "size": "S"}, {"number": 2, "title": "Two", "size": "M"}],
+            [{"number": 3, "title": "Three", "size": "S"}],
+        ],
+        agent_fn=fake_agent,
+    )
+    assert ns["RUN_ALL"] is True
+    assert ns["MAX_PER_BATCH"] == 3
+    assert ns["MAX_TOTAL"] == 3
+    assert ns["WORKFLOW_SUMMARY"]["processed"] == 3
+    assert ns["WORKFLOW_SUMMARY"]["stop_reason"] == "ticket-cap-reached"
+
+    # When args is absent, env vars remain effective
+    ns_env, _p2, _c2, _ph2 = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo), "AGENCY_RUN_ALL": "0", "AGENCY_BATCH_MAX": "1"},
+        args=None,
+        tickets_by_pick=[[{"number": 1, "title": "One", "size": "S"}]],
+        agent_fn=fake_agent,
+    )
+    assert ns_env["PROJECT"] == repo.resolve()
+    assert ns_env["RUN_ALL"] is False
+    assert ns_env["MAX_PER_BATCH"] == 1
+    assert ns_env["WORKFLOW_SUMMARY"]["processed"] == 1
+
+
+def test_next_batch_runs_precheck_review_concurrently_then_serial_ship(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _setup_fake_tools(repo)
+
+    both_reviewers_active = asyncio.Event()
+    active_reviewers = 0
+    event_order: list[str] = []
+
+    async def fake_agent(prompt: str, **kwargs: object) -> dict[str, Any]:
+        nonlocal active_reviewers
+        role = str(kwargs.get("role"))
+        num = 1 if "#1" in prompt else 2
+        if role == "implementer":
+            event_order.append(f"impl:{num}")
+            return {
+                "ticket": num,
+                "branch": f"agent/implementer/t-{num}-ok",
+                "commit": "abc123",
+                "verify": "pass",
+                "changed": ["a.py"],
+            }
+
+        # Prove both reviewer tasks execute concurrently inside parallel(...)
+        active_reviewers += 1
+        event_order.append(f"rev_start:{num}")
+        if active_reviewers == 2:
+            both_reviewers_active.set()
+        await asyncio.wait_for(both_reviewers_active.wait(), timeout=1.0)
+        event_order.append(f"rev_end:{num}")
+        return {"verdict": "PASS", "reason": f"ok-{num}", "findings": []}
+
+    ns, parallel_calls, cmd_calls, _phases = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo), "AGENCY_RUN_ALL": "0"},
+        args={"project": str(repo), "run_all": False, "batch_max": 2},
+        tickets_by_pick=[
+            [
+                {"number": 1, "title": "First", "size": "S"},
+                {"number": 2, "title": "Second", "size": "M"},
+            ]
+        ],
+        agent_fn=fake_agent,
+    )
+
+    assert [c["phase"] for c in parallel_calls] == ["Implement", "Precheck & Review"]
+    assert all(c["count"] == 2 for c in parallel_calls)
+
+    ship_cmds = [c for c in cmd_calls if "ops.py" in " ".join(c) and "ship" in c]
+    assert [int(c[4]) for c in ship_cmds] == [1, 2]
+
+    summary = ns["WORKFLOW_SUMMARY"]
+    assert set(summary.keys()) == {"processed", "shipped", "needs_human", "stop_reason"}
+    assert summary["processed"] == 2
+    assert [item["ticket"] for item in summary["shipped"]] == [1, 2]
+    assert summary["needs_human"] == []
+    assert summary["stop_reason"] == "batch-complete"
+
+
+def test_next_batch_retry_escalation_on_precheck_and_reviewer_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _setup_fake_tools(repo)
+
+    agent_calls: list[dict[str, Any]] = []
+    precheck_counts = {1: 0, 2: 0}
+    review_counts = {1: 0, 2: 0}
+
+    def fake_precheck(ticket_num: int, branch: str, _cmd: list[str]) -> dict[str, Any]:
+        precheck_counts[ticket_num] += 1
+        # Ticket 1 fails precheck on attempt 1 (skips reviewer), passes on attempt 2
+        if ticket_num == 1 and precheck_counts[1] == 1:
+            return {"passed": False, "verify_ok": False, "blockers": ["ruff check failed"]}
+        return {"passed": True, "verify_ok": True, "diff": f"+ticket-{ticket_num}-{branch}"}
+
+    async def fake_agent(prompt: str, **kwargs: object) -> dict[str, Any]:
+        agent_calls.append({"prompt": prompt, **kwargs})
+        role = str(kwargs.get("role"))
+        num = 1 if "#1" in prompt else 2
+        if role == "implementer":
+            return {
+                "ticket": num,
+                "branch": f"agent/implementer/t-{num}-ok",
+                "commit": "abc123",
+                "verify": "pass",
+                "changed": ["a.py"],
+            }
+        review_counts[num] += 1
+        # Ticket 2 fails reviewer on attempt 1, passes on attempt 2
+        if num == 2 and review_counts[2] == 1:
+            return {
+                "verdict": "FAIL",
+                "reason": "missing test",
+                "findings": [{"severity": "major", "location": "x.py:10", "problem": "p", "fix": "f"}],
+            }
+        return {"verdict": "PASS", "reason": "ok", "findings": []}
+
+    ns, parallel_calls, cmd_calls, _phases = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo)},
+        args={"project": str(repo), "run_all": False, "batch_max": 2},
+        tickets_by_pick=[
+            [
+                {"number": 1, "title": "PrecheckFail", "size": "S"},
+                {"number": 2, "title": "ReviewerFail", "size": "M"},
+            ]
+        ],
+        agent_fn=fake_agent,
+        precheck_fn=fake_precheck,
+    )
+
+    assert [c["phase"] for c in parallel_calls] == ["Implement", "Precheck & Review"]
+    assert ns["WORKFLOW_SUMMARY"]["processed"] == 2
+    assert ns["WORKFLOW_SUMMARY"]["stop_reason"] == "batch-complete"
+
+    # Ticket 1: 1 precheck fail (skipped reviewer) + 1 retry + 1 pass = 1 reviewer call
+    assert review_counts[1] == 1
+    # Ticket 2: 1 reviewer fail + 1 retry + 1 pass = 2 reviewer calls
+    assert review_counts[2] == 2
+
+    retries = [c for c in agent_calls if c["role"] == "implementer" and "Retry #2:" in str(c["prompt"])]
+    assert len(retries) == 2
+    assert all(c["model"] == "pro" for c in retries)
+    t1_retry = next(c for c in retries if "ticket #1" in str(c["prompt"]))
+    t2_retry = next(c for c in retries if "ticket #2" in str(c["prompt"]))
+    assert "ruff check failed" in str(t1_retry["prompt"])
+    assert "1. [major] x.py:10 - p - f" in str(t2_retry["prompt"])
+
+    verdict_cmds = [c for c in cmd_calls if "gtq.py" in " ".join(c) and "verdict" in c]
+    assert len(verdict_cmds) == 4  # t1(precheck FAIL, rev PASS) + t2(rev FAIL, rev PASS)
+
+
+def test_next_batch_needs_human_on_blocked_and_double_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _setup_fake_tools(repo)
+
+    async def fake_agent_blocked(prompt: str, **kwargs: object) -> dict[str, Any]:
+        role = str(kwargs.get("role"))
+        num = 1 if "#1" in prompt else 2
+        if role == "implementer":
+            if num == 1:
+                return {
+                    "ticket": 1,
+                    "branch": "",
+                    "commit": "",
+                    "verify": "fail",
+                    "changed": [],
+                    "blocked": "missing secret",
+                }
+            return {
+                "ticket": 2,
+                "branch": "agent/implementer/t-2-ok",
+                "commit": "def456",
+                "verify": "pass",
+                "changed": ["b.py"],
+            }
+        return {"verdict": "PASS", "reason": "ok", "findings": []}
+
+    ns_blocked, _p1, cmd_calls_1, _ph1 = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo)},
+        args={"project": str(repo), "run_all": True, "batch_max": 2, "total_max": 5},
+        tickets_by_pick=[
+            [{"number": 1, "title": "Blocked", "size": "S"}, {"number": 2, "title": "Good", "size": "M"}],
+            [{"number": 3, "title": "ShouldNotRun", "size": "S"}],
+        ],
+        agent_fn=fake_agent_blocked,
+    )
+    summary_1 = ns_blocked["WORKFLOW_SUMMARY"]
+    assert summary_1["processed"] == 1
+    assert summary_1["needs_human"] == [{"ticket": 1, "reason": "missing secret"}]
+    assert summary_1["stop_reason"] == "needs-human"
+    assert [s["ticket"] for s in summary_1["shipped"]] == [2]
+    assert any("agent-gh" in c and "needs-human" in c and "1" in c for c in cmd_calls_1)
+
+    async def fake_agent_double_fail(prompt: str, **kwargs: object) -> dict[str, Any]:
+        if kwargs.get("role") == "implementer":
+            return {
+                "ticket": 10,
+                "branch": "agent/implementer/t-10-wip",
+                "commit": "abc",
+                "verify": "pass",
+                "changed": ["c.py"],
+            }
+        return {"verdict": "FAIL", "reason": "still broken", "findings": []}
+
+    ns_fail, _p2, cmd_calls_2, _ph2 = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo)},
+        args={"project": str(repo), "run_all": False, "batch_max": 1},
+        tickets_by_pick=[[{"number": 10, "title": "DoubleFail", "size": "M"}]],
+        agent_fn=fake_agent_double_fail,
+    )
+    summary_2 = ns_fail["WORKFLOW_SUMMARY"]
+    assert summary_2["processed"] == 0
+    assert summary_2["shipped"] == []
+    assert summary_2["needs_human"] == [{"ticket": 10, "reason": "still broken"}]
+    assert summary_2["stop_reason"] == "needs-human"
+    assert any("agent-gh" in c and "needs-human" in c and "10" in c for c in cmd_calls_2)
+
+
+def test_skills_document_antigravity_args() -> None:
+    next_text = (SKILLS / "next" / "SKILL.md").read_text(encoding="utf-8")
+    next_all_text = (SKILLS / "next-all" / "SKILL.md").read_text(encoding="utf-8")
+
+    for text in (next_text, next_all_text):
+        assert "run_workflow" in text
+        assert "Args" in text
+        assert "run_all" in text
+        assert "batch_max" in text
+        assert "Claude Code / Codex" in text
+    assert "total_max" in next_all_text
