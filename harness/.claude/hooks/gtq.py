@@ -1093,7 +1093,75 @@ def _path_candidates(tool_input: dict[str, object]) -> list[str]:
     return out
 
 
-def subagent_tool_denial(tool: str, tool_input: dict[str, object]) -> str | None:
+_WORKTREE_REL_PREFIX_RE = re.compile(r"^(?:\.worktrees|\.claude/worktrees)/[^/]+/(.+)$")
+_PLAIN_PATH_TOKEN_RE = re.compile(r"^[A-Za-z0-9._/@:+-]+$")
+
+
+def _matches_diff_protected(rel_posix: str) -> bool:
+    if DIFF_PROTECTED_PATH.search(rel_posix) or DIFF_PROTECTED_PATH.search(f"{rel_posix}/"):
+        return True
+    wt = _WORKTREE_REL_PREFIX_RE.match(rel_posix)
+    if not wt:
+        return False
+    inner = wt.group(1)
+    return bool(DIFF_PROTECTED_PATH.search(inner) or DIFF_PROTECTED_PATH.search(f"{inner}/"))
+
+
+def _is_protected_cmd_path(cand: str, project: Path | None) -> bool:
+    """Return True if a plain path token targets a protected path, anchored to ``project``."""
+    norm = os.path.normpath(cand.replace("\\", "/"))
+    p = Path(norm)
+    if not p.is_absolute():
+        rel_posix = norm
+        while rel_posix.startswith("./"):
+            rel_posix = rel_posix[2:]
+        if rel_posix and rel_posix != "." and not rel_posix.startswith(".."):
+            return _matches_diff_protected(rel_posix)
+        return bool(PROTECTED_PATH.search(norm))
+
+    if project is not None:
+        roots: list[Path] = [Path(os.path.normpath(str(project)))]
+        with suppress(OSError, ValueError):
+            real = Path(os.path.realpath(project))
+            if real not in roots:
+                roots.append(real)
+        for root in roots:
+            try:
+                rel_posix = p.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if rel_posix == ".":
+                continue
+            return _matches_diff_protected(rel_posix)
+
+    return bool(PROTECTED_PATH.search(norm))
+
+
+def _cmd_touches_protected(cmd: str, project: Path | None = None) -> bool:
+    """Return True if ``cmd`` references a protected path, allowing repo-relative template paths."""
+    if not PROTECTED_IN_CMD.search(cmd):
+        return False
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        return True
+    for tok in tokens:
+        if not PROTECTED_IN_CMD.search(tok):
+            continue
+        val = tok.split("=", 1)[1] if tok.startswith("-") and "=" in tok else tok
+        if _PLAIN_PATH_TOKEN_RE.match(val) and not val.startswith("~"):
+            if _is_protected_cmd_path(val, project):
+                return True
+            continue
+        return True
+    return False
+
+
+def subagent_tool_denial(
+    tool: str,
+    tool_input: dict[str, object],
+    project: Path | None = None,
+) -> str | None:
     """Reason to deny a subagent's tool call, or None to allow it.
 
     Subagents implement and review: they never push, never write to GitHub, never
@@ -1120,7 +1188,7 @@ def subagent_tool_denial(tool: str, tool_input: dict[str, object]) -> str | None
     for m in GH_CALL.finditer(cmd):
         if (m.group(1), m.group(2)) not in GH_READ_ONLY:
             return f"subagents may only read GitHub (gh issue/pr view|list, gh pr diff), not `{m.group(0)}`"
-    if PROTECTED_IN_CMD.search(cmd) and WRITE_IN_CMD.search(cmd):
+    if WRITE_IN_CMD.search(cmd) and _cmd_touches_protected(cmd, project):
         return "subagents may not modify the harness, git internals, CI or shared instruction files"
     return None
 
@@ -1274,7 +1342,7 @@ def cmd_pretool(_: argparse.Namespace) -> int:
     if tool == "REPL":
         reason = repl_denial(tool_input)
     elif is_subagent(data):
-        reason = subagent_tool_denial(tool, tool_input)
+        reason = subagent_tool_denial(tool, tool_input, _project(data))
     else:
         reason = main_tool_denial(tool, tool_input, _project(data))
     if reason is None:

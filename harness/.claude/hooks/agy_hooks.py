@@ -378,7 +378,7 @@ def handle_pretool_command(data: dict[str, object]) -> dict[str, object]:
         }
 
     if is_agy_subagent(data):
-        reason = gtq.subagent_tool_denial("Bash", {"command": cmd})
+        reason = gtq.subagent_tool_denial("Bash", {"command": cmd}, project)
     else:
         reason = _main_bash_denial(cmd, project)
 
