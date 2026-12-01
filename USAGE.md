@@ -11,7 +11,7 @@
 ```bash
 git clone https://github.com/gofastercloud/groundhog-agency.git ~/groundhog-agency
 
-# Optional: link global skills into Claude Code, Antigravity, and Codex
+# Optional: install personal agency-* skills for Claude Code, Antigravity, and Codex
 python3 ~/groundhog-agency/install.py --link-skills
 
 # Onboard a target repository (writes harness, checks readiness, creates labels & ruleset)
@@ -117,5 +117,5 @@ python3 .claude/hooks/dash.py --once                         # one snapshot
 - `--owner @user`: explicit CODEOWNERS handle (auto-detected from `origin` when omitted).
 - `--human-review`: force 1 required approval + CODEOWNERS review + `needs-human-review` label.
 - `--no-labels` / `--no-ruleset`: skip individual GitHub setup steps.
-- `--link-skills`: symlink skills globally into `~/.claude/skills/`, `~/.gemini/antigravity/skills/`, and `~/.codex/skills/`.
+- `--link-skills`: install personal `agency-<name>` skill copies into `~/.claude/skills/` (Claude Code), `~/.gemini/config/skills/` (Antigravity) and `~/.agents/skills/` (Codex), so they never shadow a repo's own `/spec` etc. Re-run to update after pulling this repo. Removes links earlier versions left in `~/.codex/skills/` and `~/.gemini/antigravity/skills/`.
 - `--ship`: commit, push, and open (or squash-merge on autonomous repos) the install PR.

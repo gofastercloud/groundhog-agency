@@ -620,7 +620,7 @@ RESUME_PROMPT = (
 )
 WINDOW_LABELS = {"five_hour": "5h", "seven_day": "7d", "spend_limit": "spend"}
 MAX_WINDOW_S = 8 * 86400
-SUBAGENT_TYPES = {"implementer", "reviewer", "scout"}
+SUBAGENT_TYPES = {"implementer", "reviewer", "scout", "researcher"}
 
 
 def is_subagent(data: dict[str, object]) -> bool:
@@ -964,7 +964,9 @@ GH_MAIN_DENY = re.compile(
     r"|repo\s+(?:delete|edit|rename|archive|set-default))\b"
 )
 PUSH_BAD_FLAGS = {"--force", "--force-with-lease", "--force-if-includes", "--delete", "--mirror",
-                  "--all", "--tags", "--prune", "--no-verify"}  # fmt: skip
+                  "--all", "--tags", "--prune", "--no-verify", "--repo", "--receive-pack",
+                  "--exec"}  # fmt: skip
+PUSH_REMOTE = "origin"  # the only remote the orchestrator may push to
 SEGMENT_SPLIT = re.compile(r"[;\n]|&&|\|\|?")
 
 
@@ -1079,6 +1081,8 @@ def push_denial(segment: str, project: Path) -> str | None:
     pos = [a for a in args if not a.startswith("-")]
     if len(pos) < 2:
         return "name the remote and branch: `git push -u origin <ticket-branch>`"
+    if pos[0] != PUSH_REMOTE:
+        return f"push only to `{PUSH_REMOTE}` by name, not `{pos[0]}`: `git push -u {PUSH_REMOTE} <branch>`"
     default = default_branch(project)
     for ref in pos[1:]:
         if ref.startswith("+"):

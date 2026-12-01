@@ -1,6 +1,6 @@
 ---
 name: next-all
-description: Continuously work through ready-for-agent tickets batch by batch until the backlog is drained, a human approval/blocker is hit, or context/usage limits are reached.
+description: Continuously work through ready-for-agent tickets batch by batch until the backlog is drained, a human approval/blocker is hit, or context/usage limits are reached. Use only when the maintainer explicitly runs /next-all or /full-auto calls for it; never start it on your own initiative.
 argument-hint: "[max tickets, default 10]"
 ---
 

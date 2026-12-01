@@ -63,11 +63,15 @@ AGENTS_FILES: list[tuple[str, str]] = [
     ("core/roles/implementer.md", ".agents/roles/implementer.md"),
     ("core/roles/reviewer.md", ".agents/roles/reviewer.md"),
     ("core/roles/scout.md", ".agents/roles/scout.md"),
+    ("core/roles/researcher.md", ".agents/roles/researcher.md"),
     ("core/skills/spec/SKILL.md", ".agents/skills/spec/SKILL.md"),
+    ("core/skills/spec/agents/openai.yaml", ".agents/skills/spec/agents/openai.yaml"),
     ("core/skills/next/SKILL.md", ".agents/skills/next/SKILL.md"),
     ("core/skills/next-all/SKILL.md", ".agents/skills/next-all/SKILL.md"),
     ("core/skills/full-auto/SKILL.md", ".agents/skills/full-auto/SKILL.md"),
+    ("core/skills/full-auto/agents/openai.yaml", ".agents/skills/full-auto/agents/openai.yaml"),
     ("core/skills/architect/SKILL.md", ".agents/skills/architect/SKILL.md"),
+    ("core/skills/architect/agents/openai.yaml", ".agents/skills/architect/agents/openai.yaml"),
     ("core/skills/frontend-design/SKILL.md", ".agents/skills/frontend-design/SKILL.md"),
     ("core/skills/research/SKILL.md", ".agents/skills/research/SKILL.md"),
     ("core/skills/retro/SKILL.md", ".agents/skills/retro/SKILL.md"),
@@ -80,6 +84,7 @@ CLAUDE_FILES: list[tuple[str, str]] = [
     (".claude/agents/implementer.md", ".claude/agents/implementer.md"),
     (".claude/agents/reviewer.md", ".claude/agents/reviewer.md"),
     (".claude/agents/scout.md", ".claude/agents/scout.md"),
+    (".claude/agents/researcher.md", ".claude/agents/researcher.md"),
     ("core/skills/spec/SKILL.md", ".claude/skills/spec/SKILL.md"),
     ("core/skills/next/SKILL.md", ".claude/skills/next/SKILL.md"),
     ("core/skills/next-all/SKILL.md", ".claude/skills/next-all/SKILL.md"),
@@ -159,6 +164,8 @@ def _append_block(target: Path, rel: str, template: str, label: str, dry: bool, 
     block = (HARNESS / "templates" / template).read_text(encoding="utf-8")
     existing = dst.read_text(encoding="utf-8") if dst.exists() else ""
     if MARKER not in existing and LEGACY_MARKER not in existing:
+        if re.search(r"^@AGENTS\.md\s*$", existing, re.M):
+            block = re.sub(r"^@AGENTS\.md\n\n?", "", block, flags=re.M)
         if not dry:
             text = existing.rstrip() + "\n" + block if existing else block.lstrip()
             _write_atomic(dst, text.encode("utf-8"))
@@ -389,45 +396,111 @@ def _check_skill_dir(home: Path, base: Path) -> None:
         raise UnsafePath(f"{base} resolves outside {home}")
 
 
-def link_user_skills(*, dry: bool = False) -> list[str]:
-    """Symlink canonical agency skills into Claude Code, Antigravity, and Codex (standalone helper)."""
-    skill_names = (
-        "spec",
-        "next",
-        "next-all",
-        "full-auto",
-        "architect",
-        "frontend-design",
-        "research",
-        "retro",
-        "handoff",
-    )
-    home = Path.home()
-    skill_dirs = (
+USER_SKILL_NAMES = (
+    "spec",
+    "next",
+    "next-all",
+    "full-auto",
+    "architect",
+    "frontend-design",
+    "research",
+    "retro",
+    "handoff",
+)
+USER_SKILL_MARKER = ".groundhog-agency"  # marks a user-level skill copy this installer owns
+
+
+def _user_skill_dirs(home: Path) -> tuple[Path, ...]:
+    """Personal skill folders each tool reads: Claude Code, Antigravity, Codex."""
+    return (
         home / ".claude" / "skills",
-        home / ".gemini" / "antigravity" / "skills",
         home / ".gemini" / "config" / "skills",
-        home / ".codex" / "skills",
+        home / ".agents" / "skills",
     )
-    for base in skill_dirs:
+
+
+def _legacy_user_skill_dirs(home: Path) -> tuple[Path, ...]:
+    """Folders earlier versions linked into: Codex never read the first, and Antigravity reads the
+    second as well as ~/.gemini/config/skills, so leaving links there loads every skill twice."""
+    return (home / ".codex" / "skills", home / ".gemini" / "antigravity" / "skills")
+
+
+def _is_our_link(path: Path) -> bool:
+    if not path.is_symlink():
+        return False
+    try:
+        return path.resolve().is_relative_to((HARNESS / "core" / "skills").resolve())
+    except OSError:
+        return False
+
+
+def _user_skill_text(src: Path, name: str) -> bytes:
+    """SKILL.md with its `name:` set to the prefixed folder name, so the personal copy is
+    /agency-<name> and never shadows a repo's own /<name> skill."""
+    text = src.read_text(encoding="utf-8")
+    return re.sub(r"^name:.*$", f"name: agency-{name}", text, count=1, flags=re.M).encode("utf-8")
+
+
+def link_user_skills(*, dry: bool = False) -> list[str]:
+    """Install personal copies of the agency skills for Claude Code, Antigravity and Codex.
+
+    Each skill lands as `agency-<name>/` with `name: agency-<name>`, so it never clashes with
+    (or, in Claude Code, overrides) the repo-level copy a target repository pins. Copies rather
+    than symlinks, so a `git pull` of this clone doesn't silently change active skills: re-run
+    `--link-skills` to update. Replaces only folders this installer made (or its old symlinks).
+    """
+    home = Path.home()
+    targets = _user_skill_dirs(home)
+    for base in (*targets, *_legacy_user_skill_dirs(home)):
         _check_skill_dir(home, base)
-        for name in skill_names:
+    for base in targets:
+        for name in USER_SKILL_NAMES:
             dst = base / f"agency-{name}"
-            if dst.is_dir() and not dst.is_symlink():
-                raise UnsafePath(f"{dst} is an existing directory (refusing to replace it with a symlink)")
-    linked: list[str] = []
-    for base in skill_dirs:
+            if dst.is_symlink() and not _is_our_link(dst):
+                raise UnsafePath(f"{dst} is a symlink this installer did not make")
+            if dst.is_dir() and not dst.is_symlink() and not (dst / USER_SKILL_MARKER).is_file():
+                raise UnsafePath(f"{dst} is an existing directory this installer did not make")
+            if dst.exists() and not dst.is_dir():
+                raise UnsafePath(f"{dst} exists and is not a directory")
+    done: list[str] = []
+    for base in _legacy_user_skill_dirs(home):
+        for name in USER_SKILL_NAMES:
+            old = base / f"agency-{name}"
+            if _is_our_link(old):
+                if not dry:
+                    old.unlink()
+                done.append(f"removed legacy link {old}")
+    for base in targets:
         if not dry:
             base.mkdir(parents=True, exist_ok=True)
-        for name in skill_names:
+        for name in USER_SKILL_NAMES:
             src = HARNESS / "core" / "skills" / name
             dst = base / f"agency-{name}"
             if not dry:
-                if dst.is_symlink() or dst.exists():
-                    dst.unlink()
-                dst.symlink_to(src)
-            linked.append(str(dst))
-    return linked
+                tmp = Path(tempfile.mkdtemp(dir=base, prefix=f".agency-{name}."))
+                try:
+                    for f in src.rglob("*"):
+                        if f.is_symlink() or not f.is_file():
+                            continue
+                        out = tmp / f.relative_to(src)
+                        out.parent.mkdir(parents=True, exist_ok=True)
+                        data = (
+                            _user_skill_text(f, name)
+                            if f.relative_to(src) == Path("SKILL.md")
+                            else f.read_bytes()
+                        )
+                        out.write_bytes(data)
+                    (tmp / USER_SKILL_MARKER).write_text("installed by groundhog-agency --link-skills\n")
+                    if dst.is_symlink():
+                        dst.unlink()
+                    elif dst.is_dir():
+                        shutil.rmtree(dst)
+                    tmp.rename(dst)
+                except BaseException:
+                    shutil.rmtree(tmp, ignore_errors=True)
+                    raise
+            done.append(str(dst))
+    return done
 
 
 def _managed_paths() -> list[str]:
@@ -650,7 +723,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--link-skills",
         action="store_true",
-        help="symlink agency skills into ~/.claude, ~/.gemini/antigravity, and ~/.codex (standalone)",
+        help="install agency-* skill copies for Claude Code, Antigravity and Codex (standalone)",
     )
     p.add_argument(
         "--ship",
@@ -664,7 +737,7 @@ def main(argv: list[str] | None = None) -> int:
         except UnsafePath as exc:
             print(f"refusing to link skills: {exc}", file=sys.stderr)
             return 1
-        lbl = "would link skill" if a.dry_run else "linked skill"
+        lbl = "would install skill" if a.dry_run else "installed skill"
         for link in links:
             print(f"{lbl}: {link}")
         if a.target is None:
