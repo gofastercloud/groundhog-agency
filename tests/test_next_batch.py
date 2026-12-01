@@ -508,3 +508,71 @@ def test_next_batch_cow_workspace_lifecycle_and_schema(
     assert len(ship_cmds) == 1
     assert "--ws" in ship_cmds[0]
     assert ship_cmds[0][ship_cmds[0].index("--ws") + 1] == expected_ws
+
+
+def test_next_batch_keeps_authoritative_ws_dir_against_spoofed_implementer_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _setup_fake_tools(repo)
+    spoof_1 = str(tmp_path / "spoofed-ws-attempt1")
+    spoof_2 = str(repo.resolve() / ".ws" / "t-999")
+    agent_calls: list[dict[str, Any]] = []
+    impl_attempt = 0
+    rev_attempt = 0
+
+    async def fake_agent(prompt: str, **kwargs: object) -> dict[str, Any]:
+        nonlocal impl_attempt, rev_attempt
+        agent_calls.append({"prompt": prompt, **kwargs})
+        if kwargs.get("role") == "implementer":
+            impl_attempt += 1
+            return {
+                "ticket": 42,
+                "workspace": spoof_1 if impl_attempt == 1 else spoof_2,
+                "verify": "pass",
+                "changed": ["src/app.py"],
+            }
+        rev_attempt += 1
+        if rev_attempt == 1:
+            return {
+                "verdict": "FAIL",
+                "reason": "needs retry",
+                "findings": [{"severity": "major", "location": "a.py:1", "problem": "p", "fix": "f"}],
+            }
+        return {"verdict": "PASS", "reason": "clean diff", "findings": []}
+
+    ns, _parallel_calls, cmd_calls, _phases = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo)},
+        args={"project": str(repo), "run_all": False, "batch_max": 1},
+        tickets_by_pick=[[{"number": 42, "title": "Spoof attempt", "size": "M"}]],
+        agent_fn=fake_agent,
+    )
+
+    expected_ws = str(repo.resolve() / ".ws" / "t-42")
+    assert ns["WORKFLOW_SUMMARY"]["processed"] == 1
+
+    precheck_cmds = [c for c in cmd_calls if "precheck.py" in " ".join(c)]
+    assert len(precheck_cmds) == 2
+    for cmd in precheck_cmds:
+        assert cmd[cmd.index("--ws") + 1] == expected_ws
+        assert spoof_1 not in cmd
+        assert spoof_2 not in cmd
+
+    ship_cmds = [c for c in cmd_calls if "ops.py" in " ".join(c) and "ship" in c]
+    assert len(ship_cmds) == 1
+    assert ship_cmds[0][ship_cmds[0].index("--ws") + 1] == expected_ws
+    assert spoof_1 not in ship_cmds[0]
+    assert spoof_2 not in ship_cmds[0]
+
+    retry_impls = [c for c in agent_calls if c["role"] == "implementer" and "Retry #2:" in str(c["prompt"])]
+    assert len(retry_impls) == 1
+    assert expected_ws in str(retry_impls[0]["prompt"])
+    assert spoof_1 not in str(retry_impls[0]["prompt"])
+
+    rev_calls = [c for c in agent_calls if c["role"] == "reviewer"]
+    assert len(rev_calls) == 2
+    for call in rev_calls:
+        assert expected_ws in str(call["prompt"])
+        assert spoof_1 not in str(call["prompt"])
+        assert spoof_2 not in str(call["prompt"])

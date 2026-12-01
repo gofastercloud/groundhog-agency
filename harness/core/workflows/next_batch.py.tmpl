@@ -283,7 +283,7 @@ async def _precheck_and_review(item: dict[str, Any]) -> dict[str, Any]:
     ticket = item["ticket"]
     num = int(ticket["number"])
     impl = _parse_agent_result(item.get("impl"))
-    ws_dir = str(impl.get("workspace") or item.get("ws_dir") or "").strip()
+    ws_dir = str(item.get("ws_dir") or "").strip()
     blocked_msg = str(impl.get("blocked") or "").strip()
 
     if blocked_msg or not ws_dir:
@@ -319,7 +319,6 @@ async def _precheck_and_review(item: dict[str, Any]) -> dict[str, Any]:
             if retry_blocked:
                 review_reason = retry_blocked
                 break
-            ws_dir = str(retry_impl.get("workspace") or ws_dir).strip()
 
         precheck = await asyncio.to_thread(
             _run_json,
