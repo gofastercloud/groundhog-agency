@@ -41,11 +41,11 @@ Pass `--required-check <CI check>` (repeatable — matching e.g. `.github/workfl
 
 | Skill | Purpose |
 |---|---|
-| `/spec <idea>` | Consults `~/.agency-kb`, grills requirements, creates a `spec` issue + small vertical-slice tickets, and links them via comment |
+| `/spec <idea>` | Consults `~/.agency-kb`, grills requirements, creates a `spec` issue + small vertical-slice tickets, and links them via comment (user-invoked only: `disable-model-invocation` + Codex `allow_implicit_invocation: false`) |
 | `/next [N]` | Syncs `main`, claims up to `N` (default 2, max 3) disjoint tickets, packs context (`repomap.py pack`) → `implementer` → zero-token `precheck.py` gate → fresh-context `reviewer` → PR (`run_workflow` `.agents/workflows/next_batch.py` on Antigravity; `agency-ops` on Claude/Codex) |
 | `/next-all [max]` | Drains the `ready-for-agent` backlog batch-by-batch until empty, blocked, or capped (`next_batch.py` with `run_all: true` on Antigravity) |
 | `/full-auto <idea>` | Opt-in, user-invoked one-shot pipeline (`disable-model-invocation` + Codex `allow_implicit_invocation: false`): KB + `scout` → spec + tickets → `/next-all` → `/retro` |
-| `/architect [path]` | Surveys git-churn hotspots for shallow modules and deepening refactor candidates via `.agents/workflows/architect_audit.py` on Antigravity (read-only; explicit user invocation only) |
+| `/architect [path]` | Surveys git-churn hotspots for shallow modules and deepening refactor candidates via `.agents/workflows/architect_audit.py` on Antigravity (read-only; user-invoked only: `disable-model-invocation` + Codex `allow_implicit_invocation: false`) |
 | `/frontend-design <brief>` | Vendor-agnostic anti-slop UI, typography, layout, and desktop + mobile screenshot verification rules (Google DeepMind `demolab`-derived; **auto-applied** on UI tickets) |
 | `/research <question>` | Budgeted parallel primary-source research using `researcher` (`WebSearch`/`WebFetch`, read-only) and `scout`, with straggler cancellation (`research_batch.py` on Antigravity) |
 | `/retro [scope]` | Distils PRs and `.agency/verdicts.csv` into `~/.agency-kb/` notes and suggests `AGENTS.md` updates |
@@ -59,7 +59,7 @@ When invoking Groundhog or agency tools inside an agent session, run bare, stand
 
 | Component | Path | Purpose |
 |---|---|---|
-| **Vendor-agnostic core** | `.agents/{orchestrator.md,roles,skills,hooks.json}`, `.agents/{kb,gtq,ops,precheck,repomap,trim,agy_hooks,agy_plugins}.py`, `.agents/workflows/{next_batch,research_batch,architect_audit}.py`, `AGENTS.md` | Shared 9 skills (plus Codex `openai.yaml`), 4 roles (`implementer`, `reviewer`, `scout`, `researcher`), Antigravity hooks + `run_workflow` scripts, and CLI/gate tools |
+| **Vendor-agnostic core** | `.agents/{orchestrator.md,roles,skills,hooks.json}`, `.agents/{kb,gtq,ops,precheck,repomap,trim,agy_hooks,agy_plugins}.py`, `.agents/workflows/{next_batch,research_batch,architect_audit}.py`, `AGENTS.md` | Shared 9 skills (plus Codex `agents/openai.yaml` metadata covering the 3 user-invoked skills: `spec`, `full-auto`, `architect`), 4 roles (`implementer`, `reviewer`, `scout`, `researcher`), Antigravity hooks + `run_workflow` scripts, and CLI/gate tools |
 | **Claude Code adapter** | `.claude/{agents,skills,settings.json,groundhog-agency.md}`, `.claude/hooks/{gtq,dash,kb,ops,precheck,repomap,trim,agy_hooks}.py`, `CLAUDE.md` (`@AGENTS.md`) | Cost controls, OS Seatbelt sandbox, fail-closed `pretool` guard, 90% usage stop, and spend ledger (retains legacy `.claude/groupthinq.md` / `groupthinQ` fallbacks) |
 | **Deterministic ops & gates** | `.agents/{ops,precheck,repomap,trim}.py` / `.claude/hooks/{ops,precheck,repomap,trim}.py` (`agency-ops`) | `sync`/`pick`/`claim`/`ship`/`watch`/`digest`/`handoff` CLI, zero-token `precheck.py` gate, AST `repomap.py` packer, and output `trim.py` |
 | **Second-brain KB** | `.agents/kb.py` / `.claude/hooks/kb.py` (`agency-kb`) | Offline Okapi BM25 search across `~/.agency-kb/` Markdown notes (`pattern`, `library`, `pitfall`, `retro`) |
