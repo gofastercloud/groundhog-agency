@@ -205,6 +205,21 @@ def _copy(src: Path, dst: Path, rel: str, force: bool, dry: bool, res: Result, t
     res.paths.append(rel)
 
 
+def _ensure_ignore_entries(path: Path, entries: tuple[str, ...], *, dry: bool) -> list[str]:
+    """Append missing ignore entries to a gitignore/exclude file atomically."""
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    existing = {line.strip().strip("/") for line in lines}
+    added: list[str] = []
+    for entry in entries:
+        if entry.strip("/") not in existing:
+            lines.append(entry)
+            added.append(entry)
+    if added and not dry:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_atomic(path, ("\n".join(lines) + "\n").encode("utf-8"))
+    return added
+
+
 def _append_block(target: Path, rel: str, template: str, label: str, dry: bool, res: Result) -> None:
     dst = target / rel
     _check_dest(target, dst)
@@ -882,20 +897,21 @@ def install(
         res.written.append(".github/CODEOWNERS")
         res.paths.append(".github/CODEOWNERS")
 
+    ignore_entries = (".agency/", ".worktrees/")
     gitignore = target / ".gitignore"
     _check_dest(target, gitignore)
-    lines = gitignore.read_text(encoding="utf-8").splitlines() if gitignore.exists() else []
-    existing = {line.strip().strip("/") for line in lines}
-    added_ignores: list[str] = []
-    for entry in (".agency/", ".worktrees/"):
-        if entry.strip("/") not in existing:
-            lines.append(entry)
-            added_ignores.append(entry)
+    added_ignores = _ensure_ignore_entries(gitignore, ignore_entries, dry=dry)
     if added_ignores:
-        if not dry:
-            _write_atomic(gitignore, ("\n".join(lines) + "\n").encode("utf-8"))
         res.written.append(f".gitignore ({', '.join(added_ignores)})")
         res.paths.append(".gitignore")
+
+    git_dir = target / ".git"
+    if git_dir.is_dir():
+        exclude = git_dir / "info" / "exclude"
+        _check_dest(target, exclude)
+        added_exclude = _ensure_ignore_entries(exclude, ignore_entries, dry=dry)
+        if added_exclude:
+            res.written.append(f".git/info/exclude ({', '.join(added_exclude)})")
     if agy_plugins is not None:
         _update_plugins_json(target, agy_plugins, agy_plugins_dir, force=force, dry=dry, res=res)
     return res

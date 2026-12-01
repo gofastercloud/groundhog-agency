@@ -22,6 +22,7 @@ if sys.version_info < (3, 9):  # noqa: UP036 (hooks may run on any python3 on PA
     sys.exit(0)
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import math
@@ -474,6 +475,15 @@ def _existing_agency_dir(project: Path) -> Path | None:
     return d
 
 
+def _read_path_key(project: Path, resolved: Path) -> str:
+    """Return a repo-relative path key (or hashed external key) without user home paths."""
+    try:
+        return resolved.relative_to(project.resolve()).as_posix()
+    except ValueError:
+        digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:24]
+        return f"ext:{digest}:{resolved.name}"
+
+
 def _check_duplicate_read(
     data: dict[str, object],
     project: Path,
@@ -504,10 +514,11 @@ def _check_duplicate_read(
     if tool_call_id and tool_call_id in seen_call_ids:
         return None
 
-    resolved_path = str(resolved)
+    path_key = _read_path_key(project, resolved)
+    legacy_path = str(resolved)
     matching: list[tuple[int, int | None]] = []
     for rec in _parse_read_records(raw_state):
-        if rec["resolved_path"] == resolved_path and rec["mtime_ns"] == mtime_ns:
+        if rec["resolved_path"] in (path_key, legacy_path) and rec["mtime_ns"] == mtime_ns:
             start_val = rec["start_line"]
             end_val = rec["end_line"]
             assert isinstance(start_val, int)
@@ -554,11 +565,12 @@ def _record_read(
     if tool_call_id and tool_call_id in seen_call_ids:
         return
 
-    resolved_path = str(resolved)
+    path_key = _read_path_key(project, resolved)
+    legacy_path = str(resolved)
     matching: list[tuple[int, int | None]] = []
     others: list[dict[str, object]] = []
     for rec in _parse_read_records(raw_state):
-        if rec["resolved_path"] == resolved_path:
+        if rec["resolved_path"] in (path_key, legacy_path):
             if rec["mtime_ns"] == mtime_ns:
                 start_val = rec["start_line"]
                 end_val = rec["end_line"]
@@ -571,7 +583,7 @@ def _record_read(
     new_intervals = _merge_read_intervals([*matching, (req_start, req_end)])
     updated_for_file: list[dict[str, object]] = [
         {
-            "resolved_path": resolved_path,
+            "resolved_path": path_key,
             "start_line": iv_start,
             "end_line": iv_end,
             "mtime_ns": mtime_ns,

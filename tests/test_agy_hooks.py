@@ -434,7 +434,8 @@ def test_pretool_read_denies_duplicate_full_file_and_isolates_conversations(tmp_
     saved = json.loads(state_file.read_text(encoding="utf-8"))
     records = saved["records"]
     assert len(records) == 1
-    assert records[0]["resolved_path"] == str(small.resolve())
+    assert records[0]["resolved_path"] == "small.py"
+    assert str(tmp_path) not in state_file.read_text(encoding="utf-8")
     assert records[0]["start_line"] == 1
     assert records[0]["end_line"] is None
     assert records[0]["mtime_ns"] == small.stat().st_mtime_ns
@@ -448,6 +449,62 @@ def test_pretool_read_denies_duplicate_full_file_and_isolates_conversations(tmp_
     # Different conversation is allowed to read the same file.
     payload_b = payload_a | {"conversationId": "conv-b"}
     assert agy.handle_pretool_read(payload_b) == {"decision": "allow"}
+
+
+def test_read_dedup_hashes_external_paths_and_matches_legacy_absolute_records(tmp_path: Path) -> None:
+    agy = _load()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside_dir = tmp_path / "secret-user-dir"
+    outside_dir.mkdir()
+    ext_file = outside_dir / "notes.md"
+    ext_file.write_text("hello\nworld\n", encoding="utf-8")
+
+    payload = {
+        "hookEventName": "PostToolUse",
+        "cwd": str(repo),
+        "conversationId": "conv-ext",
+        "toolCall": {"name": "read_file", "args": {"Path": str(ext_file)}},
+    }
+    assert agy.handle_posttool_read(payload) == {}
+    state_file = repo / ".agency" / "agy-reads-conv-ext.json"
+    raw_text = state_file.read_text(encoding="utf-8")
+    assert str(tmp_path) not in raw_text
+    assert "secret-user-dir" not in raw_text
+    saved = json.loads(raw_text)
+    assert saved["records"][0]["resolved_path"].startswith("ext:")
+    assert saved["records"][0]["resolved_path"].endswith(":notes.md")
+
+    # Duplicate read of the external file is still denied.
+    pre_payload = payload | {"hookEventName": "PreToolUse"}
+    assert agy.handle_pretool_read(pre_payload)["decision"] == "deny"
+
+    # Legacy absolute-path records written by older versions still match on lookup.
+    inside = repo / "legacy.py"
+    inside.write_text("a = 1\n", encoding="utf-8")
+    legacy_state = repo / ".agency" / "agy-reads-conv-legacy.json"
+    legacy_state.write_text(
+        json.dumps(
+            {
+                "records": [
+                    {
+                        "resolved_path": str(inside.resolve()),
+                        "start_line": 1,
+                        "end_line": None,
+                        "mtime_ns": inside.stat().st_mtime_ns,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    legacy_pre = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(repo),
+        "conversationId": "conv-legacy",
+        "toolCall": {"name": "read_file", "args": {"Path": "legacy.py"}},
+    }
+    assert agy.handle_pretool_read(legacy_pre)["decision"] == "deny"
 
 
 def test_pretool_read_denies_covered_subrange_and_merged_ranges(tmp_path: Path) -> None:
