@@ -1,3 +1,4 @@
+# ruff: noqa
 """Antigravity run_workflow batch script for /research.
 
 Installed to .agents/workflows/research_batch.py by install.py.

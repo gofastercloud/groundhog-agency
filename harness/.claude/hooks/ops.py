@@ -44,6 +44,10 @@ HEADING_RE = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
 ISSUE_REF_RE = re.compile(r"#(\d+)")
 BLOCKED_LINE_RE = re.compile(r"^\s*(?:[-*•]\s*)?blocked\s+by\b(.*)$", re.IGNORECASE | re.MULTILINE)
 CODEOWNER_USER_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))(?![A-Za-z0-9_/-])")
+BOT_COMMITTER_RE = re.compile(
+    r"^\s*Bot committer:\s*([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\[bot\](?:\s|$)",
+    re.IGNORECASE | re.MULTILINE,
+)
 SIZE_TOKEN_RE = re.compile(r"\b(XL|L|M|S)\b", re.IGNORECASE)
 PR_NUM_RE = re.compile(r"/pull/(\d+)(?:$|[/?#])")
 TICKET_CLOSE_RE = re.compile(r"\b(?:closes|fixes|resolves)\s+#(\d+)\b", re.IGNORECASE)
@@ -176,18 +180,41 @@ def detect_github_slug(project: Path) -> str | None:
     return None
 
 
+def _bot_owner_from_status_output(text: str) -> str | None:
+    match = BOT_COMMITTER_RE.search(text)
+    if not match:
+        return None
+    return f"app/{match.group(1)}"
+
+
+def detect_agent_bot_owner(project: Path) -> str | None:
+    """Return `app/<slug>` for the local Groundhog GitHub App bot, or None if unavailable."""
+    groundhog_bin = shutil.which("groundhog")
+    if not groundhog_bin:
+        return None
+    try:
+        out = _run([groundhog_bin, "agent-git", "status"], cwd=project, timeout=15)
+    except RuntimeError:
+        return None
+    return _bot_owner_from_status_output(out)
+
+
 def _trusted_owners(project: Path, override: str | None) -> list[str]:
     if override:
         return [override.lstrip("@")]
     owners = parse_codeowners(project)
-    if owners:
-        return owners
-    slug = detect_github_slug(project)
-    if slug and "/" in slug:
-        return [slug.split("/", 1)[0]]
-    raise RuntimeError(
-        "cannot determine trusted maintainer: `.github/CODEOWNERS` missing/empty and no `origin` remote"
-    )
+    if not owners:
+        slug = detect_github_slug(project)
+        if slug and "/" in slug:
+            owners = [slug.split("/", 1)[0]]
+    if not owners:
+        raise RuntimeError(
+            "cannot determine trusted maintainer: `.github/CODEOWNERS` missing/empty and no `origin` remote"
+        )
+    bot_owner = detect_agent_bot_owner(project)
+    if bot_owner and bot_owner.lower() not in {o.lower() for o in owners}:
+        owners.append(bot_owner)
+    return owners
 
 
 def parse_blocked_by(body: str, own_number: int = 0) -> tuple[int, ...]:

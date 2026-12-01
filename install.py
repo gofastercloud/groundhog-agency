@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Install the groundhog-agency harness into a git repository.
 
-    python3 install.py /path/to/repo [--owner @you] [--offline] [--ship] [--force] [--dry-run]
+    python3 install.py /path/to/repo [--owner @you] [--offline] [--ship] [--force] [--dry-run] [--check]
 
 Copies vendor-agnostic skills, roles, and templates, plus optional Claude Code
 hooks/settings. When the target has a GitHub `origin` remote (and --offline is
@@ -107,6 +107,7 @@ AGENTS_FILES: list[tuple[str, str]] = [
     ("core/skills/research/SKILL.md", ".agents/skills/research/SKILL.md"),
     ("core/skills/retro/SKILL.md", ".agents/skills/retro/SKILL.md"),
     ("core/skills/handoff/SKILL.md", ".agents/skills/handoff/SKILL.md"),
+    (".claude/hooks/dash.py", ".agents/dash.py"),
     (".claude/hooks/kb.py", ".agents/kb.py"),
     (".claude/hooks/gtq.py", ".agents/gtq.py"),
     (".claude/hooks/ops.py", ".agents/ops.py"),
@@ -143,7 +144,6 @@ CLAUDE_FILES: list[tuple[str, str]] = [
     (".claude/hooks/precheck.py", ".claude/hooks/precheck.py"),
     (".claude/hooks/repomap.py", ".claude/hooks/repomap.py"),
     (".claude/hooks/trim.py", ".claude/hooks/trim.py"),
-    (".claude/hooks/agy_hooks.py", ".claude/hooks/agy_hooks.py"),
     ("core/orchestrator.md", ".claude/groundhog-agency.md"),
 ]
 
@@ -640,12 +640,32 @@ def detect_default_branch(target: Path, git_bin: str = "git") -> str:
     return "main"
 
 
+def _pr_body(stage_paths: Sequence[str], vendors: tuple[str, ...] | None = None) -> str:
+    items: list[str] = []
+    if any(p.startswith(".agents/") for p in stage_paths):
+        items.append(".agents/")
+    if any(p.startswith(".claude/") for p in stage_paths):
+        items.append(".claude/")
+    for name, label in (
+        ("AGENTS.md", "AGENTS.md"),
+        ("CLAUDE.md", "CLAUDE.md"),
+        (".github/CODEOWNERS", "CODEOWNERS"),
+    ):
+        if name in stage_paths:
+            items.append(label)
+    if not items:
+        items = list(stage_paths[:5])
+    vendor_note = f" for {', '.join(vendors)}" if vendors else ""
+    return f"Installs the groundhog-agency harness{vendor_note} ({', '.join(items)})."
+
+
 def ship_install_pr(
     target: Path,
     policy: str,
     *,
     dry: bool = False,
     paths: Sequence[str] | None = None,
+    vendors: tuple[str, ...] | None = None,
 ) -> str:
     """Commit, push, open PR (and squash-merge on autonomous repos) via agent-git/agent-gh or git/gh."""
     branch = "agent/setup/groundhog-agency"
@@ -693,7 +713,7 @@ def ship_install_pr(
         "--title",
         "chore: install groundhog-agency harness",
         "--body",
-        "Installs the vendor-agnostic groundhog-agency harness (.agents/, .claude/, AGENTS.md, CODEOWNERS).",
+        _pr_body(stage_paths, vendors),
     ]
     if effective_policy == "human-review":
         pr_cmd += ["--draft"]
@@ -841,11 +861,18 @@ def install(
     if owner is None:
         res.notes.append("No --owner given: .github/CODEOWNERS not written. Re-run with --owner @you.")
     elif codeowners.exists():
-        if "/.claude/" not in codeowners.read_text(encoding="utf-8"):
+        co_text = codeowners.read_text(encoding="utf-8")
+        missing_co: list[str] = []
+        if want_claude and "/.claude/" not in co_text:
+            missing_co.append("/.claude/")
+        if want_agents and "/.agents/" not in co_text:
+            missing_co.append("/.agents/")
+        if missing_co:
             res.notes.append(
-                "Existing .github/CODEOWNERS left unchanged: add the lines from "
-                "harness/templates/CODEOWNERS for .claude/, .agents/, .github/workflows/, "
-                "AGENTS.md and CLAUDE.md."
+                "Existing .github/CODEOWNERS left unchanged (missing "
+                + ", ".join(missing_co)
+                + "): add the lines from harness/templates/CODEOWNERS for "
+                ".claude/, .agents/, .github/workflows/, AGENTS.md and CLAUDE.md."
             )
     else:
         text = (HARNESS / "templates" / "CODEOWNERS").read_text(encoding="utf-8").format(owner=owner)
@@ -874,6 +901,51 @@ def install(
     return res
 
 
+def check_drift(target: Path, vendors: tuple[str, ...] = ALL_VENDORS) -> list[str]:
+    """Read-only drift check against target for selected vendors; returns missing/differing items."""
+    if not (target / ".git").exists():
+        raise SystemExit(f"{target} is not a git repository")
+    want_claude = "claude" in vendors
+    want_agents = "antigravity" in vendors or "codex" in vendors
+
+    pairs: list[tuple[str, str]] = [*SHARED_FILES]
+    if want_agents:
+        pairs.extend(AGENTS_FILES)
+    if want_claude:
+        pairs.extend(CLAUDE_FILES)
+
+    drifts: list[str] = []
+    for src_rel, dst_rel in pairs:
+        src = HARNESS / src_rel
+        dst = target / dst_rel
+        _check_dest(target, dst)
+        if not dst.exists():
+            drifts.append(f"{dst_rel} (missing)")
+        elif dst.read_bytes() != src.read_bytes():
+            drifts.append(f"{dst_rel} (differs)")
+
+    if want_claude:
+        settings_dst = target / ".claude" / "settings.json"
+        _check_dest(target, settings_dst)
+        ours = {settings_bytes(False), settings_bytes(True)}
+        if not settings_dst.exists():
+            drifts.append(".claude/settings.json (missing)")
+        elif settings_dst.read_bytes() not in ours:
+            drifts.append(".claude/settings.json (differs)")
+
+    block_files = ["AGENTS.md", *(["CLAUDE.md"] if want_claude else [])]
+    for rel in block_files:
+        dst = target / rel
+        _check_dest(target, dst)
+        if not dst.exists():
+            drifts.append(f"{rel} (missing)")
+        else:
+            text = dst.read_text(encoding="utf-8")
+            if MARKER not in text and LEGACY_MARKER not in text:
+                drifts.append(f"{rel} (missing harness block)")
+    return drifts
+
+
 NEXT_STEPS = """\
 Next steps (run these yourself; the installer makes no network calls):
   agent-gh label create agent-authored  --color 0E8A16 --description "Authored by an autonomous agent" --force
@@ -895,6 +967,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("target", type=Path, nargs="?", help="Target git repository path")
     p.add_argument("--force", action="store_true", help="overwrite harness files that differ")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument(
+        "--check",
+        action="store_true",
+        help="read-only drift check for selected --vendors (exits 1 if drift found, 0 if clean)",
+    )
     p.add_argument("--owner", help="GitHub @user or @org/team (auto-detected from origin if omitted)")
     p.add_argument(
         "--vendors",
@@ -953,8 +1030,20 @@ def main(argv: list[str] | None = None) -> int:
     if a.target is None:
         p.error("target repository path is required (unless using --link-skills alone)")
     vendors = parse_vendors(a.vendors)
-    agy_plugins = parse_agy_plugins(a.agy_plugins) if a.agy_plugins is not None else None
     target = a.target.resolve()
+    if a.check:
+        try:
+            drifts = check_drift(target, vendors)
+        except UnsafePath as exc:
+            print(f"refusing to check: {exc}", file=sys.stderr)
+            return 1
+        if drifts:
+            for item in drifts:
+                print(f"drift: {item}")
+            return 1
+        print(f"ok: no drift ({', '.join(vendors)})")
+        return 0
+    agy_plugins = parse_agy_plugins(a.agy_plugins) if a.agy_plugins is not None else None
     slug = None if a.offline else detect_github_repo(target)
     owner = a.owner or (f"@{slug.split('/', 1)[0]}" if slug else None)
     cfg = {} if a.offline else load_agent_git_config()
@@ -1036,7 +1125,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
         try:
-            print(ship_install_pr(target, policy, dry=a.dry_run, paths=res.paths))
+            print(ship_install_pr(target, policy, dry=a.dry_run, paths=res.paths, vendors=vendors))
         except RuntimeError as exc:
             print(f"ship failed: {exc}", file=sys.stderr)
             return 1

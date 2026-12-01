@@ -4,6 +4,7 @@
 Implements Antigravity's camelCase stdin/stdout JSON contract for:
   pretool-command  PreToolUse on run_command: safety guards + trim.py overwrite wrapping
   pretool-read     PreToolUse on read_file: deny credential, unbounded >250-line, or duplicate reads (read-only)
+  pretool-write    PreToolUse on edit_file|write_file: deny credential and protected-path writes
   posttool         PostToolUse on edit_file|write_file: fast ruff check --fix + ruff format
   posttool-read    PostToolUse on read_file: record read_file deduplication state
   preinvocation    PreInvocation: turn circuit breaker + context, cold-resume, and model-switch guards
@@ -715,6 +716,39 @@ def handle_posttool_read(data: dict[str, object]) -> dict[str, object]:
     return {}
 
 
+def handle_pretool_write(data: dict[str, object]) -> dict[str, object]:
+    """Handle Antigravity PreToolUse on ``edit_file`` and ``write_file``."""
+    _name, args = _extract_tool_call(data)
+    raw_path = _extract_path(args)
+    if not raw_path:
+        return {"decision": "allow"}
+
+    project = _resolve_project(data)
+    if _is_duplicate_workspace_hook(data, project):
+        return {"decision": "allow"}
+
+    candidates = _path_candidates(raw_path, project)
+    for cand in candidates:
+        if gtq.CRED_PATH.search(cand):
+            return {
+                "decision": "deny",
+                "reason": f"groundhog-agency: cannot write credentials ({raw_path})",
+            }
+
+    if is_agy_subagent(data):
+        for cand in candidates:
+            if gtq.PROTECTED_PATH.search(cand):
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"groundhog-agency: subagents may not edit {cand}: "
+                        "only the maintainer changes the harness, git and CI"
+                    ),
+                }
+
+    return {"decision": "allow"}
+
+
 def _truncate_text(text: str, max_chars: int) -> str:
     cleaned = text.strip()
     if len(cleaned) <= max_chars:
@@ -1249,6 +1283,8 @@ def handle_pretool(data: dict[str, object]) -> dict[str, object]:
         return handle_pretool_command(data)
     if tool_name == "read_file":
         return handle_pretool_read(data)
+    if tool_name in {"edit_file", "write_file"}:
+        return handle_pretool_write(data)
     return {"decision": "allow"}
 
 
@@ -1261,6 +1297,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("pretool", help="Generic PreToolUse dispatcher")
     sub.add_parser("pretool-command", help="PreToolUse handler for run_command")
     sub.add_parser("pretool-read", help="PreToolUse handler for read_file")
+    sub.add_parser("pretool-write", help="PreToolUse handler for edit_file|write_file")
     sub.add_parser("posttool", help="PostToolUse handler for edit_file|write_file")
     sub.add_parser("posttool-read", help="PostToolUse handler for read_file")
     sub.add_parser("preinvocation", help="PreInvocation per-ticket turn circuit breaker")
@@ -1271,6 +1308,7 @@ _HANDLERS = {
     "pretool": handle_pretool,
     "pretool-command": handle_pretool_command,
     "pretool-read": handle_pretool_read,
+    "pretool-write": handle_pretool_write,
     "posttool": handle_posttool,
     "posttool-read": handle_posttool_read,
     "preinvocation": handle_preinvocation,

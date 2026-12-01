@@ -161,24 +161,68 @@ def test_kb_add_note_sanitises_tags_and_frontmatter(tmp_path: Path) -> None:
     assert note.body == "Body text stays intact."
 
 
+def test_kb_add_and_load_allows_symlinked_kb_root_directory(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real_kb = tmp_path / "real-kb"
+    real_kb.mkdir()
+    sym_root = tmp_path / "sym-root"
+    sym_root.symlink_to(real_kb)
+
+    note_path = kb.add_note(
+        sym_root,
+        kind="retro",
+        title="Symlinked KB Root Works",
+        tags=["kb", "retro"],
+        project="groundhog-agency",
+        body="Writes cleanly when ~/.agency-kb is a symlink to a real directory.",
+    )
+    assert note_path.is_file()
+    assert note_path.parent == real_kb.resolve() / "retros"
+
+    notes = kb.load_notes(sym_root)
+    assert len(notes) == 1
+    assert notes[0].title == "Symlinked KB Root Works"
+
+    assert kb.main(["--kb-dir", str(sym_root), "search", "symlinked", "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert len(rows) == 1 and rows[0]["kind"] == "retro"
+
+
 def test_kb_add_note_refuses_symlink_targets(tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
 
-    # Symlinked KB root.
-    sym_root = tmp_path / "sym-root"
-    sym_root.symlink_to(outside)
+    # Dangling symlinked KB root.
+    dangling_root_target = tmp_path / "missing-kb"
+    dangling_root = tmp_path / "dangling-root"
+    dangling_root.symlink_to(dangling_root_target)
     with pytest.raises(ValueError, match="symlink"):
-        kb.add_note(sym_root, kind="pattern", title="Blocked", body="nope")
-    assert list(outside.iterdir()) == []
+        kb.add_note(dangling_root, kind="pattern", title="Blocked", body="nope")
+    assert not dangling_root_target.exists()
 
-    # Symlinked kind subfolder.
+    # Symlinked KB root pointing to a regular file instead of a directory.
+    file_target = outside / "not-a-dir.txt"
+    file_target.write_text("keep", encoding="utf-8")
+    file_root = tmp_path / "file-root"
+    file_root.symlink_to(file_target)
+    with pytest.raises(ValueError, match="symlink"):
+        kb.add_note(file_root, kind="pattern", title="Blocked", body="nope")
+    assert file_target.read_text(encoding="utf-8") == "keep"
+
+    # Symlinked kind subfolder (both direct root and symlinked root).
     root = tmp_path / "kb"
     root.mkdir()
     (root / "patterns").symlink_to(outside)
     with pytest.raises(ValueError, match="symlink"):
         kb.add_note(root, kind="pattern", title="Blocked", body="nope")
-    assert list(outside.iterdir()) == []
+    assert list(outside.iterdir()) == [file_target]
+
+    sym_to_root = tmp_path / "sym-to-kb"
+    sym_to_root.symlink_to(root)
+    with pytest.raises(ValueError, match="symlink"):
+        kb.add_note(sym_to_root, kind="pattern", title="Blocked", body="nope")
+    assert list(outside.iterdir()) == [file_target]
 
     # Symlinked note destination (both existing target and dangling symlink).
     clean_root = tmp_path / "kb-clean"

@@ -88,9 +88,12 @@ def test_hooks_json_schema_matches_antigravity_contract() -> None:
 
     # Matcher-based events: PreToolUse and PostToolUse
     pre_tool = group["PreToolUse"]
-    assert isinstance(pre_tool, list) and len(pre_tool) == 2
+    assert isinstance(pre_tool, list) and len(pre_tool) == 3
     matchers = {entry["matcher"]: entry for entry in pre_tool}
-    assert set(matchers) == {"run_command", "read_file"}
+    assert set(matchers) == {"run_command", "read_file", "edit_file|write_file"}
+    write_entry = matchers["edit_file|write_file"]
+    assert write_entry["hooks"][0]["command"] == "python3 -I ./agy_hooks.py pretool-write"
+    assert write_entry["hooks"][0]["timeout"] == 10
     for entry in pre_tool:
         assert isinstance(entry["hooks"], list) and entry["hooks"]
         for handler in entry["hooks"]:
@@ -1851,3 +1854,236 @@ def test_mixed_version_multiroot_read_does_not_self_deny(tmp_path: Path) -> None
     }
     assert _legacy_pretool_read(payload_with_id) == {"decision": "allow"}
     assert agy.handle_pretool_read(payload_with_id) == {"decision": "allow"}
+
+
+# ------------------------------------------------------------------ PreToolUse: edit_file|write_file
+
+
+@pytest.mark.parametrize("tool_name", ["edit_file", "write_file"])
+@pytest.mark.parametrize("is_subagent", [False, True])
+@pytest.mark.parametrize("cred_path", ["~/.ssh/id_rsa", "~/.aws/credentials", "/home/u/.netrc"])
+def test_pretool_write_denies_credential_paths_for_all_sessions(
+    tmp_path: Path,
+    tool_name: str,
+    is_subagent: bool,
+    cred_path: str,
+) -> None:
+    agy = _load()
+    payload: dict[str, object] = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(tmp_path),
+        "isSubagent": is_subagent,
+        "toolCall": {"name": tool_name, "args": {"Path": cred_path}},
+    }
+    res = agy.handle_pretool_write(payload)
+    assert res["decision"] == "deny"
+    assert "credential" in str(res["reason"]).lower()
+
+
+@pytest.mark.parametrize("tool_name", ["edit_file", "write_file"])
+@pytest.mark.parametrize(
+    "protected",
+    [
+        ".claude/settings.json",
+        ".agents/hooks.json",
+        ".github/workflows/ci.yml",
+        ".git/config",
+        ".agency/state.json",
+        ".mcp.json",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "STATUS.md",
+    ],
+)
+def test_pretool_write_denies_protected_paths_for_subagent_allows_for_main(
+    tmp_path: Path,
+    tool_name: str,
+    protected: str,
+) -> None:
+    agy = _load()
+    sub_payload: dict[str, object] = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(tmp_path),
+        "isSubagent": True,
+        "toolCall": {"name": tool_name, "args": {"Path": str(tmp_path / protected)}},
+    }
+    sub_res = agy.handle_pretool_write(sub_payload)
+    assert sub_res["decision"] == "deny"
+    assert "maintainer" in str(sub_res["reason"]).lower()
+
+    main_payload: dict[str, object] = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(tmp_path),
+        "toolCall": {"name": tool_name, "args": {"Path": str(tmp_path / protected)}},
+    }
+    assert agy.handle_pretool_write(main_payload) == {"decision": "allow"}
+
+
+@pytest.mark.parametrize("tool_name", ["edit_file", "write_file"])
+def test_pretool_write_allows_normal_project_files_for_subagent(
+    tmp_path: Path,
+    tool_name: str,
+) -> None:
+    agy = _load()
+    payload: dict[str, object] = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(tmp_path),
+        "isSubagent": True,
+        "toolCall": {"name": tool_name, "args": {"Path": str(tmp_path / "src" / "app.py")}},
+    }
+    assert agy.handle_pretool_write(payload) == {"decision": "allow"}
+
+
+def test_pretool_write_normalises_traversal_and_symlinks(tmp_path: Path) -> None:
+    agy = _load()
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    agents_md = tmp_path / "AGENTS.md"
+    agents_md.write_text("# rules\n", encoding="utf-8")
+    link_to_protected = src_dir / "notes.md"
+    link_to_protected.symlink_to(agents_md)
+
+    fake_ssh = tmp_path / "home" / ".ssh"
+    fake_ssh.mkdir(parents=True)
+    key_file = fake_ssh / "id_ed25519"
+    key_file.write_text("secret\n", encoding="utf-8")
+    link_to_cred = src_dir / "pub.txt"
+    link_to_cred.symlink_to(key_file)
+
+    # Path traversal to protected file denied for subagent.
+    trav = agy.handle_pretool_write(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "isSubagent": True,
+            "toolCall": {"name": "edit_file", "args": {"Path": "src/../.github/workflows/ci.yml"}},
+        }
+    )
+    assert trav["decision"] == "deny"
+
+    # Symlink to protected file denied for subagent, allowed for main.
+    sym_sub = agy.handle_pretool_write(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "isSubagent": True,
+            "toolCall": {"name": "write_file", "args": {"Path": str(link_to_protected)}},
+        }
+    )
+    assert sym_sub["decision"] == "deny"
+    sym_main = agy.handle_pretool_write(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "toolCall": {"name": "write_file", "args": {"Path": str(link_to_protected)}},
+        }
+    )
+    assert sym_main == {"decision": "allow"}
+
+    # Symlink to credential path denied even for main orchestrator.
+    sym_cred = agy.handle_pretool_write(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "toolCall": {"name": "write_file", "args": {"Path": str(link_to_cred)}},
+        }
+    )
+    assert sym_cred["decision"] == "deny"
+    assert "credential" in str(sym_cred["reason"]).lower()
+
+
+def test_pretool_write_honours_duplicate_workspace_hook(tmp_path: Path) -> None:
+    repo_a = tmp_path / "repo_a"
+    repo_b = tmp_path / "repo_b"
+    hooks_dir = AGY_HOOKS_PATH.parent
+    hooks_json_src = hooks_dir.parent.parent / "core" / "hooks.json"
+    for r in (repo_a, repo_b):
+        agents = r / ".agents"
+        agents.mkdir(parents=True)
+        for fname in ("agy_hooks.py", "gtq.py", "repomap.py", "trim.py"):
+            (agents / fname).write_text((hooks_dir / fname).read_text(encoding="utf-8"), encoding="utf-8")
+        (agents / "hooks.json").write_text(hooks_json_src.read_text(encoding="utf-8"), encoding="utf-8")
+
+    payload = json.dumps(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(repo_a),
+            "workspacePaths": [str(repo_a), str(repo_b)],
+            "isSubagent": True,
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo_a / "AGENTS.md")}},
+        }
+    )
+    primary = subprocess.run(
+        [sys.executable, "-I", "./agy_hooks.py", "pretool-write"],
+        input=payload,
+        cwd=repo_a / ".agents",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    secondary = subprocess.run(
+        [sys.executable, "-I", "./agy_hooks.py", "pretool-write"],
+        input=payload,
+        cwd=repo_b / ".agents",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert primary.returncode == 0, primary.stderr
+    assert secondary.returncode == 0, secondary.stderr
+    assert json.loads(primary.stdout)["decision"] == "deny"
+    assert json.loads(secondary.stdout) == {"decision": "allow"}
+
+
+@pytest.mark.parametrize("tool_name", ["edit_file", "write_file"])
+def test_generic_pretool_dispatches_edit_and_write(tmp_path: Path, tool_name: str) -> None:
+    agy = _load()
+    denied = agy.handle_pretool(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "isSubagent": True,
+            "toolCall": {"name": tool_name, "args": {"Path": str(tmp_path / "AGENTS.md")}},
+        }
+    )
+    assert denied["decision"] == "deny"
+
+    allowed = agy.handle_pretool(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "isSubagent": True,
+            "toolCall": {"name": tool_name, "args": {"Path": str(tmp_path / "src" / "ok.py")}},
+        }
+    )
+    assert allowed == {"decision": "allow"}
+
+
+def test_pretool_write_cli_fails_closed_on_bad_input_and_unexpected_exception(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    proc = subprocess.run(
+        [sys.executable, "-I", str(AGY_HOOKS_PATH), "pretool-write"],
+        input="{not valid json",
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    out = json.loads(proc.stdout)
+    assert out["decision"] == "deny"
+
+    agy = _load()
+
+    def _boom(_data: dict[str, object]) -> dict[str, object]:
+        raise RuntimeError("boom")
+
+    monkeypatch.setitem(agy._HANDLERS, "pretool-write", _boom)
+    monkeypatch.setattr(agy, "_read_stdin_json", lambda: {"toolCall": {"name": "write_file", "args": {}}})
+    assert agy.main(["pretool-write"]) == 0
+    err_out = json.loads(capsys.readouterr().out)
+    assert err_out["decision"] == "deny"
+    assert "RuntimeError" in str(err_out["reason"])

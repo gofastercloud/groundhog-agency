@@ -312,3 +312,45 @@ def test_hooks_parse_on_python_39(name: str) -> None:
     src = (Path(str(gtq.__file__)).parent / name).read_text()
     ast.parse(src, feature_version=(3, 9))
     assert "pairwise" not in src.replace("# pairwise needs 3.10", "")
+
+
+def test_security_md_platform_security_matrix() -> None:
+    """SECURITY.md documents the multi-platform enforcement matrix and pretool-write."""
+    import re
+
+    root = Path(__file__).resolve().parents[1]
+    security = (root / "SECURITY.md").read_text(encoding="utf-8")
+
+    assert "## Platform Security Matrix" in security
+    matrix_section = security.split("## Platform Security Matrix", 1)[1].split("\n## ", 1)[0]
+    for term in (
+        "Claude Code",
+        "Antigravity",
+        "Codex",
+        "OS sandbox",
+        "PreToolUse",
+        "pretool-write",
+        "workspace-write",
+        "Turn & usage limits",
+        "Role tool enforcement",
+        "precheck.py",
+        "ops.py ship",
+        "agent-git",
+        "agent-gh",
+        "agent-box",
+        "CODEOWNERS",
+        "reduced local-hook posture",
+    ):
+        assert term.lower() in matrix_section.lower(), f"Platform Security Matrix missing {term!r}"
+    assert re.search(r"edit_file\\?\|write_file", matrix_section)
+    assert "pretool-write" in security.split("### 2b.", 1)[1]
+
+
+def test_readme_clarifies_openai_yaml_user_invoked_skills() -> None:
+    """README.md clarifies agents/openai.yaml covers the 3 user-invoked skills."""
+    root = Path(__file__).resolve().parents[1]
+    readme = (root / "README.md").read_text(encoding="utf-8")
+
+    assert "agents/openai.yaml" in readme
+    for skill in ("spec", "full-auto", "architect"):
+        assert skill in readme, f"README.md missing {skill!r}"

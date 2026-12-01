@@ -404,3 +404,24 @@ def test_cli_isolated_subprocess_execution(repo: Path) -> None:
     data = json.loads(proc.stdout.strip())
     assert data["passed"] is True
     assert data["ticket"] == "19"
+
+
+def test_tdd_test_file_outside_expected_files_is_allowed_with_note(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    precheck = _load()
+    monkeypatch.setattr(precheck.shutil, "which", lambda _name: None)
+
+    branch = "agent/implementer/t-20-tdd"
+    _git(repo, "switch", "-qc", branch)
+    (repo / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n\n# tdd\n")
+    (repo / "tests" / "test_docs_site.py").write_text("def test_hero() -> None:\n    assert True\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qam", "feat with tdd test")
+    _git(repo, "switch", "-q", "main")
+
+    body = "## Expected files\n- `app.py`\n"
+    res = precheck.run_precheck(20, branch, project=repo, verify="true", ticket_body=body)
+    assert res["passed"] is True, res["blockers"]
+    assert res["blockers"] == []
+    assert any("tests/test_docs_site.py" in n for n in res["notes"])

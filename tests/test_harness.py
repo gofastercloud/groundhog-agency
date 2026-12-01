@@ -356,6 +356,7 @@ def test_install_non_claude_vendors_include_agents_tools(tmp_path: Path, vendor:
     repo = make_repo(tmp_path)
     installer.install(repo, vendors=(vendor,))
     for tool in (
+        "dash.py",
         "kb.py",
         "gtq.py",
         "ops.py",
@@ -387,11 +388,11 @@ def test_install_claude_vendor_includes_wave_tools_without_agents_dir(tmp_path: 
         "precheck.py",
         "repomap.py",
         "trim.py",
-        "agy_hooks.py",
     ):
         dst = repo / ".claude" / "hooks" / tool
         assert dst.is_file(), tool
         assert dst.read_bytes() == (HARNESS / ".claude" / "hooks" / tool).read_bytes()
+    assert not (repo / ".claude" / "hooks" / "agy_hooks.py").exists()
     assert not (repo / ".agents").exists()
 
 
@@ -777,13 +778,13 @@ def test_roles_and_skills_enforce_bare_allowlist_clis() -> None:
     agents_block = (HARNESS / "templates" / "agents-block.md").read_text(encoding="utf-8")
     assert "agency-gtq" in agents_block and "agency-kb" in agents_block and "agency-install" in agents_block
 
-    # researcher has no shell, so the CLI rules don't apply to it (checked separately below).
+    # researcher (all platforms) and Claude Code scout have no shell, so CLI rules don't apply to them.
     role_files = [
         p
         for p in (*(HARNESS / "core" / "roles").glob("*.md"), *(HARNESS / ".claude" / "agents").glob("*.md"))
-        if p.stem != "researcher"
+        if p.stem != "researcher" and p != HARNESS / ".claude" / "agents" / "scout.md"
     ]
-    assert len(role_files) == 6
+    assert len(role_files) == 5
     for path in role_files:
         text = path.read_text(encoding="utf-8")
         assert "| tail -50" not in text, path
@@ -1552,3 +1553,114 @@ def test_medium_default_model_tiering_and_50k_rule() -> None:
         assert "`M` (or unspecified): `pro`" not in text, path
         assert "`M` → `pro`" not in text, path
         assert "M` → `sonnet`/`medium`, `pro` on Antigravity" not in text, path
+
+
+def test_install_antigravity_codex_subset_includes_dash_without_claude(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    installer.install(repo, vendors=("antigravity", "codex"))
+    dash = repo / ".agents" / "dash.py"
+    assert dash.is_file()
+    assert dash.read_bytes() == (HARNESS / ".claude" / "hooks" / "dash.py").read_bytes()
+    assert not (repo / ".claude").exists()
+
+
+def test_install_codeowners_warns_when_agents_or_claude_missing(tmp_path: Path) -> None:
+    # Missing /.agents/ when want_agents is True
+    repo_a = make_repo(tmp_path / "a")
+    (repo_a / ".github").mkdir()
+    (repo_a / ".github" / "CODEOWNERS").write_text("/.claude/ @me\n", encoding="utf-8")
+    res_all = installer.install(repo_a, owner="@me")
+    assert any("CODEOWNERS" in n and "/.agents/" in n for n in res_all.notes)
+    res_codex = installer.install(repo_a, owner="@me", vendors=("codex",))
+    assert any("CODEOWNERS" in n and "/.agents/" in n for n in res_codex.notes)
+    res_claude_only = installer.install(repo_a, owner="@me", vendors=("claude",))
+    assert not any("CODEOWNERS" in n for n in res_claude_only.notes)
+
+    # Missing /.claude/ when want_claude is True
+    repo_b = make_repo(tmp_path / "b")
+    (repo_b / ".github").mkdir()
+    (repo_b / ".github" / "CODEOWNERS").write_text("/.agents/ @me\n", encoding="utf-8")
+    res_b_all = installer.install(repo_b, owner="@me")
+    assert any("CODEOWNERS" in n and "/.claude/" in n for n in res_b_all.notes)
+    res_b_codex = installer.install(repo_b, owner="@me", vendors=("codex",))
+    assert not any("CODEOWNERS" in n for n in res_b_codex.notes)
+
+    # Both present -> no warning
+    repo_c = make_repo(tmp_path / "c")
+    (repo_c / ".github").mkdir()
+    (repo_c / ".github" / "CODEOWNERS").write_text("/.claude/ @me\n/.agents/ @me\n", encoding="utf-8")
+    res_c = installer.install(repo_c, owner="@me")
+    assert not any("CODEOWNERS" in n for n in res_c.notes)
+
+
+def test_ship_install_pr_body_reflects_vendors_and_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = make_repo(tmp_path)
+    cmds: list[list[str]] = []
+
+    def fake_which(name: str) -> str | None:
+        return f"/usr/local/bin/{name}" if name in {"agent-git", "agent-gh"} else None
+
+    def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        cmds.append(cmd)
+        if cmd[1] == "status":
+            return subprocess.CompletedProcess(cmd, 0, "A  .agents/dash.py\n", "")
+        if cmd[1:3] == ["pr", "create"]:
+            return subprocess.CompletedProcess(cmd, 0, "https://github.com/org/repo/pull/42\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(installer.shutil, "which", fake_which)
+    monkeypatch.setattr(installer.subprocess, "run", fake_run)
+
+    res = installer.install(repo, owner="@me", vendors=("codex",))
+    installer.ship_install_pr(repo, "human-review", paths=res.paths, vendors=("codex",))
+    pr_cmd = next(c for c in cmds if c[1:3] == ["pr", "create"])
+    body = pr_cmd[pr_cmd.index("--body") + 1]
+    assert ".agents/" in body
+    assert ".claude/" not in body
+    assert "codex" in body
+
+
+def test_install_check_mode_reports_clean_and_drift(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = make_repo(tmp_path)
+    installer.install(repo, vendors=("codex",))
+
+    # Clean repo exits 0
+    assert installer.main([str(repo), "--vendors", "codex", "--check"]) == 0
+    out = capsys.readouterr().out
+    assert "drift" not in out.lower() or "no drift" in out.lower()
+
+    # Differing harness file exits 1 and is not modified
+    dash = repo / ".agents" / "dash.py"
+    dash.write_text("# modified locally\n", encoding="utf-8")
+    assert installer.main([str(repo), "--vendors", "codex", "--check"]) == 1
+    out = capsys.readouterr().out
+    assert ".agents/dash.py" in out
+    assert dash.read_text(encoding="utf-8") == "# modified locally\n"
+
+    # Missing harness file exits 1
+    dash.unlink()
+    assert installer.main([str(repo), "--vendors", "codex", "--check"]) == 1
+    out = capsys.readouterr().out
+    assert ".agents/dash.py" in out
+    assert not dash.exists()
+
+    # Claude-only check mode
+    repo_c = make_repo(tmp_path / "claude")
+    installer.install(repo_c, vendors=("claude",))
+    assert installer.main([str(repo_c), "--vendors", "claude", "--check"]) == 0
+    (repo_c / ".claude" / "hooks" / "gtq.py").write_text("# drifted\n", encoding="utf-8")
+    assert installer.main([str(repo_c), "--vendors", "claude", "--check"]) == 1
+    out = capsys.readouterr().out
+    assert ".claude/hooks/gtq.py" in out
+
+
+def test_usage_documents_agents_dash_and_check_flag() -> None:
+    usage = (ROOT / "USAGE.md").read_text(encoding="utf-8")
+    assert ".agents/dash.py" in usage
+    assert ".claude/hooks/dash.py" in usage
+    assert "agency-dash" in usage
+    assert "--check" in usage

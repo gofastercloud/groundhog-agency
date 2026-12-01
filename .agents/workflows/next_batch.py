@@ -1,3 +1,4 @@
+# ruff: noqa
 """Antigravity run_workflow batch script for /next and /next-all.
 
 Installed to .agents/workflows/next_batch.py by install.py.
