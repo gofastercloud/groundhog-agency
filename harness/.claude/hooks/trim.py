@@ -13,10 +13,13 @@ Stdlib only (Python 3.9+).
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -486,6 +489,82 @@ def parse_args(argv: Sequence[str]) -> tuple[list[str], int]:
     return [], max_chars
 
 
+def _resolve_agency_root(cwd: Path) -> Path:
+    """Resolve the repository root that owns ``.agency/`` via ``git --git-common-dir``."""
+    try:
+        resolved = cwd.resolve()
+    except OSError:
+        return cwd
+    if not resolved.is_dir():
+        return cwd
+    try:
+        proc = subprocess.Popen(
+            ["git", "-C", str(resolved), "rev-parse", "--git-common-dir"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        out, _ = proc.communicate(timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return cwd
+    if proc.returncode != 0:
+        return cwd
+    raw = out.strip()
+    if not raw:
+        return cwd
+    common = Path(raw)
+    if not common.is_absolute():
+        common = resolved / common
+    try:
+        common_resolved = common.resolve()
+    except OSError:
+        return cwd
+    if common_resolved.name == ".git" and common_resolved.parent.is_dir():
+        return common_resolved.parent
+    return cwd
+
+
+def _log_trim_saved(
+    cmd: Sequence[str],
+    *,
+    raw_chars: int,
+    trimmed_chars: int,
+    saved_chars: int,
+    cwd: Path | None = None,
+) -> None:
+    """Best-effort append of a ``trim_saved`` event to ``.agency/events.jsonl``."""
+    if saved_chars <= 0:
+        return
+    try:
+        root = _resolve_agency_root(cwd if cwd is not None else Path.cwd())
+        agency = root / ".agency"
+        if agency.is_symlink():
+            return
+        agency.mkdir(mode=0o700, exist_ok=True)
+        if agency.resolve().parent != root.resolve():
+            return
+        if agency.stat().st_mode & 0o077:
+            os.chmod(agency, 0o700)
+        events_path = agency / "events.jsonl"
+        if events_path.is_symlink():
+            return
+        record = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "event": "trim_saved",
+            "raw_chars": raw_chars,
+            "trimmed_chars": trimmed_chars,
+            "saved_chars": saved_chars,
+            "cmd": " ".join(cmd[:4])[:120],
+        }
+        line = json.dumps(record, separators=(",", ":")) + "\n"
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(events_path, flags, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fh.write(line)
+    except Exception:
+        return
+
+
 def run_trimmed(cmd: Sequence[str], max_chars: int = MAX_CHARS) -> int:
     """Execute ``cmd`` (via ``rtk`` when available and supported, else stdlib compression)."""
     rtk_bin = find_rtk()
@@ -511,9 +590,14 @@ def run_trimmed(cmd: Sequence[str], max_chars: int = MAX_CHARS) -> int:
         sys.stderr.write(f"trim.py: failed to execute {cmd[0]}: {exc}\n")
         return 126
 
-    out_text, err_text = _balance_streams(
-        proc.stdout or "", proc.stderr or "", cmd, proc.returncode, max_chars
-    )
+    raw_out = proc.stdout or ""
+    raw_err = proc.stderr or ""
+    out_text, err_text = _balance_streams(raw_out, raw_err, cmd, proc.returncode, max_chars)
+    raw_chars = len(raw_out) + len(raw_err)
+    trimmed_chars = len(out_text) + len(err_text)
+    saved_chars = raw_chars - trimmed_chars
+    if saved_chars > 0:
+        _log_trim_saved(cmd, raw_chars=raw_chars, trimmed_chars=trimmed_chars, saved_chars=saved_chars)
     if out_text:
         sys.stdout.write(out_text)
     if err_text:

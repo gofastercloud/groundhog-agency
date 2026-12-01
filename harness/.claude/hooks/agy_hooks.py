@@ -539,16 +539,8 @@ def _duplicate_read_reason(raw_path: str, req_start: int, req_end: int | None, i
 
 
 def _existing_agency_dir(project: Path) -> Path | None:
-    """Return ``<project>/.agency`` if it already exists safely, without creating it."""
-    d = project / ".agency"
-    try:
-        if d.is_symlink() or not d.is_dir():
-            return None
-        if d.resolve().parent != project.resolve():
-            return None
-    except OSError:
-        return None
-    return d
+    """Return ``<agency_root>/.agency`` if it already exists safely, without creating it."""
+    return gtq.existing_agency_dir(project)
 
 
 def _read_path_key(project: Path, resolved: Path) -> str:
@@ -745,6 +737,13 @@ def handle_pretool_read(data: dict[str, object]) -> dict[str, object]:
                     f"Re-call read_file with StartLine and EndLine.\n"
                     f"repomap.py outline {raw_path}:\n{outline}"
                 )
+                gtq.append_event(
+                    project,
+                    "read_limit_block",
+                    path=_read_path_key(project, resolved),
+                    lines=line_count,
+                    span=span,
+                )
                 return {"decision": "deny", "reason": reason}
 
     deny_reason = _check_duplicate_read(
@@ -759,6 +758,13 @@ def handle_pretool_read(data: dict[str, object]) -> dict[str, object]:
         line_count=line_count,
     )
     if deny_reason is not None:
+        gtq.append_event(
+            project,
+            "read_dedup_block",
+            path=_read_path_key(project, resolved),
+            start_line=req_start,
+            end_line=req_end,
+        )
         return {"decision": "deny", "reason": deny_reason}
     return {"decision": "allow"}
 

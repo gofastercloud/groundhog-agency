@@ -2417,3 +2417,86 @@ def test_pretool_write_cli_fails_closed_on_bad_input_and_unexpected_exception(
     err_out = json.loads(capsys.readouterr().out)
     assert err_out["decision"] == "deny"
     assert "RuntimeError" in str(err_out["reason"])
+
+
+# ------------------------------------------------------------------ worktree .agency & telemetry
+
+
+def test_worktree_resolves_agency_dir_via_git_common_dir_and_falls_back_in_non_git(
+    repo: Path, tmp_path: Path
+) -> None:
+    agy = _load()
+    wt = tmp_path / "linked-wt"
+    _git(repo, "worktree", "add", "-q", "-b", "agent/implementer/t-109-wt", str(wt))
+
+    resolved_wt = agy._safe_agency_dir(wt)
+    assert resolved_wt == (repo / ".agency").resolve()
+    assert (repo / ".agency").is_dir()
+    assert not (wt / ".agency").exists()
+    assert agy._existing_agency_dir(wt) == (repo / ".agency").resolve()
+
+    # Non-git directory falls back cleanly to <dir>/.agency.
+    non_git = tmp_path / "plain-dir"
+    non_git.mkdir()
+    assert agy._existing_agency_dir(non_git) is None
+    resolved_plain = agy._safe_agency_dir(non_git)
+    assert resolved_plain == (non_git / ".agency").resolve()
+    assert agy._existing_agency_dir(non_git) == (non_git / ".agency").resolve()
+
+
+def test_pretool_read_logs_limit_and_dedup_blocks_to_primary_events_jsonl(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agy = _load()
+    wt = tmp_path / "wt-events"
+    _git(repo, "worktree", "add", "-q", "-b", "agent/implementer/t-109-events", str(wt))
+
+    _make_python_file(wt / "big.py", 70)  # 280 lines
+    small = wt / "small.py"
+    small.write_text("x = 1\ny = 2\n", encoding="utf-8")
+
+    # 1. >250-line unbounded read -> read_limit_block logged in primary repo's .agency/events.jsonl
+    limit_res = agy.handle_pretool_read(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(wt),
+            "conversationId": "conv-telemetry",
+            "toolCall": {"name": "read_file", "args": {"Path": "big.py"}},
+        }
+    )
+    assert limit_res["decision"] == "deny"
+    assert not (wt / ".agency").exists()
+
+    # 2. First read of small.py allowed & recorded, second read denied -> read_dedup_block logged.
+    small_pre = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(wt),
+        "conversationId": "conv-telemetry",
+        "toolCall": {"name": "read_file", "args": {"Path": "small.py"}},
+    }
+    assert agy.handle_pretool_read(small_pre) == {"decision": "allow"}
+    assert agy.handle_posttool_read(small_pre | {"hookEventName": "PostToolUse"}) == {}
+    dedup_res = agy.handle_pretool_read(small_pre)
+    assert dedup_res["decision"] == "deny"
+
+    events_file = repo / ".agency" / "events.jsonl"
+    assert events_file.is_file()
+    records = [
+        json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    assert [r["event"] for r in records] == ["read_limit_block", "read_dedup_block"]
+    assert records[0]["path"] == "big.py"
+    assert records[0]["lines"] == 280
+    assert records[1]["path"] == "small.py"
+
+    # 3. Best-effort: I/O error during event logging must never break pretool-read denial.
+    monkeypatch.setattr(agy.gtq, "agency_dir", lambda _p: (_ for _ in ()).throw(OSError("disk full")))
+    still_denied = agy.handle_pretool_read(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(wt),
+            "conversationId": "conv-telemetry",
+            "toolCall": {"name": "read_file", "args": {"Path": "big.py"}},
+        }
+    )
+    assert still_denied["decision"] == "deny"

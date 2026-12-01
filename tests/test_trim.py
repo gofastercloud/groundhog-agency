@@ -471,3 +471,113 @@ def test_many_diagnostic_lines_still_capped_at_4000_chars() -> None:
     assert len(out) <= 4000
     assert "src/mod_000.py:1:1: F401" in out
     assert "Found 150 errors." in out
+
+
+def test_trim_logs_trim_saved_event_to_agency_events_jsonl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    trim = _load_trim()
+    non_git = tmp_path / "plain"
+    non_git.mkdir()
+    monkeypatch.chdir(non_git)
+    monkeypatch.setattr(trim.shutil, "which", lambda _name: None)
+
+    passing_pytest = (
+        "============================= test session starts ==============================\n"
+        "platform darwin -- Python 3.13.1, pytest-8.4.2\n"
+        "collected 12 items\n\n"
+        "tests/test_a.py ............                                             [100%]\n\n"
+        "============================== 12 passed in 0.14s ==============================\n"
+    )
+    monkeypatch.setattr(
+        trim.subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, stdout=passing_pytest, stderr=""),
+    )
+    assert trim.main(["--", "pytest", "-q"]) == 0
+    capsys.readouterr()
+
+    events_file = non_git / ".agency" / "events.jsonl"
+    assert events_file.is_file()
+    records = [
+        json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    assert len(records) == 1
+    rec = records[0]
+    assert rec["event"] == "trim_saved"
+    assert rec["raw_chars"] == len(passing_pytest)
+    assert rec["trimmed_chars"] < rec["raw_chars"]
+    assert rec["saved_chars"] == rec["raw_chars"] - rec["trimmed_chars"]
+    assert rec["saved_chars"] > 0
+    assert rec["cmd"] == "pytest -q"
+
+    # Zero savings -> must not append an event.
+    monkeypatch.setattr(
+        trim.subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr=""),
+    )
+    assert trim.main(["--", "echo", "ok"]) == 0
+    capsys.readouterr()
+    after_zero = [line for line in events_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(after_zero) == 1
+
+    # Best-effort: symlinked/unwritable events.jsonl must never break tool execution or exit code.
+    events_file.unlink()
+    events_file.symlink_to(tmp_path / "nowhere")
+    monkeypatch.setattr(
+        trim.subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 5, stdout=passing_pytest, stderr=""),
+    )
+    assert trim.main(["--", "pytest", "-q"]) == 5
+
+
+def test_trim_resolves_worktree_events_to_primary_repo_agency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+    import os
+
+    trim = _load_trim()
+    env = os.environ | {
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.invalid",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.invalid",
+    }
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=primary, check=True, env=env)
+    (primary / "a.txt").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=primary, check=True, env=env)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=primary, check=True, env=env)
+    wt = tmp_path / "wt"
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", "t-109-trim", str(wt)], cwd=primary, check=True, env=env
+    )
+
+    monkeypatch.chdir(wt)
+    monkeypatch.setattr(trim.shutil, "which", lambda _name: None)
+    verbose = "\n".join(f"line {i:04d} " + ("x" * 60) for i in range(120)) + "\n"
+    monkeypatch.setattr(
+        trim.subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, stdout=verbose, stderr=""),
+    )
+    assert trim.main(["--", "cat", "big.log"]) == 0
+    capsys.readouterr()
+
+    assert not (wt / ".agency").exists()
+    events_file = primary / ".agency" / "events.jsonl"
+    assert events_file.is_file()
+    records = [
+        json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    assert len(records) == 1
+    assert records[0]["event"] == "trim_saved"
+    assert records[0]["saved_chars"] > 0
