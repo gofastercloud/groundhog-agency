@@ -2278,3 +2278,43 @@ def test_migrate_workspaces_detects_merged_prs_unless_offline(
         "agent/implementer/pr-reused",
         "agent/implementer/unmerged-no-pr",
     } == _local_branches(repo)
+
+
+def test_docs_cover_cow_workspaces_api_commits_migration_and_board() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    usage = (ROOT / "USAGE.md").read_text(encoding="utf-8")
+    security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+
+    for name, text in (("README.md", readme), ("USAGE.md", usage), ("SECURITY.md", security)):
+        assert ".ws/t-<N>" in text, f"{name} missing .ws/t-<N>"
+        assert "vcs-blind" in text.lower(), f"{name} missing VCS-blind subagent description"
+        assert "createCommitOnBranch" in text, f"{name} missing createCommitOnBranch"
+        assert "https" in text.lower() and "fallback" in text.lower(), f"{name} missing HTTPS fallback"
+        assert "--migrate-workspaces" in text, f"{name} missing --migrate-workspaces"
+        assert "agency-ops board" in text, f"{name} missing agency-ops board"
+        assert "board.db" in text, f"{name} missing board.db"
+
+    assert "workspace.py" in readme and "board.py" in readme and "board_ui.py" in readme
+    assert "agency-ops ws" in usage and "agency-ops sync --all" in usage
+    assert "--serve" in usage and "127.0.0.1" in usage
+    assert "--dry-run" in usage and "repos.json" in usage
+    assert "GIT_SUBAGENT_MUTATIONS" in security or "mutating" in security.lower()
+    assert "127.0.0.1" in security and "0600" in security
+
+
+def test_templates_and_orchestrator_reflect_cow_workspaces_and_board() -> None:
+    agents_block = (HARNESS / "templates" / "agents-block.md").read_text(encoding="utf-8")
+    orchestrator = (HARNESS / "core" / "orchestrator.md").read_text(encoding="utf-8")
+
+    assert len(agents_block.splitlines()) <= 25
+    assert ".ws/t-<N>" in agents_block
+    assert "ws" in agents_block
+    assert "board" in agents_block
+
+    assert len(orchestrator.splitlines()) <= 45
+    assert ".ws/t-<N>" in orchestrator
+    assert "agency-ops ws" in orchestrator
+    assert "agency-ops board" in orchestrator
+    assert "agency-ops sync --all" in orchestrator
+    assert "createCommitOnBranch" in orchestrator
+    assert "vcs-blind" in orchestrator.lower()

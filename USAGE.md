@@ -47,7 +47,7 @@ With Groundhog installed, `agency-install` automatically uses `agent-git`/`agent
 | Skill | What it does |
 |---|---|
 | `/spec <idea>` | Consults `~/.agency-kb` for past patterns and pitfalls, grills you (≤10 Qs), creates a `spec` issue + small vertical-slice tickets (`S`/`M`, acceptance criteria, expected files, blockers), and links all tickets from the spec issue via `agent-gh issue comment` (user-invoked only; Codex `allow_implicit_invocation: false`). |
-| `/next [N]` | Syncs `main` (`agent-git pull --ff-only --prune`), inspects open `agent-authored` PRs for failed CI checks (labelling failed tickets `needs-human`), then claims up to `N` (default 2, max 3) unblocked, file-disjoint `ready-for-agent` tickets authored by the trusted maintainer → packs ticket context via `repomap.py pack` → spawns `implementer`s in isolated worktrees → runs deterministic `precheck.py` gate → fresh-context `reviewer` grades each diff → logs verdict → ships PR (and queues `agent-gh pr merge --squash --auto --delete-branch` on autonomous repos). |
+| `/next [N]` | Syncs `main` (`agent-git pull --ff-only --prune`, updating `~/.agency/board.db`), inspects open `agent-authored` PRs for failed CI checks (labelling failed tickets `needs-human`), then claims up to `N` (default 2, max 3) unblocked, file-disjoint `ready-for-agent` tickets authored by the trusted maintainer → provisions git-free `.ws/t-<N>` CoW workspaces (`agency-ops ws create <N>`) → packs ticket context via `repomap.py pack` → spawns VCS-blind `implementer`s inside `.ws/t-<N>` → runs deterministic `precheck.py --ws` gate → fresh-context VCS-blind `reviewer` grades each diff → logs verdict → ships via `agency-ops ship <N> --ws .ws/t-<N>` (server-signed GitHub GraphQL `createCommitOnBranch` via `agent-gh`, or HTTPS git-clone fallback) and cleans `.ws/t-<N>` (queueing `agent-gh pr merge --squash --auto --delete-branch` on autonomous repos). |
 | `/next-all [max]` | Runs `/next` continuously batch-by-batch (default cap 10) until the backlog is drained, a blocker or human-review cap (3 draft PRs) is hit, or context/usage limits trigger. |
 | `/full-auto <idea>` | Opt-in one-shot mode (user-invoked only; Codex `allow_implicit_invocation: false`): consults KB + scouts repo, writes spec + `ready-for-agent` tickets without pausing, links tickets via `agent-gh issue comment`, drains them with `/next-all`, and finishes with `/retro`. |
 | `/architect [path]` | Surveys git-churn hotspots (via `.agents/workflows/architect_audit.py` on Antigravity) to find shallow modules, leaky abstractions, and deepening refactor candidates (never edits code directly; user-invoked only; Codex `allow_implicit_invocation: false`). |
@@ -58,9 +58,9 @@ With Groundhog installed, `agency-install` automatically uses `agent-git`/`agent
 
 ### Reviewer & Visual Acceptance Checks
 
-Every ticket branch is graded by a fresh-context, read-only `reviewer` with no build history:
+Every ticket workspace (`.ws/t-<N>`) is graded by a fresh-context, read-only, **VCS-blind** `reviewer` with no build history (both `implementer` and `reviewer` are blocked by `gtq.py` / `agy_hooks.py` from running mutating git commands):
 
-- **`precheck.py` fast-path**: when the orchestrator supplies a passing `precheck.py` receipt (`verify_ok: true`) and filtered diff, `reviewer` completes a **1–2 turn read-only spec and security audit** directly from the receipt, filtered diff, and targeted file reads — skipping redundant worktree setup and verify re-runs. It falls back to full temporary-worktree verification (inside offline `agent-box` by default when available) only when no passing receipt is provided.
+- **`precheck.py --ws` fast-path**: when the orchestrator supplies a passing `precheck.py` receipt (`verify_ok: true`) and filtered diff for `.ws/t-<N>`, `reviewer` completes a **1–2 turn read-only spec and security audit** directly from the receipt, filtered diff, and targeted file reads inside `.ws/t-<N>` — skipping redundant worktree setup and verify re-runs. When no passing receipt is supplied, `reviewer` inspects `.ws/t-<N>` read-only or fails asking the orchestrator to run `precheck.py --ws` (manual `.worktrees/review-t-<N>` verification remains available as a `--branch` fallback).
 - **Spec & standards**: checks the diff against every acceptance criterion, repository conventions (`AGENTS.md` / `CLAUDE.md`), security boundaries, and test quality.
 - **Visual acceptance check (UI / layout / media tickets)**: whenever a diff changes visible UI, styling, or rendered media, `implementer` must apply `/frontend-design` and attach desktop + mobile screenshot paths/notes, and `reviewer` inspects the rendered screenshots or clips directly (layout, contrast, alignment, overflow, font/scale caps, anti-slop clutter, hero composition) and returns `FAIL` on violations or missing visual verification.
 - **Protected-path rules**: edits to protected paths are an automatic `FAIL` **unless explicitly listed in the ticket's `## Expected files`**. In `gtq.py`, `DIFF_PROTECTED_PATH` anchors `.claude/`, `.agents/`, `.git/`, `.github/`, `.agency/`, `.mcp.json`, and `STATUS.md` at the repository root (so source fixtures or harness copies inside subdirectories are not falsely flagged), while keeping nested `AGENTS.md`, `CLAUDE.md`, and `CLAUDE.local.md` protected everywhere. Dependency manifests and lockfiles remain blocked unless listed in `## Expected files`.
@@ -90,17 +90,22 @@ The workflow remains vendor-agnostic while routing each runtime to its native in
 | **PR watch & digest scheduling** | `/schedule` & `/automation` | `/loop` | Codex cron |
 
 - **Workflows (`next_batch.py`, `research_batch.py`, `architect_audit.py`) vs `/swarm`:** on Antigravity, `run_workflow` scripts in `.agents/workflows/` fan out deterministic parallel work with structured JSON outputs:
-  - `next_batch.py` (or `/next` + `agency-ops` on Claude Code and Codex): parallelises **disjoint vertical-slice tickets** into separate isolated worktrees and PRs.
+  - `next_batch.py` (or `/next` + `agency-ops` on Claude Code and Codex): parallelises **disjoint vertical-slice tickets** into separate git-free `.ws/t-<N>` CoW workspaces (`cp -c -R` on macOS APFS, `cp --reflink=auto -R` on Linux, or stdlib copy fallback, recording base metadata in `.ws-meta.json`) and ships separate PRs via `agency-ops ship <N> --ws .ws/t-<N>`.
   - `research_batch.py`: runs budgeted parallel `/research` tracks with schema-validated findings and citations.
   - `architect_audit.py`: audits top git-churn hotspots in parallel for `/architect`.
   - Reserve `/swarm` for **tightly coupled single-PR work** where multiple agents must collaborate on one shared change.
-- **Deterministic orchestration & scheduled monitoring (`agency-ops`):** `agency-ops` is the bare wrapper for `ops.py` (falling back to `python3 -I .agents/ops.py` or `python3 -I .claude/hooks/ops.py` when absent). Core batch subcommands (`sync`, `pick`, `claim`, `ship`) replace multi-turn shell glue in `/next`, while `watch` (open PR/CI status without `git pull`) and `digest` (summarise verdict metrics, open issues, and open PRs in JSON or `--format markdown`) pair with Antigravity `/schedule` & `/automation`, Claude Code `/loop`, or Codex cron:
+- **Deterministic orchestration, CoW workspaces & Kanban board (`agency-ops`):** `agency-ops` is the bare wrapper for `ops.py` (falling back to `python3 -I .agents/ops.py` or `python3 -I .claude/hooks/ops.py` when absent). Core batch subcommands (`sync`, `sync --all`, `pick`, `claim`, `ws`, `ship`) replace multi-turn shell glue in `/next`: `ws create|diff|status|clean` manages `.ws/t-<N>` CoW workspaces, and `ship --ws` commits changes directly via GitHub GraphQL `createCommitOnBranch` (`agent-gh`, server-signed without local signing keys for up to 50 non-binary files / 25 MiB) or falls back to a temporary `--shared --no-checkout` clone with HTTPS origin rewrite + `agent-git push` (`git-fallback`). `board` (`--cli` / `--serve`), `watch` (open PR/CI status without `git pull`), and `digest` (summarise verdict metrics, open issues, and open PRs in JSON or `--format markdown`) pair with Antigravity `/schedule` & `/automation`, Claude Code `/loop`, or Codex cron:
 
 ```bash
 agency-ops sync
+agency-ops sync --all
 agency-ops pick --max 2
-agency-ops claim 42 --branch agent/implementer/t-42-slug
-agency-ops ship 42 --branch agent/implementer/t-42-slug --title "Fix bug (#42)" --body-file /tmp/pr-body.md
+agency-ops claim 42
+agency-ops ws create 42 --force
+agency-ops ws status
+agency-ops ship 42 --ws .ws/t-42 --verdict PASS --reason "all criteria met"
+agency-ops board
+agency-ops board --serve --port 8765
 agency-ops watch
 agency-ops watch --prs 42,43
 agency-ops digest --days 7 --format markdown
@@ -135,7 +140,7 @@ Prefer these bare, standalone commands whenever Groundhog or the harness is inst
 | `agent-gh` | Repo-scoped GitHub CLI via 1-hour GitHub App tokens |
 | `agency-kb` | Cross-project BM25 knowledge-base search and note creation |
 | `agency-gtq` | Verdict logging, factory quality metrics, and spend reports |
-| `agency-ops` | Deterministic orchestration (`sync`, `pick`, `claim`, `ship`, `watch`, `digest`, `handoff`) |
+| `agency-ops` | Deterministic orchestration (`sync`, `pick`, `claim`, `ws`, `ship`, `board`, `watch`, `digest`, `handoff`) |
 | `agency-install` | Repository harness onboarding (`install.py` wrapper) |
 | `make verify` | Repository lint, type-check, and test verification target |
 
@@ -171,14 +176,14 @@ Three stdlib-only scripts (installed to `.agents/` and `.claude/hooks/`) cut dis
 | Tool | Subcommands / Usage | What it does |
 |---|---|---|
 | `repomap.py` | `outline <file>`, `map [--budget 1500]`, `pack <N>` | Extracts `symbol:start-end` line ranges (AST for `.py`, regex for TS/JS/Go/Rust/MD), caches a token-budgeted repo symbol map in `.agency/repomap.txt`, and packs ticket `#N` + map + expected-file outlines into one compact prompt payload. |
-| `precheck.py` | `--ticket <N> --branch <ref> [--verify "make verify"]` | Zero-token deterministic pre-review gate: checks out the branch in a temporary worktree, runs verify (preferring offline `agent-box`), checks protected paths (`gtq.diff_problems`), `## Expected files` scope, and newly skipped/deleted tests, then prints a JSON receipt + filtered diff for `reviewer`'s 1–2 turn fast-path. |
+| `precheck.py` | `--ticket <N> --ws .ws/t-<N>` (or `--branch <ref>`) `[--verify "make verify"]` | Zero-token deterministic pre-review gate: diffs `.ws/t-<N>` against its recorded `base_commit` via `workspace.py` (or checks out `--branch` in a temporary worktree), runs verify (preferring offline `agent-box --dir`), checks protected paths (`gtq.diff_problems` / `_workspace_diff_problems`), `## Expected files` scope, and newly skipped/deleted tests, then prints a JSON receipt + filtered diff for `reviewer`'s 1–2 turn fast-path. |
 | `trim.py` | `trim.py -- <cmd...>` | Transparent CLI output compressor: auto-detects `rtk` on `PATH` for supported tools (`pytest`, `git`, `gh`, `ruff`, `cargo`, `npm`) and falls back to stdlib compression (strips ANSI/spinners, collapses passing `pytest` output, trims `git status`/`git diff` boilerplate, caps output at 4,000 characters with head+tail preservation while keeping exit codes and failure lines intact). |
 
 ```bash
 python3 -I .agents/repomap.py outline src/app.py
 python3 -I .agents/repomap.py map --budget 1500
 python3 -I .agents/repomap.py pack 42
-python3 -I .agents/precheck.py --ticket 42 --branch agent/implementer/t-42-slug
+python3 -I .agents/precheck.py --ticket 42 --ws .ws/t-42
 python3 -I .agents/trim.py -- pytest -q
 ```
 
@@ -231,6 +236,22 @@ python3 .agents/dash.py --once                               # one snapshot (or 
 
 (When Groundhog is installed, `agency-dash` is also available as a bare wrapper. On Codex/Antigravity-only installs without `.claude/`, use `.agents/dash.py` directly.)
 
+### Multi-Project Kanban Board (`agency-ops board` & `~/.agency/board.db`)
+
+Across repositories, `board.py` and `board_ui.py` maintain a central local SQLite telemetry ledger in `~/.agency/board.db` (WAL mode) and repository registry in `~/.agency/repos.json` (override directory with `AGENCY_HOME`):
+
+- **Automatic updates**: `install.py` and `install.py --migrate-workspaces` register repositories in `~/.agency/repos.json` and `board.db`; `ops.py` (`sync`, `claim`, `ship`, `watch`), `agy_hooks.py`, and `gtq.py` record ticket lifecycle transitions (`ready`, `claimed`, `implementing`, `precheck_fail`, `precheck_pass`, `review_pass`, `review_fail`, `shipped`, `needs_human`, `merged`) along with harness (`claude`, `agy`, `codex`), model, attempt, turn count, and PR URL.
+- **Multi-repo sync & board views**:
+
+```bash
+agency-ops sync --all
+agency-ops board
+agency-ops board --cli --repo owner/repo --harness claude
+agency-ops board --serve --port 8765
+```
+
+`agency-ops board` (`--cli`, the default) prints a compact column summary (`Ready`, `In Progress`, `In Review / CI`, `Needs Human`, `Done`), while `--serve` launches a zero-dependency HTTP UI bound strictly to `127.0.0.1` (default port `8765`, polling `/api/board` every 5 seconds with repo and harness filters).
+
 ---
 
 ## 8. Antigravity Plugin Scoping (Turn-1 Token Reduction)
@@ -259,9 +280,10 @@ To use a custom stash path, pass `--stash-dir <path>` to `agy_plugins.py` and `-
 
 - `--dry-run`: preview files, readiness checks, labels, ruleset, and PR without changing anything.
 - `--check`: read-only drift check against the target repository for the selected `--vendors`; prints any missing or differing managed files and exits `1` if drift is found, `0` if clean.
+- `--migrate-workspaces`: safely migrate an existing repository from legacy worktrees (`.worktrees/`, `.agency/wt/`, and repo-owned Antigravity `~/.gemini/antigravity/worktrees/` directories) to `.ws/` CoW workspaces: removes stale worktrees, runs `git worktree prune`, deletes merged/squash-merged `agent/*` and `workflow-self-*` branches (detecting `[gone]` / `: gone]` upstreams, `merge-base --is-ancestor`, and merged PR head SHAs via `agent-gh`/`gh` unless `--offline`) while preserving unmerged and non-agency branches, adds `.ws/` to `.git/info/exclude`, and registers the repository in `~/.agency/repos.json` and `~/.agency/board.db`. Supports `--dry-run` and `--offline`.
 - `--offline`: file-only install (no GitHub API calls).
 - `--force`: overwrite harness files that differ (never touches an existing `.claude/settings.json`; writes `.claude/settings.groundhog-agency.json` beside it and exits `2` so `--ship` halts until merged).
-- `--vendors all|claude,antigravity,codex`: install only selected vendor adapters (Codex/Antigravity installs include `.agents/{dash,kb,gtq,ops,precheck,repomap,trim,agy_hooks,agy_plugins}.py`, `.agents/hooks.json`, and `.agents/workflows/*.py` — `next_batch.py`, `research_batch.py`, `architect_audit.py` — with no `.claude/` directory).
+- `--vendors all|claude,antigravity,codex`: install only selected vendor adapters (Codex/Antigravity installs include `.agents/{dash,kb,gtq,board,board_ui,ops,workspace,precheck,repomap,trim,agy_hooks,agy_plugins}.py`, `.agents/hooks.json`, and `.agents/workflows/*.py` — `next_batch.py`, `research_batch.py`, `architect_audit.py` — with no `.claude/` directory).
 - `--agy-plugins <names>`: comma-separated plugin names to generate or update in `.agents/plugins.json` (`entries` + `include_only`).
 - `--agy-plugins-dir <path>`: stash directory path recorded in `.agents/plugins.json` (default: `~/.gemini/plugins-stash`).
 - `--owner @user`: explicit `CODEOWNERS` handle (auto-detected from `origin` when omitted).
