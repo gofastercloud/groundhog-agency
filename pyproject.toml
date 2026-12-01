@@ -19,6 +19,7 @@ package = false
 
 [tool.ruff]
 # Hooks run on whatever python3 is on PATH; macOS ships 3.9.
+extend-exclude = [".worktrees"]
 per-file-target-version = { "harness/**/*.py" = "py39", "install.py" = "py39" }
 line-length = 110
 target-version = "py312"
