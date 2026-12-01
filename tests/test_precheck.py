@@ -334,6 +334,37 @@ def test_agent_box_success_and_genuine_failure_do_not_fallback(
     assert not (repo / ".worktrees" / "review-t-17").exists()
 
 
+@pytest.mark.parametrize(
+    ("stderr", "expected_reason"),
+    [
+        (
+            "  x Failed to download `ruff==0.14.4`\n"
+            "  Network connectivity is disabled, but the requested data wasn't found in the cache",
+            "offline package cache miss",
+        ),
+        (
+            "/bin/sh: 1: pyright: not found\nmake: *** [Makefile:9: verify] Error 127",
+            "toolchain unavailable in container",
+        ),
+        (
+            "make: pyright: Command not found\nmake: *** [verify] Error 127",
+            "toolchain unavailable in container",
+        ),
+    ],
+)
+def test_agent_box_offline_cache_miss_and_missing_toolchain_fall_back(
+    stderr: str, expected_reason: str
+) -> None:
+    precheck = _load()
+    assert precheck._is_agent_box_infra_failure(2, stderr) == expected_reason
+
+
+def test_agent_box_genuine_not_found_assertion_does_not_fallback() -> None:
+    precheck = _load()
+    test_err = "E   AssertionError: ValueError: config.json: not found\n1 failed in 0.2s"
+    assert precheck._is_agent_box_infra_failure(1, test_err) is None
+
+
 def test_fetches_expected_files_via_agent_gh_and_cleans_up_on_exception(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
