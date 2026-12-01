@@ -80,6 +80,7 @@ def _load_gtq() -> ModuleType:
 
 gtq = _load_gtq()
 _workspace_mod: ModuleType | None = None
+_board_mod: ModuleType | None = None
 
 
 def _load_workspace() -> ModuleType:
@@ -93,6 +94,45 @@ def _load_workspace() -> ModuleType:
         spec.loader.exec_module(mod)
         _workspace_mod = mod
     return _workspace_mod
+
+
+def _load_board() -> ModuleType | None:
+    global _board_mod
+    if _board_mod is not None:
+        return _board_mod
+    board_path = HERE / "board.py"
+    if not board_path.is_file():
+        return None
+    try:
+        name = "board_for_ops"
+        spec = importlib.util.spec_from_file_location(name, board_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+        _board_mod = mod
+    except Exception:
+        return None
+    return _board_mod
+
+
+def _emit_board_event(project: Path, *, repo_slug: str | None = None, **kwargs: Any) -> None:
+    board = _load_board()
+    if board is None:
+        return
+    with suppress(Exception):
+        slug = (repo_slug or "").strip() or board.detect_repo_slug(project)
+        board.record_event(repo_slug=slug, **kwargs)
+
+
+def _mark_board_synced(project: Path, *, repo_slug: str | None = None) -> None:
+    board = _load_board()
+    if board is None:
+        return
+    with suppress(Exception):
+        slug = (repo_slug or "").strip() or board.detect_repo_slug(project)
+        board.mark_repo_synced(slug, project)
 
 
 @dataclass(frozen=True)
@@ -424,8 +464,7 @@ def _extract_ticket_from_pr(pr: dict[str, Any]) -> int | None:
     return None
 
 
-def cmd_sync(args: argparse.Namespace) -> int:
-    project = Path(args.project).resolve()
+def _sync_one(project: Path, *, repo_slug: str | None = None) -> dict[str, Any]:
     git_bin = _resolve_bin("agent-git", "git")
     gh_bin = _resolve_bin("agent-gh", "gh")
 
@@ -453,19 +492,37 @@ def cmd_sync(args: argparse.Namespace) -> int:
     flagged_tickets: set[int] = set()
     if isinstance(open_prs, list):
         for pr in open_prs:
-            if not isinstance(pr, dict) or not _pr_has_failed_checks(pr):
+            if not isinstance(pr, dict):
                 continue
             ticket = _extract_ticket_from_pr(pr)
-            if ticket is not None and ticket not in flagged_tickets:
-                flagged_tickets.add(ticket)
-                _run([gh_bin, "issue", "edit", "--add-label", "needs-human", str(ticket)], cwd=project)
-            failed_prs.append(
-                {
-                    "pr": pr.get("number"),
-                    "ticket": ticket,
-                    "title": pr.get("title", ""),
-                }
-            )
+            if _pr_has_failed_checks(pr):
+                if ticket is not None and ticket not in flagged_tickets:
+                    flagged_tickets.add(ticket)
+                    _run([gh_bin, "issue", "edit", "--add-label", "needs-human", str(ticket)], cwd=project)
+                    _emit_board_event(
+                        project,
+                        repo_slug=repo_slug,
+                        ticket=ticket,
+                        event="needs_human",
+                        title=str(pr.get("title") or ""),
+                        pr_url=str(pr.get("url") or ""),
+                    )
+                failed_prs.append(
+                    {
+                        "pr": pr.get("number"),
+                        "ticket": ticket,
+                        "title": pr.get("title", ""),
+                    }
+                )
+            elif ticket is not None and ticket not in flagged_tickets:
+                _emit_board_event(
+                    project,
+                    repo_slug=repo_slug,
+                    ticket=ticket,
+                    event="shipped",
+                    title=str(pr.get("title") or ""),
+                    pr_url=str(pr.get("url") or ""),
+                )
 
     in_progress_raw = _run(
         [
@@ -484,18 +541,79 @@ def cmd_sync(args: argparse.Namespace) -> int:
         cwd=project,
     )
     in_progress = json.loads(in_progress_raw or "[]")
+    if isinstance(in_progress, list):
+        for issue in in_progress:
+            if not isinstance(issue, dict):
+                continue
+            raw_num = issue.get("number")
+            if isinstance(raw_num, int) and raw_num not in flagged_tickets:
+                _emit_board_event(
+                    project,
+                    repo_slug=repo_slug,
+                    ticket=raw_num,
+                    event="claimed",
+                    title=str(issue.get("title") or ""),
+                )
 
-    print(
-        _compact_json(
-            {
-                "pulled": True,
-                "default_branch": default,
-                "open_pr_count": len(open_prs) if isinstance(open_prs, list) else 0,
-                "failed_prs": failed_prs,
-                "in_progress": in_progress if isinstance(in_progress, list) else [],
-            }
-        )
-    )
+    _mark_board_synced(project, repo_slug=repo_slug)
+    return {
+        "pulled": True,
+        "default_branch": default,
+        "open_pr_count": len(open_prs) if isinstance(open_prs, list) else 0,
+        "failed_prs": failed_prs,
+        "in_progress": in_progress if isinstance(in_progress, list) else [],
+    }
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    if getattr(args, "all", False):
+        board = _load_board()
+        if board is None:
+            raise RuntimeError("board.py is unavailable; cannot read ~/.agency/repos.json")
+        registered = board.load_repos()
+        results: list[dict[str, Any]] = []
+        all_ok = True
+        for entry in registered:
+            raw_path = str(entry.get("path") or "")
+            slug = str(entry.get("slug") or "")
+            repo_path = Path(raw_path)
+            if not raw_path or not repo_path.is_dir():
+                all_ok = False
+                results.append(
+                    {
+                        "slug": slug,
+                        "path": raw_path,
+                        "ok": False,
+                        "error": "repository path not found",
+                    }
+                )
+                continue
+            try:
+                summary = _sync_one(repo_path.resolve(), repo_slug=slug or None)
+            except (RuntimeError, ValueError, OSError) as exc:
+                all_ok = False
+                results.append(
+                    {
+                        "slug": slug or board.detect_repo_slug(repo_path),
+                        "path": str(repo_path.resolve()),
+                        "ok": False,
+                        "error": str(exc),
+                    }
+                )
+            else:
+                results.append(
+                    {
+                        "slug": slug or board.detect_repo_slug(repo_path),
+                        "path": str(repo_path.resolve()),
+                        "ok": True,
+                        **summary,
+                    }
+                )
+        print(_compact_json({"all": True, "repo_count": len(results), "repos": results}))
+        return 0 if all_ok else 1
+
+    project = Path(args.project).resolve()
+    print(_compact_json(_sync_one(project)))
     return 0
 
 
@@ -598,6 +716,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
         ],
         cwd=project,
     )
+    _emit_board_event(project, ticket=ticket, event="claimed")
     print(
         _compact_json(
             {
@@ -764,6 +883,7 @@ def cmd_ship(args: argparse.Namespace) -> int:
         _run([gh_bin, "pr", "merge", "--squash", "--auto", "--delete-branch", pr_ref], cwd=project)
         merged_queued = True
         _run([gh_bin, "issue", "edit", "--remove-label", "in-progress", str(ticket)], cwd=project)
+        _emit_board_event(project, ticket=ticket, event="shipped", title=title, pr_url=pr_url)
     else:
         _run(
             [
@@ -778,6 +898,7 @@ def cmd_ship(args: argparse.Namespace) -> int:
             ],
             cwd=project,
         )
+        _emit_board_event(project, ticket=ticket, event="needs_human", title=title, pr_url=pr_url)
 
     print(
         _compact_json(
@@ -1403,6 +1524,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_sync = sub.add_parser("sync", help="Pull default branch and flag failed agent-authored PRs")
     p_sync.add_argument("--project", default=default_project, help="repository root")
+    p_sync.add_argument(
+        "--all",
+        action="store_true",
+        help="sync all repositories registered in ~/.agency/repos.json",
+    )
     p_sync.set_defaults(fn=cmd_sync)
 
     p_pick = sub.add_parser("pick", help="Select unblocked, prioritised, file-disjoint tickets")

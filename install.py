@@ -16,6 +16,7 @@ are written next to it and the installer exits 2. Refuses symlinks/hardlinks.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -26,6 +27,7 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import ModuleType
 
 HERE = Path(__file__).resolve().parent
 HARNESS = HERE / "harness"
@@ -116,6 +118,7 @@ AGENTS_FILES: list[tuple[str, str]] = [
     (".claude/hooks/dash.py", ".agents/dash.py"),
     (".claude/hooks/kb.py", ".agents/kb.py"),
     (".claude/hooks/gtq.py", ".agents/gtq.py"),
+    (".claude/hooks/board.py", ".agents/board.py"),
     (".claude/hooks/ops.py", ".agents/ops.py"),
     (".claude/hooks/workspace.py", ".agents/workspace.py"),
     (".claude/hooks/precheck.py", ".agents/precheck.py"),
@@ -145,6 +148,7 @@ CLAUDE_FILES: list[tuple[str, str]] = [
     ("core/skills/retro/SKILL.md", ".claude/skills/retro/SKILL.md"),
     ("core/skills/handoff/SKILL.md", ".claude/skills/handoff/SKILL.md"),
     (".claude/hooks/gtq.py", ".claude/hooks/gtq.py"),
+    (".claude/hooks/board.py", ".claude/hooks/board.py"),
     (".claude/hooks/dash.py", ".claude/hooks/dash.py"),
     (".claude/hooks/kb.py", ".claude/hooks/kb.py"),
     (".claude/hooks/ops.py", ".claude/hooks/ops.py"),
@@ -837,6 +841,23 @@ def _update_plugins_json(
     res.paths.append(rel)
 
 
+def _load_board() -> ModuleType | None:
+    board_path = HARNESS / ".claude" / "hooks" / "board.py"
+    if not board_path.is_file():
+        return None
+    name = "board_for_install"
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(name, board_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def install(
     target: Path,
     force: bool = False,
@@ -846,6 +867,8 @@ def install(
     merge_allow: bool = False,
     agy_plugins: Sequence[str] | None = None,
     agy_plugins_dir: str = DEFAULT_AGY_PLUGINS_DIR,
+    repo_slug: str | None = None,
+    repo_policy: str = "unknown",
 ) -> Result:
     if not (target / ".git").exists():
         raise SystemExit(f"{target} is not a git repository")
@@ -967,6 +990,13 @@ def install(
             res.written.append(f".git/info/exclude ({', '.join(added_exclude)})")
     if agy_plugins is not None:
         _update_plugins_json(target, agy_plugins, agy_plugins_dir, force=force, dry=dry, res=res)
+    if not dry:
+        board = _load_board()
+        if board is not None:
+            try:
+                board.register_repo(target, slug=repo_slug, policy=repo_policy)
+            except Exception as exc:
+                res.notes.append(f"Board registry skipped: {exc}")
     return res
 
 
@@ -1149,6 +1179,8 @@ def main(argv: list[str] | None = None) -> int:
             merge_allow=merge_allow,
             agy_plugins=agy_plugins,
             agy_plugins_dir=a.agy_plugins_dir,
+            repo_slug=slug,
+            repo_policy=policy,
         )
     except UnsafePath as exc:
         print(f"refusing to install: {exc}", file=sys.stderr)

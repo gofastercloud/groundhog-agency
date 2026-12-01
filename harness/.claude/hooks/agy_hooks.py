@@ -87,6 +87,19 @@ gtq = _load_sibling("gtq", "gtq.py")
 repomap = _load_sibling("repomap", "repomap.py")
 
 
+def _load_optional_sibling(name: str, filename: str) -> ModuleType | None:
+    path = HERE / filename
+    if not path.is_file():
+        return None
+    try:
+        return _load_sibling(name, filename)
+    except Exception:
+        return None
+
+
+board = _load_optional_sibling("board", "board.py")
+
+
 def _env_int(name: str, default: int) -> int:
     try:
         return int(os.environ.get(name, default))
@@ -1386,6 +1399,19 @@ def handle_preinvocation(data: dict[str, object]) -> dict[str, object]:
         )
         with suppress(OSError):
             gtq._write_atomic(agency, filename, payload)
+
+    if board is not None and state_key.startswith("ticket-"):
+        raw_model = data.get("model") or data.get("modelName") or ""
+        model_name = raw_model if isinstance(raw_model, str) else ""
+        with suppress(Exception):
+            board.record_event(
+                repo_slug=board.detect_repo_slug(project),
+                ticket=state_key.removeprefix("ticket-"),
+                event="implementing",
+                harness="agy",
+                model=model_name,
+                turns=turns,
+            )
 
     if turns >= stop_threshold:
         return {
