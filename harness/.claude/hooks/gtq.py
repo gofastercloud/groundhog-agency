@@ -1054,6 +1054,32 @@ CRED_IN_CMD = re.compile(
     r"|\bsecurity\s+find-|(?:^|[;&|]\s*)(?:env|set|export\s+-p|declare\s+-x)\s*(?:$|[;&|])"
 )
 GIT_PUSH = re.compile(r"\b(?:agent-)?git\b[^;&|\n]*\bpush\b")
+GIT_SUBAGENT_MUTATIONS = frozenset(
+    {
+        "switch",
+        "checkout",
+        "add",
+        "commit",
+        "push",
+        "branch",
+        "worktree",
+        "reset",
+        "rebase",
+        "merge",
+        "stash",
+        "cherry-pick",
+        "tag",
+    }
+)
+_GIT_VAL_FLAGS = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+)
+_CMD_WRAPPERS = frozenset({"env", "command", "exec", "time", "nice", "nohup"})
+_GIT_MUTATION_FALLBACK = re.compile(
+    r"\b(?:agent-)?git\b[^;&|\n]*\b(?:"
+    + "|".join(re.escape(s) for s in sorted(GIT_SUBAGENT_MUTATIONS))
+    + r")\b"
+)
 GH_CALL = re.compile(r"\b(?:agent-)?gh\s+(\S+)(?:\s+(\S+))?")
 GH_READ_ONLY = {("issue", "view"), ("issue", "list"), ("pr", "view"), ("pr", "diff"), ("pr", "list")}
 GH_MAIN_DENY = re.compile(
@@ -1095,7 +1121,7 @@ def _path_candidates(tool_input: dict[str, object]) -> list[str]:
     return out
 
 
-_WORKTREE_REL_PREFIX_RE = re.compile(r"^(?:\.worktrees|\.claude/worktrees)/[^/]+/(.+)$")
+_WORKTREE_REL_PREFIX_RE = re.compile(r"^(?:\.worktrees|\.claude/worktrees|\.ws)/[^/]+/(.+)$")
 _PLAIN_PATH_TOKEN_RE = re.compile(r"^[A-Za-z0-9._/@:+-]+$")
 
 
@@ -1159,6 +1185,51 @@ def _cmd_touches_protected(cmd: str, project: Path | None = None) -> bool:
     return False
 
 
+def _git_mutation_subcommand(cmd: str) -> str | None:
+    """Return the mutating git/agent-git subcommand in ``cmd``, or None if read-only / non-git."""
+    for segment in SEGMENT_SPLIT.split(cmd):
+        seg = segment.strip()
+        if not seg:
+            continue
+        try:
+            tokens = shlex.split(seg)
+        except ValueError:
+            m = _GIT_MUTATION_FALLBACK.search(seg)
+            if m:
+                return m.group(0).split()[-1]
+            continue
+        if not tokens:
+            continue
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if "=" in tok and not tok.startswith("-") and tok.split("=", 1)[0].isidentifier():
+                idx += 1
+                continue
+            if Path(tok).name in _CMD_WRAPPERS:
+                idx += 1
+                continue
+            break
+        if idx >= len(tokens) or Path(tokens[idx]).name not in {"git", "agent-git"}:
+            continue
+        skip_next = False
+        for tok in tokens[idx + 1 :]:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok == "--":
+                break
+            if tok in _GIT_VAL_FLAGS:
+                skip_next = True
+                continue
+            if tok.startswith("-"):
+                continue
+            if tok in GIT_SUBAGENT_MUTATIONS:
+                return tok
+            break
+    return None
+
+
 def subagent_tool_denial(
     tool: str,
     tool_input: dict[str, object],
@@ -1166,10 +1237,11 @@ def subagent_tool_denial(
 ) -> str | None:
     """Reason to deny a subagent's tool call, or None to allow it.
 
-    Subagents implement and review: they never push, never write to GitHub, never
-    read credentials, and never change the harness, git internals, CI or the shared
-    instructions. The command checks are a tripwire for accidents and naive
-    injections, not a boundary: the sandbox and the permission rules are.
+    Subagents implement and review: they never push, never run mutating git
+    commands, never write to GitHub, never read credentials, and never change
+    the harness, git internals, CI or the shared instructions. The command
+    checks are a tripwire for accidents and naive injections, not a boundary:
+    the sandbox and the permission rules are.
     """
     paths = _path_candidates(tool_input)
     for path in paths:
@@ -1187,6 +1259,12 @@ def subagent_tool_denial(
         return "subagents may not read credentials or the environment"
     if GIT_PUSH.search(cmd):
         return "subagents never push; the orchestrator does after review (reword a message saying push)"
+    git_mut = _git_mutation_subcommand(cmd)
+    if git_mut:
+        return (
+            f"subagents are VCS-blind and may not run mutating git subcommand `{git_mut}`; "
+            "edit inside the assigned workspace and let the orchestrator commit/push"
+        )
     for m in GH_CALL.finditer(cmd):
         if (m.group(1), m.group(2)) not in GH_READ_ONLY:
             return f"subagents may only read GitHub (gh issue/pr view|list, gh pr diff), not `{m.group(0)}`"

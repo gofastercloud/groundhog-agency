@@ -206,7 +206,7 @@ def test_pretool_command_allows_nested_template_paths_but_denies_root_protected(
     agy = _load()
     allowed_cmds = [
         (
-            "agent-git add harness/.claude/hooks/workspace.py "
+            "touch harness/.claude/hooks/workspace.py "
             "harness/.claude/hooks/ops.py install.py tests/test_workspace.py"
         ),
         f"cp /tmp/a.py {repo}/harness/.claude/hooks/workspace.py",
@@ -228,6 +228,7 @@ def test_pretool_command_allows_nested_template_paths_but_denies_root_protected(
         "rm -rf .agents/agy_hooks.py",
         "cp foo harness/../.claude/settings.json",
         "rm -rf .worktrees/t-1/.claude/settings.json",
+        "rm -rf .ws/t-1/.claude/settings.json",
         f"cp foo {repo}/.claude/settings.json",
         "cp foo /Users/someone/.claude/settings.json",
         "python3 -c \"open('.claude/settings.json', 'w').write('x')\"",
@@ -243,6 +244,64 @@ def test_pretool_command_allows_nested_template_paths_but_denies_root_protected(
             }
         )
         assert res["decision"] == "deny", f"unexpectedly allowed: {cmd} -> {res}"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "git switch -c agent/implementer/t-123-x",
+        "agent-git switch main",
+        "git checkout -- a.py",
+        "agent-git add harness/.claude/hooks/gtq.py",
+        "git commit -m 'msg'",
+        "agent-git commit -m 'fix #123'",
+        "git push -u origin feat",
+        "agent-git branch -D old",
+        "agent-git worktree add .worktrees/t-1",
+        "git reset --hard",
+        "git rebase main",
+        "agent-git merge main",
+        "git stash",
+        "git cherry-pick abc123",
+        "agent-git tag v1",
+        "agent-git -C .ws/t-123 commit -m 'x'",
+    ],
+)
+def test_pretool_command_denies_subagent_git_mutations(repo: Path, cmd: str) -> None:
+    agy = _load()
+    res = agy.handle_pretool_command(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(repo),
+            "agentType": "implementer",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+        }
+    )
+    assert res["decision"] == "deny", f"expected deny for {cmd}, got {res}"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "git status",
+        "agent-git status --short",
+        "git diff",
+        "agent-git diff --stat",
+        "git log -n 5 --oneline",
+        "agent-git show HEAD",
+    ],
+)
+def test_pretool_command_allows_subagent_readonly_git(repo: Path, cmd: str) -> None:
+    agy = _load()
+    res = agy.handle_pretool_command(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(repo),
+            "agentType": "reviewer",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+        }
+    )
+    assert res["decision"] == "allow", f"expected allow for {cmd}, got {res}"
 
 
 def test_pretool_command_main_session_allows_safe_push_denies_main_push(repo: Path) -> None:

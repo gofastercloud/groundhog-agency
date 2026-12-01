@@ -312,10 +312,57 @@ def test_subagent_write_tripwire(cmd: str) -> None:
         ("Bash", {"command": "cd /r/.claude/worktrees/t1 && make verify"}),
         ("Bash", {"command": "python3 -m pytest -q"}),
         ("Read", {"file_path": "/r/.claude/settings.json"}),
+        ("Bash", {"command": "git status"}),
+        ("Bash", {"command": "agent-git status --short"}),
+        ("Bash", {"command": "git diff HEAD"}),
+        ("Bash", {"command": "agent-git diff --stat"}),
+        ("Bash", {"command": "git log -n 5 --oneline"}),
+        ("Bash", {"command": "agent-git show HEAD:README.md"}),
     ],
 )
 def test_subagent_normal_work_is_allowed(path_or_cmd: tuple[str, dict[str, object]]) -> None:
     assert gtq.subagent_tool_denial(*path_or_cmd) is None
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "git switch -c agent/implementer/t-1-x",
+        "agent-git switch main",
+        "git checkout -b foo",
+        "agent-git checkout -- a.py",
+        "git add a.py",
+        "agent-git add -A",
+        "git commit -m 'msg'",
+        "agent-git commit -m 'fix #123'",
+        "git push -u origin feat",
+        "agent-git push origin feat",
+        "git branch -D old",
+        "agent-git branch new-branch",
+        "git worktree add .worktrees/t-1",
+        "agent-git worktree remove --force .worktrees/t-1",
+        "git reset --hard HEAD~1",
+        "agent-git rebase main",
+        "git merge origin/main",
+        "agent-git stash push",
+        "git cherry-pick abc123",
+        "agent-git tag v1.0.0",
+        "git -C .ws/t-123 commit -m 'sneaky'",
+        "agent-git -c user.name=x add .",
+        "pytest -q && agent-git commit -m 'chained'",
+        "/usr/bin/git checkout main",
+    ],
+)
+def test_subagent_git_mutations_are_denied(cmd: str) -> None:
+    reason = gtq.subagent_tool_denial("Bash", {"command": cmd})
+    assert reason, f"expected git mutation to be denied: {cmd}"
+
+
+def test_subagent_ws_protected_paths_denied_but_nested_template_allowed(tmp_path: Path) -> None:
+    ws_template = tmp_path / ".ws" / "t-123" / "harness" / ".claude" / "hooks" / "gtq.py"
+    assert gtq.subagent_tool_denial("Bash", {"command": f"touch {ws_template}"}, tmp_path) is None
+    ws_protected = tmp_path / ".ws" / "t-123" / ".claude" / "settings.json"
+    assert gtq.subagent_tool_denial("Bash", {"command": f"touch {ws_protected}"}, tmp_path)
 
 
 # ------------------------------------------------------------------ Code Mode (REPL tool)

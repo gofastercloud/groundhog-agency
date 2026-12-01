@@ -407,7 +407,7 @@ def test_next_batch_workflow_template_compiles_with_top_level_await() -> None:
     assert code is not None
     assert "ops.py" in src and "pick" in src and "ship" in src
     assert "precheck.py" in src
-    assert "parallel(" in src and 'workspace="share"' in src
+    assert "parallel(" in src and 'workspace="inherit"' in src
     assert "schema=" in src and "PASS" in src and "FAIL" in src
 
 
@@ -438,8 +438,7 @@ def test_next_batch_workflow_executes_tiering_retry_and_ship(
             num = 1 if "#1" in prompt else 2
             return {
                 "ticket": num,
-                "branch": f"agent/implementer/t-{num}-demo",
-                "commit": "abc1234",
+                "workspace": str(repo / ".ws" / f"t-{num}"),
                 "verify": "pass",
                 "changed": ["app.py"],
             }
@@ -477,6 +476,11 @@ def test_next_batch_workflow_executes_tiering_retry_and_ship(
             )
         if "ops.py" in joined and "claim" in cmd:
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"claimed": int(cmd[4])}), "")
+        if "ops.py" in joined and "ws" in cmd and "create" in cmd:
+            t_num = int(cmd[cmd.index("create") + 1])
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"ticket": t_num, "ws_dir": str(repo / ".ws" / f"t-{t_num}")}), ""
+            )
         if "repomap.py" in joined and "pack" in cmd:
             return subprocess.CompletedProcess(cmd, 0, f"# #{cmd[4]}: packed", "")
         if "precheck.py" in joined:
@@ -500,7 +504,7 @@ def test_next_batch_workflow_executes_tiering_retry_and_ship(
 
     impl_calls = [c for c in agent_calls if c["role"] == "implementer"]
     assert len(impl_calls) == 3  # 2 initial + 1 escalated retry for #1
-    assert all(c["workspace"] == "share" for c in impl_calls)
+    assert all(c["workspace"] == "inherit" for c in impl_calls)
     assert impl_calls[0]["model"] == "flash"  # Size S
     assert impl_calls[1]["model"] == "inherit"  # Size M
     assert impl_calls[2]["model"] == "pro"  # Escalated retry on FAIL
