@@ -144,7 +144,7 @@ def test_audit_counts_skills_mcp_rules_and_respects_enabled_state(
     assert "cloudflare" in out
     assert "worldbuilder" in out
     assert "disabled" in out.lower()
-    assert "--agy-plugins" in out
+    assert "--plugins" in out
     assert "stash" in out
 
     report = mod.audit_plugins(cfg_dir, stash_dir=stash_dir)

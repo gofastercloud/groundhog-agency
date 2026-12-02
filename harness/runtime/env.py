@@ -38,10 +38,11 @@ SUBAGENT_ENV_VAR = "AGY_SUBAGENT"
 TURN_WARN_ENV_VAR = "AGY_TURN_WARN"
 TURN_STOP_ENV_VAR = "AGY_TURN_STOP"
 
-# Host language-server handoff env vars.
+# Host language-server handoff env vars and header.
 LS_ADDRESS_ENV_VAR = "ANTIGRAVITY_LS_ADDRESS"
 CSRF_TOKEN_ENV_VAR = "ANTIGRAVITY_CSRF_TOKEN"
 PROJECT_ID_ENV_VAR = "ANTIGRAVITY_PROJECT_ID"
+CSRF_HEADER_NAME = "x-antigravity-csrf-token"
 
 # Plugin root / stash directory overrides and defaults.
 PLUGIN_CONFIG_DIR_ENV_VAR = "AGENCY_PLUGIN_CONFIG_DIR"
@@ -50,6 +51,18 @@ DEFAULT_PLUGIN_CONFIG_DIR = Path("~/.gemini/config")
 DEFAULT_PLUGIN_STASH_DIR = Path("~/.gemini/plugins-stash")
 DEFAULT_USER_SKILLS_DIR = Path("~/.gemini/config/skills")
 DEFAULT_WORKTREES_DIR = Path("~/.gemini/antigravity/worktrees")
+
+# Obsolete .agents/ files from pre-restructure harness versions.
+LEGACY_AGENTS_FILES: tuple[str, ...] = (
+    ".agents/agy_hooks.py",
+    ".agents/agy_plugins.py",
+)
+
+# Legacy user skill subdirectories linked by earlier installer versions.
+LEGACY_USER_SKILL_SUBDIRS: tuple[tuple[str, ...], ...] = (
+    (".codex", "skills"),
+    (".gemini", "antigravity", "skills"),
+)
 
 
 def conversation_id(environ: Mapping[str, str] | None = None) -> str:
@@ -85,3 +98,18 @@ def plugin_stash_dir(environ: Mapping[str, str] | None = None) -> Path:
     env = os.environ if environ is None else environ
     override = env.get(PLUGIN_STASH_DIR_ENV_VAR, "").strip()
     return Path(override) if override else DEFAULT_PLUGIN_STASH_DIR
+
+
+def user_skill_dirs(home: Path) -> tuple[Path, ...]:
+    """Return personal skill directories (host config skills and shared .agents/skills)."""
+    return (home / ".gemini" / "config" / "skills", home / ".agents" / "skills")
+
+
+def legacy_user_skill_dirs(home: Path) -> tuple[Path, ...]:
+    """Return legacy user skill directories linked by earlier installer versions."""
+    return tuple(home.joinpath(*parts) for parts in LEGACY_USER_SKILL_SUBDIRS)
+
+
+def worktrees_dir() -> Path:
+    """Return expanded legacy host worktrees root directory."""
+    return DEFAULT_WORKTREES_DIR.expanduser()

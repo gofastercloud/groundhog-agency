@@ -194,15 +194,13 @@ def test_diff_problems_allows_harness_source_claude_files(repo: Path) -> None:
 @pytest.mark.parametrize(
     "relpath",
     [
-        ".claude/hooks/gtq.py",
+        ".agents/hooks.py",
         ".agents/ops.py",
         ".github/workflows/ci.yml",
         ".agency/usage.json",
         ".mcp.json",
         "AGENTS.md",
-        "CLAUDE.md",
         "STATUS.md",
-        "packages/web/CLAUDE.md",
         "packages/web/AGENTS.md",
     ],
 )
@@ -256,12 +254,12 @@ def test_subagents_cannot_read_credentials(tool: str, tool_input: dict[str, obje
 @pytest.mark.parametrize(
     "path",
     [
-        "/r/.git/config", "/r/.git/hooks/pre-push", "/r/.mcp.json", "/r/CLAUDE.local.md",
-        "/r/.agency/usage.json", "/r/.claude/commands/x.md", "/r/.claude/rules/x.md",
-        "/r/.github/ISSUE_TEMPLATE/ticket.md", "/r/.claude/worktrees/t1/.claude/hooks/gtq.py",
-        "/r/.claude/worktrees/t1/.git", "/r/.claude/worktrees/t1/.github/workflows/ci.yml",
-        ".claude/worktrees/../settings.json", "/r/.claude/worktrees/../settings.json",
-        "/r/.claude/worktrees/t1/../../settings.json", "/r/.claude/worktrees/t1/../../hooks/gtq.py",
+        "/r/.git/config", "/r/.git/hooks/pre-push", "/r/.mcp.json", "/r/AGENTS.md",
+        "/r/.agency/usage.json", "/r/.agents/hooks.json", "/r/.agents/ops.py",
+        "/r/.github/ISSUE_TEMPLATE/ticket.md", "/r/.ws/t-1/.agents/hooks.py",
+        "/r/.ws/t-1/.git", "/r/.ws/t-1/.github/workflows/ci.yml",
+        ".ws/t-1/../../.agents/hooks.py", "/r/.ws/t-1/../../.agents/hooks.py",
+        "/r/.worktrees/t1/../../.agents/ops.py", "/r/.worktrees/t1/../../AGENTS.md",
     ],
 )  # fmt: skip
 def test_subagents_cannot_edit_protected_paths(path: str) -> None:
@@ -269,32 +267,33 @@ def test_subagents_cannot_edit_protected_paths(path: str) -> None:
 
 
 def test_path_arg_normalises_traversal() -> None:
-    assert guards._path_arg({"file_path": ".claude/worktrees/../settings.json"}) == ".claude/settings.json"
+    assert guards._path_arg({"file_path": ".ws/t-1/../.agents/hooks.py"}) == ".ws/.agents/hooks.py"
     assert guards._path_arg({"file_path": "~/.config/foo/../gh/hosts.yml"}).endswith("/.config/gh/hosts.yml")
 
 
 def test_subagent_symlink_bypasses_are_denied(tmp_path: Path) -> None:
-    claude_dir = tmp_path / ".claude"
-    wt = claude_dir / "worktrees" / "t1"
+    agents_dir = tmp_path / ".agents"
+    agents_dir.mkdir(parents=True)
+    wt = tmp_path / ".ws" / "t1"
     wt.mkdir(parents=True)
-    settings_file = claude_dir / "settings.json"
-    settings_file.write_text("{}\n")
+    hooks_file = agents_dir / "hooks.json"
+    hooks_file.write_text("{}\n")
 
-    # Direct file symlink inside worktree -> .claude/settings.json
+    # Direct file symlink inside worktree -> .agents/hooks.json
     file_link = wt / "innocent.json"
-    file_link.symlink_to(settings_file)
+    file_link.symlink_to(hooks_file)
     assert guards.subagent_tool_denial("Edit", {"file_path": str(file_link)})
     assert guards.subagent_tool_denial("Write", {"file_path": str(file_link)})
 
-    # Directory symlink -> .claude, targeting a not-yet-existing child file
+    # Directory symlink -> .agents, targeting a not-yet-existing child file
     dir_link = wt / "escape"
-    dir_link.symlink_to(claude_dir)
-    assert guards.subagent_tool_denial("Write", {"file_path": str(dir_link / "hooks" / "evil.py")})
+    dir_link.symlink_to(agents_dir)
+    assert guards.subagent_tool_denial("Write", {"file_path": str(dir_link / "evil.py")})
 
     # Symlink + `..` traversal (lexical normpath alone would not catch this)
     wt_link = tmp_path / "wt_link"
     wt_link.symlink_to(wt)
-    assert guards.subagent_tool_denial("Write", {"file_path": f"{wt_link}/../../settings.json"})
+    assert guards.subagent_tool_denial("Write", {"file_path": f"{wt_link}/../../.agents/hooks.json"})
 
     # Credential symlinks (both existing file and groundhog config)
     gh_file = tmp_path / ".config" / "gh" / "hosts.yml"
@@ -333,12 +332,12 @@ def test_ruleset_template_bypass_actors_match_install() -> None:
 @pytest.mark.parametrize(
     "cmd",
     [
-        "cd .claude && echo x > hooks/gtq.py",
+        "cd .agents && echo x > hooks.py",
         "dd if=/dev/zero of=.agency/usage.json",
         "rsync evil .github/workflows/",
         "node -e \"require('fs').writeFileSync('.git/config','x')\"",
         "touch .agency/usage-override",
-        "git checkout evil -- .claude/settings.json",
+        "git checkout evil -- .agents/hooks.json",
         "bash -c 'echo > .mcp.json'",
     ],
 )
@@ -349,10 +348,10 @@ def test_subagent_write_tripwire(cmd: str) -> None:
 @pytest.mark.parametrize(
     "path_or_cmd",
     [
-        ("Edit", {"file_path": "/r/.claude/worktrees/t1/src/app.py"}),
-        ("Bash", {"command": "cd /r/.claude/worktrees/t1 && make verify"}),
+        ("Edit", {"file_path": "/r/.ws/t-1/src/app.py"}),
+        ("Bash", {"command": "cd /r/.ws/t-1 && make verify"}),
         ("Bash", {"command": "python3 -m pytest -q"}),
-        ("Read", {"file_path": "/r/.claude/settings.json"}),
+        ("Read", {"file_path": "/r/.agents/hooks.json"}),
         ("Bash", {"command": "git status"}),
         ("Bash", {"command": "agent-git status --short"}),
         ("Bash", {"command": "git diff HEAD"}),
@@ -375,14 +374,14 @@ def test_subagent_normal_work_is_allowed(path_or_cmd: tuple[str, dict[str, objec
 @pytest.mark.parametrize(
     ("tool", "tool_input", "denied"),
     [
-        ("Edit", {"file_path": "/r/.claude/agents/reviewer.md"}, True),
-        ("Write", {"file_path": "/r/CLAUDE.md"}, True),
-        ("Edit", {"file_path": "/r/docs/CLAUDE.md"}, True),
+        ("Edit", {"file_path": "/r/.agents/roles/reviewer.md"}, True),
+        ("Write", {"file_path": "/r/AGENTS.md"}, True),
+        ("Edit", {"file_path": "/r/docs/AGENTS.md"}, True),
         ("Write", {"file_path": "/r/STATUS.md"}, True),
         ("Edit", {"file_path": "/r/.github/workflows/ci.yml"}, True),
         ("Write", {"file_path": "/r/.github/CODEOWNERS"}, True),
         ("Bash", {"command": "echo '* @x' > .github/CODEOWNERS"}, True),
-        ("NotebookEdit", {"notebook_path": "/r/.claude/skills/x.ipynb"}, True),
+        ("NotebookEdit", {"notebook_path": "/r/.agents/skills/x.ipynb"}, True),
         ("Bash", {"command": "make verify"}, False),
         ("Bash", {"command": "git commit -m 'x' && git push origin t-1-x"}, True),
         ("Bash", {"command": "git -C . push"}, True),
@@ -391,11 +390,11 @@ def test_subagent_normal_work_is_allowed(path_or_cmd: tuple[str, dict[str, objec
         ("Bash", {"command": "gh issue comment 12 --body hi"}, True),
         ("Bash", {"command": "gh api repos/o/r/issues"}, True),
         ("Bash", {"command": "gh pr create --draft"}, True),
-        ("Bash", {"command": "cat .claude/settings.json"}, False),
-        ("Bash", {"command": "echo x >> .claude/settings.json"}, True),
-        ("Bash", {"command": "sed -i '' s/a/b/ CLAUDE.md"}, True),
+        ("Bash", {"command": "cat .agents/hooks.json"}, False),
+        ("Bash", {"command": "echo x >> .agents/hooks.json"}, True),
+        ("Bash", {"command": "sed -i '' s/a/b/ AGENTS.md"}, True),
         ("Bash", {"command": 'python3 -c \'open(".github/workflows/x","w")\''}, True),
-        ("Read", {"file_path": "/r/.claude/settings.json"}, False),
+        ("Read", {"file_path": "/r/.agents/hooks.json"}, False),
     ],
 )
 def test_subagent_tool_denial(tool: str, tool_input: dict[str, object], denied: bool) -> None:
@@ -454,9 +453,9 @@ def test_subagent_git_mutations_are_denied(cmd: str) -> None:
 
 
 def test_subagent_ws_protected_paths_denied_but_nested_template_allowed(tmp_path: Path) -> None:
-    ws_template = tmp_path / ".ws" / "t-123" / "harness" / ".claude" / "hooks" / "gtq.py"
+    ws_template = tmp_path / ".ws" / "t-123" / "harness" / "tools" / "gtq.py"
     assert guards.subagent_tool_denial("Bash", {"command": f"touch {ws_template}"}, tmp_path) is None
-    ws_protected = tmp_path / ".ws" / "t-123" / ".claude" / "settings.json"
+    ws_protected = tmp_path / ".ws" / "t-123" / ".agents" / "hooks.json"
     assert guards.subagent_tool_denial("Bash", {"command": f"touch {ws_protected}"}, tmp_path)
 
 

@@ -188,7 +188,7 @@ def test_hooks_json_commands_resolve_from_agents_cwd(tmp_path: Path) -> None:
         "cat ~/.ssh/id_rsa",
         "printenv",
         "echo x > .github/workflows/ci.yml",
-        "rm -rf .claude/hooks",
+        "rm -rf .agents/hooks.py",
     ],
 )
 def test_pretool_command_enforces_subagent_guards(repo: Path, cmd: str) -> None:
@@ -227,15 +227,15 @@ def test_pretool_command_allows_nested_template_paths_but_denies_root_protected(
         assert res["decision"] == "allow", f"unexpectedly denied: {cmd} -> {res}"
 
     denied_cmds = [
-        "rm -rf .claude/hooks",
-        "rm -rf .agents/agy_hooks.py",
-        "cp foo harness/../.claude/settings.json",
-        "rm -rf .worktrees/t-1/.claude/settings.json",
-        "rm -rf .ws/t-1/.claude/settings.json",
-        f"cp foo {repo}/.claude/settings.json",
-        "cp foo /Users/someone/.claude/settings.json",
-        "python3 -c \"open('.claude/settings.json', 'w').write('x')\"",
-        "echo hi >.claude/x",
+        "rm -rf .agents/hooks.json",
+        "rm -rf .agents/hooks.py",
+        "cp foo harness/../.agents/hooks.json",
+        "rm -rf .worktrees/t-1/.agents/hooks.json",
+        "rm -rf .ws/t-1/.agents/hooks.json",
+        f"cp foo {repo}/.agents/hooks.json",
+        "cp foo /Users/someone/.agents/hooks.json",
+        "python3 -c \"open('.agents/hooks.json', 'w').write('x')\"",
+        "echo hi >.agents/x",
     ]
     for cmd in denied_cmds:
         res = agy.handle_pretool_command(
@@ -595,7 +595,7 @@ def test_pretool_read_denies_large_file_when_startline_or_span_exceeds_limit(tmp
         assert "StartLine" in reason and "EndLine" in reason
         assert "fn_0:1-3" in reason
 
-    assert not (tmp_path / ".agency" / "agy-reads-conv-bypass.json").exists()
+    assert not (tmp_path / ".agency" / "reads-conv-bypass.json").exists()
 
     # Exact 250-line window and small-file over-end reads are still allowed.
     assert agy.handle_pretool_read(
@@ -674,7 +674,7 @@ def test_pretool_read_denies_duplicate_full_file_and_isolates_conversations(tmp_
     }
     assert agy.handle_pretool_read(payload_a) == {"decision": "allow"}
 
-    state_file = tmp_path / ".agency" / "agy-reads-conv-a.json"
+    state_file = tmp_path / ".agency" / "reads-conv-a.json"
     assert not state_file.exists()
 
     post_a = payload_a | {"hookEventName": "PostToolUse"}
@@ -716,7 +716,7 @@ def test_read_dedup_hashes_external_paths_and_matches_legacy_absolute_records(tm
         "toolCall": {"name": "read_file", "args": {"Path": str(ext_file)}},
     }
     assert agy.handle_posttool_read(payload) == {}
-    state_file = repo / ".agency" / "agy-reads-conv-ext.json"
+    state_file = repo / ".agency" / "reads-conv-ext.json"
     raw_text = state_file.read_text(encoding="utf-8")
     assert str(tmp_path) not in raw_text
     assert "secret-user-dir" not in raw_text
@@ -731,7 +731,7 @@ def test_read_dedup_hashes_external_paths_and_matches_legacy_absolute_records(tm
     # Legacy absolute-path records written by older versions still match on lookup.
     inside = repo / "legacy.py"
     inside.write_text("a = 1\n", encoding="utf-8")
-    legacy_state = repo / ".agency" / "agy-reads-conv-legacy.json"
+    legacy_state = repo / ".agency" / "reads-conv-legacy.json"
     legacy_state.write_text(
         json.dumps(
             {
@@ -810,7 +810,7 @@ def test_pretool_read_allows_uncovered_range_and_does_not_record_line_limit_deni
         }
     )
     assert unbounded["decision"] == "deny"
-    assert not (tmp_path / ".agency" / "agy-reads-conv-uncov.json").exists()
+    assert not (tmp_path / ".agency" / "reads-conv-uncov.json").exists()
 
     def _payload(event: str, start: int, end: int) -> dict[str, Any]:
         return {
@@ -859,7 +859,7 @@ def test_pretool_read_allows_reread_after_mtime_change_and_updates_state(tmp_pat
 
     assert agy.handle_pretool_read(pre_payload) == {"decision": "allow"}
     assert agy.handle_posttool_read(post_payload) == {}
-    saved = json.loads((tmp_path / ".agency" / "agy-reads-conv-edit.json").read_text(encoding="utf-8"))
+    saved = json.loads((tmp_path / ".agency" / "reads-conv-edit.json").read_text(encoding="utf-8"))
     assert len(saved["records"]) == 1
     assert saved["records"][0]["mtime_ns"] == new_mtime
     # Second read at the new mtime_ns is denied again.
@@ -903,7 +903,7 @@ def test_pretool_read_fails_open_on_missing_file_stat_error_or_unwritable_state(
         "toolCall": {"name": "read_file", "args": {"Path": str(existing), "StartLine": 10, "EndLine": 5}},
     }
     assert agy.handle_posttool_read(invalid_bounds_payload) == {}
-    assert not (tmp_path / ".agency" / "agy-reads-conv-failopen.json").exists()
+    assert not (tmp_path / ".agency" / "reads-conv-failopen.json").exists()
 
     orig_stat = Path.stat
 
@@ -964,7 +964,7 @@ def test_pretool_read_caps_and_prunes_recorded_state(tmp_path: Path, monkeypatch
         assert agy.handle_pretool_read(pre_payload) == {"decision": "allow"}
         assert agy.handle_posttool_read(pre_payload | {"hookEventName": "PostToolUse"}) == {}
 
-    saved = json.loads((tmp_path / ".agency" / "agy-reads-conv-cap.json").read_text(encoding="utf-8"))
+    saved = json.loads((tmp_path / ".agency" / "reads-conv-cap.json").read_text(encoding="utf-8"))
     records = saved["records"]
     assert len(records) == 3
     assert [Path(r["resolved_path"]).name for r in records] == ["f2.py", "f3.py", "f4.py"]
@@ -1112,7 +1112,7 @@ def test_preinvocation_falls_back_to_conversation_and_recovers_corrupt_state(
     monkeypatch.setenv("AGY_TURN_STOP", "3")
     agency = tmp_path / ".agency"
     agency.mkdir()
-    (agency / "agy-turns-conv-c1.json").write_text("{corrupt", encoding="utf-8")
+    (agency / "turns-conv-c1.json").write_text("{corrupt", encoding="utf-8")
 
     p1 = {"hookEventName": "PreInvocation", "cwd": str(tmp_path), "conversationId": "c1"}
     p2 = {"hookEventName": "PreInvocation", "cwd": str(tmp_path), "conversationId": "c2"}
@@ -1424,7 +1424,7 @@ def test_preinvocation_context_ceiling_auto_handoff_and_grace_window(
         assert "agency-ops handoff" in overdue_msg
 
     # Marking ctx_handoff_completed in guard state suppresses further handoff prompts.
-    state_path = tmp_path / ".agency" / "agy-guards-conv-handoff.json"
+    state_path = tmp_path / ".agency" / "guards-conv-handoff.json"
     state = json.loads(state_path.read_text(encoding="utf-8"))
     assert state["ctx_warned"] is True
     assert state["ctx_handoff_turns"] == 5
@@ -2018,10 +2018,10 @@ def test_multiroot_workspace_only_runs_primary_hook_instance(tmp_path: Path) -> 
     # First read: both pretool-read hooks allow without writing state; posttool-read records once.
     assert _run_hook(repo_a, "pretool-read", pre_read_payload) == {"decision": "allow"}
     assert _run_hook(repo_b, "pretool-read", pre_read_payload) == {"decision": "allow"}
-    assert not (repo_a / ".agency" / "agy-reads-conv-multi.json").exists()
+    assert not (repo_a / ".agency" / "reads-conv-multi.json").exists()
     assert _run_hook(repo_a, "posttool-read", post_read_payload) == {}
     assert _run_hook(repo_b, "posttool-read", post_read_payload) == {}
-    assert (repo_a / ".agency" / "agy-reads-conv-multi.json").is_file()
+    assert (repo_a / ".agency" / "reads-conv-multi.json").is_file()
 
     # Second read: repo_a denies as duplicate.
     second_res = _run_hook(repo_a, "pretool-read", pre_read_payload)
@@ -2039,9 +2039,7 @@ def test_multiroot_workspace_only_runs_primary_hook_instance(tmp_path: Path) -> 
     )
     assert _run_hook(repo_a, "preinvocation", preinv_payload) == {"decision": "allow"}
     assert _run_hook(repo_b, "preinvocation", preinv_payload) == {"decision": "allow"}
-    turns_state = json.loads(
-        (repo_a / ".agency" / "agy-turns-conv-conv-multi.json").read_text(encoding="utf-8")
-    )
+    turns_state = json.loads((repo_a / ".agency" / "turns-conv-conv-multi.json").read_text(encoding="utf-8"))
     assert turns_state["turns"] == 1
 
 
@@ -2063,7 +2061,7 @@ def test_pretool_read_is_strictly_read_only(tmp_path: Path) -> None:
 
     # Once state exists, pretool-read (both allow and deny paths) must never mutate it.
     assert agy.handle_posttool_read(payload | {"hookEventName": "PostToolUse"}) == {}
-    state_file = tmp_path / ".agency" / "agy-reads-conv-ro.json"
+    state_file = tmp_path / ".agency" / "reads-conv-ro.json"
     before_text = state_file.read_text(encoding="utf-8")
     before_mtime = state_file.stat().st_mtime_ns
 
@@ -2109,7 +2107,7 @@ def test_posttool_read_skips_error_payloads(tmp_path: Path) -> None:
         base | {"toolOutput": {"isError": True}},
         base | {"toolOutput": {"error": "io error"}},
     ]
-    state_file = tmp_path / ".agency" / "agy-reads-conv-err.json"
+    state_file = tmp_path / ".agency" / "reads-conv-err.json"
     for variant in error_variants:
         assert agy.handle_posttool_read(variant) == {}
         assert not state_file.exists()
@@ -2135,7 +2133,7 @@ def test_posttool_read_deduplicates_multiroot_and_seen_call_ids(
     for r in (repo_a, repo_b):
         agents = r / ".agents"
         agents.mkdir(parents=True)
-        (agents / "agy_hooks.py").write_text("# stub\n", encoding="utf-8")
+        (agents / "hooks.py").write_text("# stub\n", encoding="utf-8")
         (agents / "hooks.json").write_text("{}\n", encoding="utf-8")
 
     doc = repo_a / "notes.md"
@@ -2177,7 +2175,7 @@ def test_posttool_read_deduplicates_multiroot_and_seen_call_ids(
             "toolCall": {"id": cid, "name": "read_file", "args": {"Path": str(doc)}},
         }
         assert agy.handle_posttool_read(p) == {}
-    saved = json.loads((repo_a / ".agency" / "agy-reads-conv-post-dedup.json").read_text(encoding="utf-8"))
+    saved = json.loads((repo_a / ".agency" / "reads-conv-post-dedup.json").read_text(encoding="utf-8"))
     assert saved["seen_call_ids"] == ["call-b", "call-c"]
 
 
@@ -2272,14 +2270,13 @@ def test_pretool_write_denies_credential_paths_for_all_sessions(
 @pytest.mark.parametrize(
     "protected",
     [
-        ".claude/settings.json",
+        ".agents/hooks.py",
         ".agents/hooks.json",
         ".github/workflows/ci.yml",
         ".git/config",
         ".agency/state.json",
         ".mcp.json",
         "AGENTS.md",
-        "CLAUDE.md",
         "STATUS.md",
     ],
 )
@@ -2352,9 +2349,8 @@ def test_pretool_write_allows_nested_template_paths_for_subagent(
     "nested_protected",
     [
         "packages/app/AGENTS.md",
-        "packages/app/CLAUDE.md",
         ".worktrees/t-105/.agents/hooks.json",
-        ".worktrees/t-105/.claude/settings.json",
+        ".ws/t-105/.agents/hooks.py",
         "../outside-repo/.github/workflows/ci.yml",
     ],
 )

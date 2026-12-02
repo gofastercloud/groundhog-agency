@@ -39,9 +39,25 @@ _MANAGED_BLOCK_RE = re.compile(
     rf"(?:{re.escape(MARKER)}|{re.escape(LEGACY_MARKER)}).*?(?:{re.escape(END_MARKER)}|{re.escape(LEGACY_END_MARKER)})",
     re.DOTALL,
 )
+
+
+def _load_runtime_env() -> ModuleType:
+    name = "env_for_install"
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(name, HARNESS / "runtime" / "env.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_runtime_env = _load_runtime_env()
 OWNER_RE = re.compile(r"@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:/[A-Za-z0-9._-]+)?")
-DEFAULT_AGY_PLUGINS_DIR = "~/.gemini/plugins-stash"
-DEFAULT_ANTIGRAVITY_WORKTREES_DIR = Path.home() / ".gemini" / "antigravity" / "worktrees"
+DEFAULT_PLUGINS_DIR = str(_runtime_env.DEFAULT_PLUGIN_STASH_DIR)
+DEFAULT_LEGACY_WORKTREES_DIR = _runtime_env.worktrees_dir()
 _AGENCY_BRANCH_PREFIXES: tuple[str, ...] = ("agent/", "workflow-self-", "subagent-")
 _PROTECTED_BRANCHES: frozenset[str] = frozenset({"main", "master"})
 _GITHUB_REMOTE_PATTERNS = (
@@ -106,10 +122,7 @@ AGENTS_FILES: list[tuple[str, str]] = [
 ]
 
 # Obsolete .agents/ files from pre-restructure harness versions.
-OBSOLETE_AGENTS_FILES: tuple[str, ...] = (
-    ".agents/agy_hooks.py",
-    ".agents/agy_plugins.py",
-)
+OBSOLETE_AGENTS_FILES: tuple[str, ...] = _runtime_env.LEGACY_AGENTS_FILES
 
 # Aggregate list of managed harness files.
 FILES: list[tuple[str, str]] = [*SHARED_FILES, *AGENTS_FILES]
@@ -247,13 +260,13 @@ def _append_block(
     res.paths.append(rel)
 
 
-def parse_agy_plugins(raw: str) -> tuple[str, ...]:
+def parse_plugins(raw: str) -> tuple[str, ...]:
     names = tuple(dict.fromkeys(p.strip() for p in raw.split(",") if p.strip()))
     if not names:
-        raise SystemExit("--agy-plugins requires at least one plugin name")
+        raise SystemExit("--plugins requires at least one plugin name")
     bad = [p for p in names if p in {".", ".."} or "/" in p or "\\" in p or any(ch.isspace() for ch in p)]
     if bad:
-        raise SystemExit(f"--agy-plugins contains invalid plugin name(s): {', '.join(bad)}")
+        raise SystemExit(f"--plugins contains invalid plugin name(s): {', '.join(bad)}")
     return names
 
 
@@ -522,17 +535,13 @@ USER_SKILL_MARKER = ".groundhog-agency"  # marks a user-level skill copy this in
 
 
 def _user_skill_dirs(home: Path) -> tuple[Path, ...]:
-    """Personal skill folders for Antigravity and the shared .agents directory."""
-    return (
-        home / ".gemini" / "config" / "skills",
-        home / ".agents" / "skills",
-    )
+    """Personal skill folders for the host config directory and shared .agents directory."""
+    return _runtime_env.user_skill_dirs(home)
 
 
 def _legacy_user_skill_dirs(home: Path) -> tuple[Path, ...]:
-    """Folders earlier versions linked into: Codex never read the first, and Antigravity reads the
-    second as well as ~/.gemini/config/skills, so leaving links there loads every skill twice."""
-    return (home / ".codex" / "skills", home / ".gemini" / "antigravity" / "skills")
+    """Legacy skill folders earlier installer versions linked into."""
+    return _runtime_env.legacy_user_skill_dirs(home)
 
 
 def _is_our_link(path: Path) -> bool:
@@ -552,10 +561,10 @@ def _user_skill_text(src: Path, name: str) -> bytes:
 
 
 def link_user_skills(*, dry: bool = False) -> list[str]:
-    """Install personal copies of the agency skills for Claude Code, Antigravity and Codex.
+    """Install personal copies of the agency skills into user skill directories.
 
     Each skill lands as `agency-<name>/` with `name: agency-<name>`, so it never clashes with
-    (or, in Claude Code, overrides) the repo-level copy a target repository pins. Copies rather
+    or overrides the repo-level copy a target repository pins. Copies rather
     than symlinks, so a `git pull` of this clone doesn't silently change active skills: re-run
     `--link-skills` to update. Replaces only folders this installer made (or its old symlinks).
     """
@@ -856,7 +865,7 @@ def _update_plugins_json(
     if cleaned_dir != "/":
         cleaned_dir = cleaned_dir.rstrip("/")
     if not cleaned_dir:
-        raise SystemExit("--agy-plugins-dir cannot be empty")
+        raise SystemExit("--plugins-dir cannot be empty")
 
     data: dict[str, object] = {}
     if dst.exists():
@@ -918,8 +927,8 @@ def install(
     force: bool = False,
     dry: bool = False,
     owner: str | None = None,
-    agy_plugins: Sequence[str] | None = None,
-    agy_plugins_dir: str = DEFAULT_AGY_PLUGINS_DIR,
+    plugins: Sequence[str] | None = None,
+    plugins_dir: str = DEFAULT_PLUGINS_DIR,
     repo_slug: str | None = None,
     repo_policy: str = "unknown",
 ) -> Result:
@@ -985,8 +994,8 @@ def install(
         added_exclude = _ensure_ignore_entries(exclude, exclude_entries, dry=dry)
         if added_exclude:
             res.written.append(f".git/info/exclude ({', '.join(added_exclude)})")
-    if agy_plugins is not None:
-        _update_plugins_json(target, agy_plugins, agy_plugins_dir, force=force, dry=dry, res=res)
+    if plugins is not None:
+        _update_plugins_json(target, plugins, plugins_dir, force=force, dry=dry, res=res)
     if not dry:
         board = _load_board()
         if board is not None:
@@ -1102,13 +1111,13 @@ def _gitdir_belongs_to_repo(wt_dir: Path, git_worktrees_dir: Path) -> bool:
 
 def _discover_legacy_worktrees(
     target: Path,
-    agy_root: Path,
+    legacy_wt_root: Path,
     *,
     git_bin: str = "git",
 ) -> tuple[list[tuple[Path, bool]], set[str]]:
     resolved_target = target.resolve()
     local_roots = (resolved_target / ".worktrees", resolved_target / ".agency" / "wt")
-    legacy_roots = (*local_roots, agy_root.expanduser().resolve())
+    legacy_roots = (*local_roots, legacy_wt_root.expanduser().resolve())
     git_worktrees_dir = (resolved_target / ".git" / "worktrees").resolve()
 
     stale: list[tuple[Path, bool]] = []
@@ -1146,10 +1155,10 @@ def _discover_legacy_worktrees(
                 seen.add(resolved_child)
                 stale.append((resolved_child, False))
 
-    # Also detect orphaned Antigravity worktree directories whose .git points to this repo.
-    resolved_agy = agy_root.expanduser()
-    if resolved_agy.is_dir() and not resolved_agy.is_symlink():
-        for level1 in sorted(resolved_agy.iterdir()):
+    # Also detect orphaned external worktree directories whose .git points to this repo.
+    resolved_legacy_wt = legacy_wt_root.expanduser()
+    if resolved_legacy_wt.is_dir() and not resolved_legacy_wt.is_symlink():
+        for level1 in sorted(resolved_legacy_wt.iterdir()):
             if level1.is_symlink() or not level1.is_dir():
                 continue
             if _gitdir_belongs_to_repo(level1, git_worktrees_dir):
@@ -1343,7 +1352,7 @@ def migrate_workspaces(
     *,
     dry: bool = False,
     offline: bool = False,
-    antigravity_worktrees_root: Path | None = None,
+    legacy_worktrees_root: Path | None = None,
     agency_dir: Path | None = None,
     repo_slug: str | None = None,
     repo_policy: str = "unknown",
@@ -1354,14 +1363,10 @@ def migrate_workspaces(
     if not (resolved_target / ".git").exists():
         raise SystemExit(f"{resolved_target} is not a git repository")
 
-    agy_root = (
-        antigravity_worktrees_root
-        if antigravity_worktrees_root is not None
-        else DEFAULT_ANTIGRAVITY_WORKTREES_DIR
-    )
+    wt_root = legacy_worktrees_root if legacy_worktrees_root is not None else DEFAULT_LEGACY_WORKTREES_DIR
     res = MigrationResult()
 
-    stale_worktrees, kept_branches = _discover_legacy_worktrees(resolved_target, agy_root, git_bin=git_bin)
+    stale_worktrees, kept_branches = _discover_legacy_worktrees(resolved_target, wt_root, git_bin=git_bin)
     for wt_path, is_registered in stale_worktrees:
         if not dry:
             if is_registered and wt_path.exists():
@@ -1452,7 +1457,7 @@ Next steps (run these yourself; the installer makes no network calls):
   groundhog agent-git status
   # Protect the default branch (PR required, signed commits, no force-push, no deletion):
   gh api -X POST 'repos/{{owner}}/{{repo}}/rulesets' --input '{ruleset}'
-Then start Antigravity in the repo and run: /spec <your idea>"""
+Then start your agent in the repo and run: /spec <your idea>"""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1499,19 +1504,16 @@ def main(argv: list[str] | None = None) -> int:
         help="commit, push, and open (or merge) the install PR via agent-git/agent-gh or git/gh",
     )
     p.add_argument(
-        "--agy-plugins",
+        "--plugins",
         default=None,
         metavar="NAMES",
-        help="comma-separated Antigravity plugin names to scope into .agents/plugins.json",
+        help="comma-separated plugin names to scope into .agents/plugins.json",
     )
     p.add_argument(
-        "--agy-plugins-dir",
-        default=DEFAULT_AGY_PLUGINS_DIR,
+        "--plugins-dir",
+        default=DEFAULT_PLUGINS_DIR,
         metavar="PATH",
-        help=(
-            "Antigravity plugin stash directory for .agents/plugins.json "
-            f"(default: {DEFAULT_AGY_PLUGINS_DIR})"
-        ),
+        help=f"Plugin stash directory for .agents/plugins.json (default: {DEFAULT_PLUGINS_DIR})",
     )
     a = p.parse_args(argv)
     if a.link_skills:
@@ -1592,7 +1594,7 @@ def main(argv: list[str] | None = None) -> int:
         ):
             print("ok: workspace migration already clean")
         return 0
-    agy_plugins = parse_agy_plugins(a.agy_plugins) if a.agy_plugins is not None else None
+    plugins = parse_plugins(a.plugins) if a.plugins is not None else None
     slug = None if a.offline else detect_github_repo(target)
     owner = a.owner or (f"@{slug.split('/', 1)[0]}" if slug else None)
     cfg = {} if a.offline else load_agent_git_config()
@@ -1610,8 +1612,8 @@ def main(argv: list[str] | None = None) -> int:
             a.force,
             a.dry_run,
             owner,
-            agy_plugins=agy_plugins,
-            agy_plugins_dir=a.agy_plugins_dir,
+            plugins=plugins,
+            plugins_dir=a.plugins_dir,
             repo_slug=slug,
             repo_policy=policy,
         )
@@ -1681,7 +1683,7 @@ def main(argv: list[str] | None = None) -> int:
     if not labels_done and not ruleset_done:
         print(NEXT_STEPS.format(ruleset=HARNESS / "templates" / "ruleset.json"))
     else:
-        print("Ready! Start Antigravity in the repo and run: /spec <your idea>")
+        print("Ready! Start your agent in the repo and run: /spec <your idea>")
     return 0
 
 

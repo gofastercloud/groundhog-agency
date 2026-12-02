@@ -329,7 +329,7 @@ def cmd_metrics(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="gtq", description=(__doc__ or "").strip().splitlines()[0])
     sub = p.add_subparsers(dest="cmd", required=True)
-    default_proj = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    default_proj = os.environ.get("AGENCY_PROJECT_DIR") or os.getcwd()
     vd = sub.add_parser("verdict", help="record a reviewer PASS/FAIL verdict in .agency/verdicts.csv")
     vd.add_argument("--ticket", required=True)
     vd.add_argument("--attempt", type=int, default=1)

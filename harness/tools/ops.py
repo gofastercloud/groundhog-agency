@@ -8,7 +8,7 @@ Replaces repetitive orchestrator tool turns with single-shot subcommands:
   ship   Validate diff via `guards.diff_problems`, check repo policy, push, open PR, queue merge/labels
   watch  Check open agent-authored or specific PRs without `git pull` and label failed tickets
   digest Combine `gtq.py` verdict metrics with open issue counts and open agent-authored PR summary
-  handoff Spawn a fresh Antigravity continuation session after updating `STATUS.md`
+  handoff Spawn a fresh continuation session after updating `STATUS.md`
   ws     Create, diff, inspect, and safely clean CoW per-ticket workspaces under `.ws/t-<N>`
   board  Render local multi-project Kanban board via CLI (`--cli`) or loopback web UI (`--serve`)
 
@@ -101,6 +101,7 @@ gtq = _load_gtq()
 _workspace_mod: ModuleType | None = None
 _board_mod: ModuleType | None = None
 _board_ui_mod: ModuleType | None = None
+_runtime_env_mod: ModuleType | None = None
 
 
 def _load_workspace() -> ModuleType:
@@ -148,6 +149,27 @@ def _load_board_ui() -> ModuleType:
         spec.loader.exec_module(mod)
         _board_ui_mod = mod
     return _board_ui_mod
+
+
+def _load_runtime_env() -> ModuleType:
+    global _runtime_env_mod
+    if _runtime_env_mod is not None:
+        return _runtime_env_mod
+    for candidate in (HERE / "env.py", HERE.parent / "runtime" / "env.py"):
+        if candidate.is_file():
+            name = "env_for_ops"
+            existing = sys.modules.get(name)
+            if existing is not None:
+                _runtime_env_mod = existing
+                return existing
+            spec = importlib.util.spec_from_file_location(name, candidate)
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mod
+            spec.loader.exec_module(mod)
+            _runtime_env_mod = mod
+            return mod
+    raise FileNotFoundError("harness/runtime/env.py not found")
 
 
 def _emit_board_event(project: Path, *, repo_slug: str | None = None, **kwargs: Any) -> None:
@@ -1748,13 +1770,14 @@ _HANDOFF_ADDR_RE = re.compile(
 
 
 def _validate_ls_address(raw_addr: str) -> str:
-    """Ensure ``ANTIGRAVITY_LS_ADDRESS`` is a strict ``host:port`` without scheme, path, or whitespace."""
+    """Ensure the language-server address is a strict ``host:port`` without scheme, path, or whitespace."""
+    env_name = _load_runtime_env().LS_ADDRESS_ENV_VAR
     match = _HANDOFF_ADDR_RE.match(raw_addr)
     if not match:
-        raise ValueError(f"invalid ANTIGRAVITY_LS_ADDRESS: {raw_addr!r}")
+        raise ValueError(f"invalid {env_name}: {raw_addr!r}")
     port = int(match.group(1))
     if not (1 <= port <= 65535):
-        raise ValueError(f"invalid ANTIGRAVITY_LS_ADDRESS port: {raw_addr!r}")
+        raise ValueError(f"invalid {env_name} port: {raw_addr!r}")
     return raw_addr
 
 
@@ -1777,7 +1800,7 @@ def _default_handoff_prompt(status_name: str) -> str:
 
 
 def _mark_handoff_complete(project: Path, conv_id: str, successor_id: str) -> bool:
-    """Record handoff completion in ``.agency/agy-guards-<safe_conv_id>.json`` atomically."""
+    """Record handoff completion in ``.agency/guards-<safe_conv_id>.json`` atomically."""
     safe_conv = re.sub(r"[^A-Za-z0-9_-]", "", conv_id.strip())[:64]
     if not safe_conv:
         return False
@@ -1787,7 +1810,7 @@ def _mark_handoff_complete(project: Path, conv_id: str, successor_id: str) -> bo
         return False
     if agency is None:
         return False
-    state_name = f"agy-guards-{safe_conv}.json"
+    state_name = f"guards-{safe_conv}.json"
     state_path = agency / state_name
     state: dict[str, Any] = {}
     if state_path.is_file() and not state_path.is_symlink():
@@ -1805,7 +1828,7 @@ def _mark_handoff_complete(project: Path, conv_id: str, successor_id: str) -> bo
 
 
 def cmd_handoff(args: argparse.Namespace) -> int:
-    """Spawn a fresh Antigravity continuation session via ConversationService/CreateConversation."""
+    """Spawn a fresh host continuation session via ConversationService/CreateConversation."""
     project = Path(args.project).resolve()
     if args.status:
         raw_status = Path(args.status)
@@ -1829,8 +1852,9 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         )
         return 1
 
-    raw_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
-    csrf_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    runtime_env = _load_runtime_env()
+    raw_addr = os.environ.get(runtime_env.LS_ADDRESS_ENV_VAR, "")
+    csrf_token = os.environ.get(runtime_env.CSRF_TOKEN_ENV_VAR, "").strip()
     validated_addr = ""
     if raw_addr.strip():
         try:
@@ -1855,12 +1879,8 @@ def cmd_handoff(args: argparse.Namespace) -> int:
     )
     raw_model = args.model if args.model is not None else os.environ.get("AGENCY_HANDOFF_MODEL", "")
     model = raw_model.strip()
-    project_id = os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
-    raw_conv_id = (
-        args.conversation_id
-        if args.conversation_id is not None
-        else os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
-    )
+    project_id = os.environ.get(runtime_env.PROJECT_ID_ENV_VAR, "").strip()
+    raw_conv_id = args.conversation_id if args.conversation_id is not None else runtime_env.conversation_id()
     conv_id = raw_conv_id.strip()
 
     payload: dict[str, Any] = {
@@ -1876,7 +1896,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
     url = (
         f"http://{validated_addr}{_HANDOFF_ENDPOINT_PATH}"
         if validated_addr
-        else f"http://<ANTIGRAVITY_LS_ADDRESS>{_HANDOFF_ENDPOINT_PATH}"
+        else f"http://<{runtime_env.LS_ADDRESS_ENV_VAR}>{_HANDOFF_ENDPOINT_PATH}"
     )
 
     if args.dry_run:
@@ -1889,7 +1909,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
                     "headers": {
                         "Content-Type": "application/json",
                         "Connect-Protocol-Version": "1",
-                        "x-antigravity-csrf-token": "<set>" if csrf_token else "<unset>",
+                        runtime_env.CSRF_HEADER_NAME: "<set>" if csrf_token else "<unset>",
                     },
                     "payload": payload,
                     "status_path": str(status_path),
@@ -1903,10 +1923,10 @@ def cmd_handoff(args: argparse.Namespace) -> int:
             _compact_json(
                 {
                     "spawned": False,
-                    "runtime": "non-antigravity",
+                    "runtime": "standalone",
                     "status_path": str(status_path),
                     "reason": (
-                        "ANTIGRAVITY_LS_ADDRESS/ANTIGRAVITY_CSRF_TOKEN not set; "
+                        f"{runtime_env.LS_ADDRESS_ENV_VAR}/{runtime_env.CSRF_TOKEN_ENV_VAR} not set; "
                         "start a fresh session from STATUS.md"
                     ),
                 }
@@ -1920,7 +1940,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         headers={
             "Content-Type": "application/json",
             "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrf_token,
+            runtime_env.CSRF_HEADER_NAME: csrf_token,
         },
         method="POST",
     )
@@ -2046,7 +2066,7 @@ def cmd_board(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    default_project = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    default_project = os.environ.get("AGENCY_PROJECT_DIR") or os.getcwd()
     parser = argparse.ArgumentParser(
         prog="agency-ops",
         description="Deterministic Git/GitHub orchestration CLI for groundhog-agency.",
@@ -2062,9 +2082,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sync.add_argument(
         "--harness",
-        choices=["claude", "agy", "codex", "unknown"],
         default=None,
-        help="explicit harness attribution for board telemetry",
+        help="explicit runtime/harness attribution for board telemetry",
     )
     p_sync.set_defaults(fn=cmd_sync)
 
@@ -2079,9 +2098,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_claim.add_argument("--project", default=default_project, help="repository root")
     p_claim.add_argument(
         "--harness",
-        choices=["claude", "agy", "codex", "unknown"],
         default=None,
-        help="explicit harness attribution for board telemetry",
+        help="explicit runtime/harness attribution for board telemetry",
     )
     p_claim.add_argument("--turns", type=int, default=None, help="optional turn count for board telemetry")
     p_claim.set_defaults(fn=cmd_claim)
@@ -2108,9 +2126,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ship.add_argument(
         "--harness",
-        choices=["claude", "agy", "codex", "unknown"],
         default=None,
-        help="explicit harness attribution for board telemetry",
+        help="explicit runtime/harness attribution for board telemetry",
     )
     p_ship.add_argument("--turns", type=int, default=None, help="optional turn count for board telemetry")
     p_ship.set_defaults(fn=cmd_ship)
@@ -2131,9 +2148,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_digest.set_defaults(fn=cmd_digest)
 
-    p_handoff = sub.add_parser(
-        "handoff", help="Spawn a fresh Antigravity continuation session from STATUS.md"
-    )
+    p_handoff = sub.add_parser("handoff", help="Spawn a fresh continuation session from STATUS.md")
     p_handoff.add_argument("--project", default=default_project, help="repository root")
     p_handoff.add_argument("--status", default=None, help="path to STATUS.md (default: <project>/STATUS.md)")
     p_handoff.add_argument("--title", default=None, help="override continuation session title")
@@ -2142,7 +2157,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_handoff.add_argument(
         "--conversation-id",
         default=None,
-        help="caller conversation ID (default: ANTIGRAVITY_CONVERSATION_ID)",
+        help="caller conversation ID (default: active host conversation ID)",
     )
     p_handoff.add_argument(
         "--dry-run",
@@ -2205,9 +2220,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_board.add_argument("--repo", default=None, help="filter by repository slug (owner/repo)")
     p_board.add_argument(
         "--harness",
-        choices=["claude", "agy", "codex", "unknown"],
         default=None,
-        help="filter by harness (claude, agy, codex)",
+        help="filter by runtime/harness label",
     )
     p_board.add_argument("--agency-dir", default=None, help=argparse.SUPPRESS)
     p_board.set_defaults(fn=cmd_board)
