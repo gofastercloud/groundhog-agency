@@ -3,14 +3,14 @@
 
     python3 install.py /path/to/repo [--owner @you] [--offline] [--ship] [--force] [--dry-run] [--check]
 
-Copies vendor-agnostic skills, roles, and templates, plus optional Claude Code
-hooks/settings. When the target has a GitHub `origin` remote (and --offline is
-not set), automatically detects the owner and Groundhog agent-git repo policy,
-verifies GitHub App access, creates the standard labels, and reconciles the
-default-branch ruleset (PR required, signed commits, no force-push/deletion).
-Existing files are never overwritten without --force. An existing
-.claude/settings.json is never touched, even with --force: the harness settings
-are written next to it and the installer exits 2. Refuses symlinks/hardlinks.
+Copies skills, roles, stdlib tools, runtime hooks/workflows, and templates from
+harness/ into .agents/ (and optionally installs ~/.local/bin/agency-* wrappers
+and personal skills). When the target has a GitHub `origin` remote (and
+--offline is not set), automatically detects the owner and Groundhog agent-git
+repo policy, verifies GitHub App access, creates the standard labels, and
+reconciles the default-branch ruleset (PR required, signed commits, no
+force-push/deletion). Existing files are never overwritten without --force.
+Refuses symlinks/hardlinks.
 """
 
 from __future__ import annotations
@@ -40,7 +40,6 @@ _MANAGED_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 OWNER_RE = re.compile(r"@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:/[A-Za-z0-9._-]+)?")
-ALL_VENDORS = ("claude", "antigravity", "codex")
 DEFAULT_AGY_PLUGINS_DIR = "~/.gemini/plugins-stash"
 DEFAULT_ANTIGRAVITY_WORKTREES_DIR = Path.home() / ".gemini" / "antigravity" / "worktrees"
 _AGENCY_BRANCH_PREFIXES: tuple[str, ...] = ("agent/", "workflow-self-", "subagent-")
@@ -64,42 +63,14 @@ HUMAN_REVIEW_LABEL: tuple[str, str, str] = (
     "Requires human review before merge",
 )
 
-# Allow rules added to .claude/settings.json only on autonomous repos that use the scoped
-# agent-gh/agent-git broker and have required CI checks in the ruleset. Every `*` is trailing
-# (no wildcard before the subcommand), and the pretool hook still checks each call: merges must
-# be `--squash --auto` (GitHub waits for the required checks), never `--admin`, and issue edits
-# are label-only.
-AUTONOMOUS_ALLOW: tuple[str, ...] = (
-    "Bash(agent-gh issue list *)",
-    "Bash(agent-gh issue view *)",
-    "Bash(agent-gh issue comment *)",
-    "Bash(agent-gh issue edit --add-label *)",
-    "Bash(agent-gh issue edit --remove-label *)",
-    "Bash(agent-gh pr list *)",
-    "Bash(agent-gh pr view *)",
-    "Bash(agent-gh pr create *)",
-    "Bash(agent-gh pr merge --squash --auto --delete-branch *)",
-    "Bash(agent-git push -u origin agent/*)",
-    "Bash(agent-git pull --ff-only --prune)",
-    "Bash(agency-ops sync)",
-    "Bash(agency-ops sync *)",
-    "Bash(agency-ops pick)",
-    "Bash(agency-ops pick *)",
-    "Bash(agency-ops claim *)",
-    "Bash(agency-ops ship *)",
-    "Bash(agency-ops handoff)",
-    "Bash(agency-ops handoff *)",
-)
-# Mirrors the plain-gh polling denies for the broker.
-AUTONOMOUS_DENY: tuple[str, ...] = ("Bash(agent-gh pr checks --watch*)", "Bash(agent-gh run watch*)")
 CHECK_NAME_RE = re.compile(r"[\w .:/()\[\]-]{1,100}")
 
-# Shared files always installed regardless of vendor.
+# Shared files always installed into the target repository.
 SHARED_FILES: list[tuple[str, str]] = [
     ("templates/ticket.md", ".github/ISSUE_TEMPLATE/ticket.md"),
 ]
 
-# Vendor-agnostic .agents/ layout (used by Antigravity, Codex, and as canonical reference).
+# Single-runtime .agents/ layout sourced from harness/core/, harness/tools/, and harness/runtime/.
 AGENTS_FILES: list[tuple[str, str]] = [
     ("core/orchestrator.md", ".agents/orchestrator.md"),
     ("core/roles/implementer.md", ".agents/roles/implementer.md"),
@@ -107,69 +78,52 @@ AGENTS_FILES: list[tuple[str, str]] = [
     ("core/roles/scout.md", ".agents/roles/scout.md"),
     ("core/roles/researcher.md", ".agents/roles/researcher.md"),
     ("core/skills/spec/SKILL.md", ".agents/skills/spec/SKILL.md"),
-    ("core/skills/spec/agents/openai.yaml", ".agents/skills/spec/agents/openai.yaml"),
     ("core/skills/next/SKILL.md", ".agents/skills/next/SKILL.md"),
     ("core/skills/next-all/SKILL.md", ".agents/skills/next-all/SKILL.md"),
     ("core/skills/full-auto/SKILL.md", ".agents/skills/full-auto/SKILL.md"),
-    ("core/skills/full-auto/agents/openai.yaml", ".agents/skills/full-auto/agents/openai.yaml"),
     ("core/skills/architect/SKILL.md", ".agents/skills/architect/SKILL.md"),
-    ("core/skills/architect/agents/openai.yaml", ".agents/skills/architect/agents/openai.yaml"),
     ("core/skills/frontend-design/SKILL.md", ".agents/skills/frontend-design/SKILL.md"),
     ("core/skills/research/SKILL.md", ".agents/skills/research/SKILL.md"),
     ("core/skills/retro/SKILL.md", ".agents/skills/retro/SKILL.md"),
     ("core/skills/handoff/SKILL.md", ".agents/skills/handoff/SKILL.md"),
-    (".claude/hooks/guards.py", ".agents/guards.py"),
-    (".claude/hooks/kb.py", ".agents/kb.py"),
-    (".claude/hooks/gtq.py", ".agents/gtq.py"),
-    (".claude/hooks/board.py", ".agents/board.py"),
-    (".claude/hooks/board_ui.py", ".agents/board_ui.py"),
-    (".claude/hooks/ops.py", ".agents/ops.py"),
-    (".claude/hooks/workspace.py", ".agents/workspace.py"),
-    (".claude/hooks/precheck.py", ".agents/precheck.py"),
-    (".claude/hooks/repomap.py", ".agents/repomap.py"),
-    (".claude/hooks/trim.py", ".agents/trim.py"),
-    (".claude/hooks/agy_hooks.py", ".agents/agy_hooks.py"),
-    (".claude/hooks/agy_plugins.py", ".agents/agy_plugins.py"),
-    ("core/hooks.json", ".agents/hooks.json"),
-    ("core/workflows/next_batch.py.tmpl", ".agents/workflows/next_batch.py"),
-    ("core/workflows/research_batch.py.tmpl", ".agents/workflows/research_batch.py"),
-    ("core/workflows/architect_audit.py.tmpl", ".agents/workflows/architect_audit.py"),
+    ("tools/guards.py", ".agents/guards.py"),
+    ("tools/kb.py", ".agents/kb.py"),
+    ("tools/gtq.py", ".agents/gtq.py"),
+    ("tools/board.py", ".agents/board.py"),
+    ("tools/board_ui.py", ".agents/board_ui.py"),
+    ("tools/ops.py", ".agents/ops.py"),
+    ("tools/workspace.py", ".agents/workspace.py"),
+    ("tools/precheck.py", ".agents/precheck.py"),
+    ("tools/repomap.py", ".agents/repomap.py"),
+    ("tools/trim.py", ".agents/trim.py"),
+    ("runtime/env.py", ".agents/env.py"),
+    ("runtime/hooks.py", ".agents/hooks.py"),
+    ("runtime/plugins.py", ".agents/plugins.py"),
+    ("runtime/hooks.json", ".agents/hooks.json"),
+    ("runtime/workflows/next_batch.py.tmpl", ".agents/workflows/next_batch.py"),
+    ("runtime/workflows/research_batch.py.tmpl", ".agents/workflows/research_batch.py"),
+    ("runtime/workflows/architect_audit.py.tmpl", ".agents/workflows/architect_audit.py"),
 ]
 
-# Claude Code adapter files (.claude/).
-CLAUDE_FILES: list[tuple[str, str]] = [
-    (".claude/agents/implementer.md", ".claude/agents/implementer.md"),
-    (".claude/agents/reviewer.md", ".claude/agents/reviewer.md"),
-    (".claude/agents/scout.md", ".claude/agents/scout.md"),
-    (".claude/agents/researcher.md", ".claude/agents/researcher.md"),
-    ("core/skills/spec/SKILL.md", ".claude/skills/spec/SKILL.md"),
-    ("core/skills/next/SKILL.md", ".claude/skills/next/SKILL.md"),
-    ("core/skills/next-all/SKILL.md", ".claude/skills/next-all/SKILL.md"),
-    ("core/skills/full-auto/SKILL.md", ".claude/skills/full-auto/SKILL.md"),
-    ("core/skills/architect/SKILL.md", ".claude/skills/architect/SKILL.md"),
-    ("core/skills/frontend-design/SKILL.md", ".claude/skills/frontend-design/SKILL.md"),
-    ("core/skills/research/SKILL.md", ".claude/skills/research/SKILL.md"),
-    ("core/skills/retro/SKILL.md", ".claude/skills/retro/SKILL.md"),
-    ("core/skills/handoff/SKILL.md", ".claude/skills/handoff/SKILL.md"),
-    (".claude/hooks/guards.py", ".claude/hooks/guards.py"),
-    (".claude/hooks/gtq.py", ".claude/hooks/gtq.py"),
-    (".claude/hooks/board.py", ".claude/hooks/board.py"),
-    (".claude/hooks/board_ui.py", ".claude/hooks/board_ui.py"),
-    (".claude/hooks/kb.py", ".claude/hooks/kb.py"),
-    (".claude/hooks/ops.py", ".claude/hooks/ops.py"),
-    (".claude/hooks/workspace.py", ".claude/hooks/workspace.py"),
-    (".claude/hooks/precheck.py", ".claude/hooks/precheck.py"),
-    (".claude/hooks/repomap.py", ".claude/hooks/repomap.py"),
-    (".claude/hooks/trim.py", ".claude/hooks/trim.py"),
-    ("core/orchestrator.md", ".claude/groundhog-agency.md"),
-]
+# Obsolete .agents/ files from pre-restructure harness versions.
+OBSOLETE_AGENTS_FILES: tuple[str, ...] = (
+    ".agents/agy_hooks.py",
+    ".agents/agy_plugins.py",
+)
 
-# Obsolete Claude Code files removed in newer harness versions.
-OBSOLETE_CLAUDE_FILES: tuple[str, ...] = (".claude/hooks/agy_hooks.py",)
-
-# Backwards-compatible aggregate list for callers/tests inspecting FILES.
-FILES: list[tuple[str, str]] = [*SHARED_FILES, *AGENTS_FILES, *CLAUDE_FILES]
+# Aggregate list of managed harness files.
+FILES: list[tuple[str, str]] = [*SHARED_FILES, *AGENTS_FILES]
 CREATE_IF_MISSING: list[tuple[str, str]] = [("templates/STATUS.md", "STATUS.md")]
+
+# Standalone ~/.local/bin/agency-* wrapper scripts pointing at harness/tools/ and install.py.
+BIN_WRAPPERS: tuple[tuple[str, Path], ...] = (
+    ("agency-ops", HARNESS / "tools" / "ops.py"),
+    ("agency-kb", HARNESS / "tools" / "kb.py"),
+    ("agency-gtq", HARNESS / "tools" / "gtq.py"),
+    ("agency-board", HARNESS / "tools" / "board.py"),
+    ("agency-install", HERE / "install.py"),
+)
+BIN_WRAPPER_MARKER = "# Managed by groundhog-agency"
 
 
 @dataclass
@@ -291,18 +245,6 @@ def _append_block(
         _write_atomic(dst, updated.encode("utf-8"))
     res.written.append(f"{rel} ({label})")
     res.paths.append(rel)
-
-
-def parse_vendors(raw: str | None) -> tuple[str, ...]:
-    if not raw or raw.strip().lower() == "all":
-        return ALL_VENDORS
-    chosen = tuple(dict.fromkeys(v.strip().lower() for v in raw.split(",") if v.strip()))
-    bad = [v for v in chosen if v not in ALL_VENDORS]
-    if bad or not chosen:
-        raise SystemExit(
-            f"--vendors must be 'all' or a comma-separated subset of {', '.join(ALL_VENDORS)}, not {raw!r}"
-        )
-    return chosen
 
 
 def parse_agy_plugins(raw: str) -> tuple[str, ...]:
@@ -519,21 +461,6 @@ def enable_auto_merge(slug: str, *, dry: bool = False) -> str:
     return f"enabled auto-merge on {slug}"
 
 
-def settings_bytes(merge_allow: bool) -> bytes:
-    """The harness settings, plus the autonomous allow rules when merge_allow is set."""
-    src = (HARNESS / ".claude" / "settings.json").read_bytes()
-    if not merge_allow:
-        return src
-    data = json.loads(src)
-    perms = data["permissions"]
-    data["permissions"] = {
-        "allow": list(AUTONOMOUS_ALLOW),
-        "deny": [*perms["deny"], *AUTONOMOUS_DENY],
-        **{k: v for k, v in perms.items() if k not in {"allow", "deny"}},
-    }
-    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-
-
 def check_readiness(target: Path) -> list[tuple[str, str]]:
     """Agent-Readiness pre-flight check on the target repository."""
     checks: list[tuple[str, str]] = []
@@ -595,9 +522,8 @@ USER_SKILL_MARKER = ".groundhog-agency"  # marks a user-level skill copy this in
 
 
 def _user_skill_dirs(home: Path) -> tuple[Path, ...]:
-    """Personal skill folders each tool reads: Claude Code, Antigravity, Codex."""
+    """Personal skill folders for Antigravity and the shared .agents directory."""
     return (
-        home / ".claude" / "skills",
         home / ".gemini" / "config" / "skills",
         home / ".agents" / "skills",
     )
@@ -687,13 +613,47 @@ def link_user_skills(*, dry: bool = False) -> list[str]:
     return done
 
 
+def link_bin_wrappers(*, dry: bool = False, bin_dir: Path | None = None) -> list[str]:
+    """Install executable ~/.local/bin/agency-* wrappers pointing at harness/tools/ and install.py."""
+    home = Path.home()
+    target_dir = bin_dir if bin_dir is not None else (home / ".local" / "bin")
+    if bin_dir is None:
+        _check_skill_dir(home, target_dir)
+    elif target_dir.is_symlink():
+        raise UnsafePath(f"{target_dir} is a symlink")
+    for name, _script in BIN_WRAPPERS:
+        dst = target_dir / name
+        if dst.is_symlink():
+            raise UnsafePath(f"{dst} is a symlink")
+        if dst.exists() and not dst.is_file():
+            raise UnsafePath(f"{dst} exists and is not a regular file")
+        if dst.is_file():
+            head = dst.read_text(encoding="utf-8", errors="replace")
+            if BIN_WRAPPER_MARKER not in head and "Managed by Groundhog (ansible/roles/agency)" not in head:
+                raise UnsafePath(f"{dst} is an existing file this installer did not make")
+    done: list[str] = []
+    if not dry:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    for name, script in BIN_WRAPPERS:
+        dst = target_dir / name
+        body = (
+            "#!/usr/bin/env bash\n"
+            f"{BIN_WRAPPER_MARKER} — do not edit directly.\n"
+            "set -euo pipefail\n"
+            f'exec python3 -I "{script}" "$@"\n'
+        ).encode()
+        if not dry:
+            _write_atomic(dst, body)
+            dst.chmod(0o755)
+        done.append(str(dst))
+    return done
+
+
 def _managed_paths() -> list[str]:
     ordered = [
         *(dst for _, dst in FILES),
         *(dst for _, dst in CREATE_IF_MISSING),
-        ".claude/settings.json",
         "AGENTS.md",
-        "CLAUDE.md",
         ".github/CODEOWNERS",
         ".gitignore",
         ".agents/plugins.json",
@@ -721,23 +681,19 @@ def detect_default_branch(target: Path, git_bin: str = "git") -> str:
     return "main"
 
 
-def _pr_body(stage_paths: Sequence[str], vendors: tuple[str, ...] | None = None) -> str:
+def _pr_body(stage_paths: Sequence[str]) -> str:
     items: list[str] = []
     if any(p.startswith(".agents/") for p in stage_paths):
         items.append(".agents/")
-    if any(p.startswith(".claude/") for p in stage_paths):
-        items.append(".claude/")
     for name, label in (
         ("AGENTS.md", "AGENTS.md"),
-        ("CLAUDE.md", "CLAUDE.md"),
         (".github/CODEOWNERS", "CODEOWNERS"),
     ):
         if name in stage_paths:
             items.append(label)
     if not items:
         items = list(stage_paths[:5])
-    vendor_note = f" for {', '.join(vendors)}" if vendors else ""
-    return f"Installs the groundhog-agency harness{vendor_note} ({', '.join(items)})."
+    return f"Installs the groundhog-agency harness ({', '.join(items)})."
 
 
 def _filter_gitignored_paths(
@@ -787,7 +743,6 @@ def ship_install_pr(
     *,
     dry: bool = False,
     paths: Sequence[str] | None = None,
-    vendors: tuple[str, ...] | None = None,
     repo_slug: str | None = None,
 ) -> str:
     """Commit, push, open PR (and squash-merge on autonomous repos) via agent-git/agent-gh or git/gh."""
@@ -846,7 +801,7 @@ def ship_install_pr(
         "--title",
         "chore: install groundhog-agency harness",
         "--body",
-        _pr_body(stage_paths, vendors),
+        _pr_body(stage_paths),
     ]
     if repo_slug:
         pr_cmd += ["--repo", repo_slug]
@@ -926,7 +881,7 @@ def _update_plugins_json(
 
 
 def _load_board() -> ModuleType | None:
-    board_path = HARNESS / ".claude" / "hooks" / "board.py"
+    board_path = HARNESS / "tools" / "board.py"
     if not board_path.is_file():
         return None
     name = "board_for_install"
@@ -947,8 +902,6 @@ def install(
     force: bool = False,
     dry: bool = False,
     owner: str | None = None,
-    vendors: tuple[str, ...] = ALL_VENDORS,
-    merge_allow: bool = False,
     agy_plugins: Sequence[str] | None = None,
     agy_plugins_dir: str = DEFAULT_AGY_PLUGINS_DIR,
     repo_slug: str | None = None,
@@ -959,76 +912,26 @@ def install(
     if owner is not None and not OWNER_RE.fullmatch(owner):
         raise SystemExit(f"--owner must look like @user or @org/team, not {owner!r}")
     res = Result()
-    want_claude = "claude" in vendors
-    want_agents = "antigravity" in vendors or "codex" in vendors
 
     for src_rel, dst_rel in SHARED_FILES:
         _copy(HARNESS / src_rel, target / dst_rel, dst_rel, force, dry, res, target)
-    if want_agents:
-        for src_rel, dst_rel in AGENTS_FILES:
-            _copy(HARNESS / src_rel, target / dst_rel, dst_rel, force, dry, res, target)
-    if want_claude:
-        for src_rel, dst_rel in CLAUDE_FILES:
-            _copy(HARNESS / src_rel, target / dst_rel, dst_rel, force, dry, res, target)
-        for rel in OBSOLETE_CLAUDE_FILES:
-            dst = target / rel
-            _check_dest(target, dst)
-            if dst.is_file():
-                if force:
-                    if not dry:
-                        dst.unlink()
-                    res.written.append(f"{rel} (removed obsolete)")
-                    res.paths.append(rel)
-                else:
-                    res.skipped.append(f"{rel} (obsolete; --force to remove)")
+    for src_rel, dst_rel in AGENTS_FILES:
+        _copy(HARNESS / src_rel, target / dst_rel, dst_rel, force, dry, res, target)
+    for rel in OBSOLETE_AGENTS_FILES:
+        dst = target / rel
+        _check_dest(target, dst)
+        if dst.is_file():
+            if force:
+                if not dry:
+                    dst.unlink()
+                res.written.append(f"{rel} (removed obsolete)")
+                res.paths.append(rel)
+            else:
+                res.skipped.append(f"{rel} (obsolete; --force to remove)")
     for src_rel, dst_rel in CREATE_IF_MISSING:
         _copy(HARNESS / src_rel, target / dst_rel, dst_rel, False, dry, res, target)
 
-    if want_claude:
-        settings_dst = target / ".claude" / "settings.json"
-        rel = ".claude/settings.json"
-        want = settings_bytes(merge_allow)
-        ours = {settings_bytes(False), settings_bytes(True)}
-        current = settings_dst.read_bytes() if settings_dst.is_file() else None
-        if current == want:
-            pass  # already installed
-        elif current in ours:  # an unmodified harness file: switch merge rules on or off
-            _check_dest(target, settings_dst)
-            if not dry:
-                _write_atomic(settings_dst, want)
-            res.written.append(f"{rel} ({'autonomous merge rules' if merge_allow else 'no merge rules'})")
-            res.paths.append(rel)
-        elif settings_dst.exists():
-            side = ".claude/settings.groundhog-agency.json"
-            side_dst = target / side
-            _check_dest(target, side_dst)
-            if not dry:
-                side_dst.parent.mkdir(parents=True, exist_ok=True)
-                _write_atomic(side_dst, want)
-            res.written.append(side)
-            res.paths.append(side)
-            res.unmerged = True
-            res.notes.append(
-                "PROTECTIONS OFF: your existing .claude/settings.json was left unchanged, so the "
-                "harness permission rules, sandbox, cost settings and hooks (including the subagent "
-                "guard) are not active. Merge .claude/settings.groundhog-agency.json into it by hand "
-                "(env, permissions, sandbox, hooks), then delete it and re-run the installer."
-            )
-        else:
-            _check_dest(target, settings_dst)
-            if not dry:
-                settings_dst.parent.mkdir(parents=True, exist_ok=True)
-                _write_atomic(settings_dst, want)
-            res.written.append(rel)
-            res.paths.append(rel)
-
-    _append_block(
-        target, "AGENTS.md", "agents-block.md", "vendor-agnostic agency workflow", dry, res, force=force
-    )
-    if want_claude:
-        _append_block(
-            target, "CLAUDE.md", "claude-block.md", "compact instructions block", dry, res, force=force
-        )
+    _append_block(target, "AGENTS.md", "agents-block.md", "agency workflow", dry, res, force=force)
 
     codeowners = target / ".github" / "CODEOWNERS"
     _check_dest(target, codeowners)
@@ -1036,17 +939,11 @@ def install(
         res.notes.append("No --owner given: .github/CODEOWNERS not written. Re-run with --owner @you.")
     elif codeowners.exists():
         co_text = codeowners.read_text(encoding="utf-8")
-        missing_co: list[str] = []
-        if want_claude and "/.claude/" not in co_text:
-            missing_co.append("/.claude/")
-        if want_agents and "/.agents/" not in co_text:
-            missing_co.append("/.agents/")
-        if missing_co:
+        if "/.agents/" not in co_text:
             res.notes.append(
-                "Existing .github/CODEOWNERS left unchanged (missing "
-                + ", ".join(missing_co)
-                + "): add the lines from harness/templates/CODEOWNERS for "
-                ".claude/, .agents/, .github/workflows/, AGENTS.md and CLAUDE.md."
+                "Existing .github/CODEOWNERS left unchanged (missing /.agents/): "
+                "add the lines from harness/templates/CODEOWNERS for "
+                ".agents/, .github/workflows/, and AGENTS.md."
             )
     else:
         text = (HARNESS / "templates" / "CODEOWNERS").read_text(encoding="utf-8").format(owner=owner)
@@ -1084,18 +981,12 @@ def install(
     return res
 
 
-def check_drift(target: Path, vendors: tuple[str, ...] = ALL_VENDORS) -> list[str]:
-    """Read-only drift check against target for selected vendors; returns missing/differing items."""
+def check_drift(target: Path) -> list[str]:
+    """Read-only drift check against target; returns missing/differing items."""
     if not (target / ".git").exists():
         raise SystemExit(f"{target} is not a git repository")
-    want_claude = "claude" in vendors
-    want_agents = "antigravity" in vendors or "codex" in vendors
 
-    pairs: list[tuple[str, str]] = [*SHARED_FILES]
-    if want_agents:
-        pairs.extend(AGENTS_FILES)
-    if want_claude:
-        pairs.extend(CLAUDE_FILES)
+    pairs: list[tuple[str, str]] = [*SHARED_FILES, *AGENTS_FILES]
 
     drifts: list[str] = []
     for src_rel, dst_rel in pairs:
@@ -1107,40 +998,28 @@ def check_drift(target: Path, vendors: tuple[str, ...] = ALL_VENDORS) -> list[st
         elif dst.read_bytes() != src.read_bytes():
             drifts.append(f"{dst_rel} (differs)")
 
-    if want_claude:
-        settings_dst = target / ".claude" / "settings.json"
-        _check_dest(target, settings_dst)
-        ours = {settings_bytes(False), settings_bytes(True)}
-        if not settings_dst.exists():
-            drifts.append(".claude/settings.json (missing)")
-        elif settings_dst.read_bytes() not in ours:
-            drifts.append(".claude/settings.json (differs)")
-        for rel in OBSOLETE_CLAUDE_FILES:
-            dst = target / rel
-            _check_dest(target, dst)
-            if dst.exists():
-                drifts.append(f"{rel} (obsolete; --force to remove)")
-
-    block_files: list[tuple[str, str]] = [("AGENTS.md", "agents-block.md")]
-    if want_claude:
-        block_files.append(("CLAUDE.md", "claude-block.md"))
-    for rel, template in block_files:
+    for rel in OBSOLETE_AGENTS_FILES:
         dst = target / rel
         _check_dest(target, dst)
-        if not dst.exists():
-            drifts.append(f"{rel} (missing)")
+        if dst.exists():
+            drifts.append(f"{rel} (obsolete; --force to remove)")
+
+    dst = target / "AGENTS.md"
+    _check_dest(target, dst)
+    if not dst.exists():
+        drifts.append("AGENTS.md (missing)")
+    else:
+        text = dst.read_text(encoding="utf-8")
+        if MARKER not in text and LEGACY_MARKER not in text:
+            drifts.append("AGENTS.md (missing harness block)")
         else:
-            text = dst.read_text(encoding="utf-8")
-            if MARKER not in text and LEGACY_MARKER not in text:
-                drifts.append(f"{rel} (missing harness block)")
+            m = _MANAGED_BLOCK_RE.search(text)
+            if m is None:
+                drifts.append("AGENTS.md (unclosed harness block)")
             else:
-                m = _MANAGED_BLOCK_RE.search(text)
-                if m is None:
-                    drifts.append(f"{rel} (unclosed harness block)")
-                else:
-                    outside = text[: m.start()] + text[m.end() :]
-                    if m.group(0) != _expected_block(template, outside):
-                        drifts.append(f"{rel} (harness block differs)")
+                outside = text[: m.start()] + text[m.end() :]
+                if m.group(0) != _expected_block("agents-block.md", outside):
+                    drifts.append("AGENTS.md (harness block differs)")
     return drifts
 
 
@@ -1557,7 +1436,7 @@ Next steps (run these yourself; the installer makes no network calls):
   groundhog agent-git status
   # Protect the default branch (PR required, signed commits, no force-push, no deletion):
   gh api -X POST 'repos/{{owner}}/{{repo}}/rulesets' --input '{ruleset}'
-Then start Claude Code, Antigravity, or Codex in the repo and run: /spec <your idea>"""
+Then start Antigravity in the repo and run: /spec <your idea>"""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1568,7 +1447,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--check",
         action="store_true",
-        help="read-only drift check for selected --vendors (exits 1 if drift found, 0 if clean)",
+        help="read-only drift check (exits 1 if drift found, 0 if clean)",
     )
     p.add_argument(
         "--migrate-workspaces",
@@ -1576,14 +1455,6 @@ def main(argv: list[str] | None = None) -> int:
         help="migrate a repository from legacy worktrees to .ws/ CoW workspaces (supports --dry-run)",
     )
     p.add_argument("--owner", help="GitHub @user or @org/team (auto-detected from origin if omitted)")
-    p.add_argument(
-        "--vendors",
-        default=None,
-        help=(
-            "all, or comma-separated subset of claude,antigravity,codex "
-            "(default: all; antigravity,codex when targeting groundhog-agency itself)"
-        ),
-    )
     p.add_argument("--offline", action="store_true", help="skip all GitHub label, ruleset, and App checks")
     p.add_argument("--no-labels", action="store_true", help="skip creating GitHub labels")
     p.add_argument("--no-ruleset", action="store_true", help="skip reconciling the default-branch ruleset")
@@ -1594,12 +1465,17 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         metavar="NAME",
         help="CI check the ruleset requires before merge (repeatable). On autonomous agent-gh repos this "
-        "also lets the orchestrator queue merges without prompting.",
+        "also enables auto-merge.",
     )
     p.add_argument(
         "--link-skills",
         action="store_true",
-        help="install agency-* skill copies for Claude Code, Antigravity and Codex (standalone)",
+        help="install agency-* skill copies into ~/.gemini/config/skills and ~/.agents/skills (standalone)",
+    )
+    p.add_argument(
+        "--link-bin",
+        action="store_true",
+        help="install ~/.local/bin/agency-* wrappers pointing at harness/tools/ and install.py (standalone)",
     )
     p.add_argument(
         "--ship",
@@ -1631,18 +1507,23 @@ def main(argv: list[str] | None = None) -> int:
         lbl = "would install skill" if a.dry_run else "installed skill"
         for link in links:
             print(f"{lbl}: {link}")
-        if a.target is None:
-            return 0
+    if a.link_bin:
+        try:
+            bins = link_bin_wrappers(dry=a.dry_run)
+        except UnsafePath as exc:
+            print(f"refusing to link bin wrappers: {exc}", file=sys.stderr)
+            return 1
+        lbl = "would install wrapper" if a.dry_run else "installed wrapper"
+        for b in bins:
+            print(f"{lbl}: {b}")
+    if (a.link_skills or a.link_bin) and a.target is None:
+        return 0
     if a.target is None:
-        p.error("target repository path is required (unless using --link-skills alone)")
+        p.error("target repository path is required (unless using --link-skills or --link-bin alone)")
     target = a.target.resolve()
-    if a.vendors is None:
-        vendors = ("antigravity", "codex") if target == HERE else parse_vendors("all")
-    else:
-        vendors = parse_vendors(a.vendors)
     if a.check:
         try:
-            drifts = check_drift(target, vendors)
+            drifts = check_drift(target)
         except UnsafePath as exc:
             print(f"refusing to check: {exc}", file=sys.stderr)
             return 1
@@ -1650,7 +1531,7 @@ def main(argv: list[str] | None = None) -> int:
             for item in drifts:
                 print(f"drift: {item}")
             return 1
-        print(f"ok: no drift ({', '.join(vendors)})")
+        print("ok: no drift")
         return 0
     if a.migrate_workspaces:
         slug = None if a.offline else detect_github_repo(target)
@@ -1713,8 +1594,6 @@ def main(argv: list[str] | None = None) -> int:
             a.force,
             a.dry_run,
             owner,
-            vendors,
-            merge_allow=merge_allow,
             agy_plugins=agy_plugins,
             agy_plugins_dir=a.agy_plugins_dir,
             repo_slug=slug,
@@ -1728,12 +1607,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{prefix}: {f}")
     for f in res.skipped:
         print(f"skipped: {f}")
-    if slug and policy == "autonomous" and broker and not merge_allow:
-        res.notes.append(
-            "Autonomous merges will ask for approval each time. To let the orchestrator queue "
-            "auto-merges, re-run with --required-check <CI check name> (and without --no-ruleset), "
-            "so GitHub only merges after CI passes."
-        )
     for n in res.notes:
         print(f"NOTE: {n}")
 
@@ -1775,14 +1648,6 @@ def main(argv: list[str] | None = None) -> int:
                 ruleset_done = True
 
     if a.ship:
-        if res.unmerged:
-            print(
-                "NOTE: skipping --ship because .claude/settings.groundhog-agency.json is unmerged. "
-                "Merge it into .claude/settings.json, delete .claude/settings.groundhog-agency.json, "
-                "then re-run with --ship.",
-                file=sys.stderr,
-            )
-            return 2
         try:
             print(
                 ship_install_pr(
@@ -1790,7 +1655,6 @@ def main(argv: list[str] | None = None) -> int:
                     policy,
                     dry=a.dry_run,
                     paths=res.paths,
-                    vendors=vendors,
                     repo_slug=slug,
                 )
             )
@@ -1801,8 +1665,8 @@ def main(argv: list[str] | None = None) -> int:
     if not labels_done and not ruleset_done:
         print(NEXT_STEPS.format(ruleset=HARNESS / "templates" / "ruleset.json"))
     else:
-        print("Ready! Start Claude Code, Antigravity, or Codex in the repo and run: /spec <your idea>")
-    return 2 if res.unmerged else 0
+        print("Ready! Start Antigravity in the repo and run: /spec <your idea>")
+    return 0
 
 
 if __name__ == "__main__":

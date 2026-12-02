@@ -842,7 +842,7 @@ def cmd_pick(args: argparse.Namespace) -> int:
                 title=str(row.get("title") or ""),
                 size=size,
                 size_rank=size_rank,
-                risk_rank=_parse_risk(body, labels),
+                risk_rank=_parse_risk(body, labels or []),
                 blocked_by=blocked_by,
                 expected_files=parse_expected_files(body),
             )
@@ -1249,6 +1249,7 @@ def cmd_ship(args: argparse.Namespace) -> int:
         slug = detect_github_slug(project)
         headline = f"{title} (#{ticket})"
 
+        assert ws_dir is not None
         if _can_use_graphql_commit(gh_bin, slug, ws_dir, ws_diff):
             assert slug is not None
             try:

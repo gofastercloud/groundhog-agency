@@ -15,7 +15,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 HARNESS = ROOT / "harness"
-WORKFLOWS = HARNESS / "core" / "workflows"
+WORKFLOWS = HARNESS / "runtime" / "workflows"
 
 
 def _load_installer() -> ModuleType:
@@ -53,15 +53,9 @@ def test_workflow_templates_compile_with_top_level_await() -> None:
         assert expected_summary in src
 
 
-@pytest.mark.parametrize("vendors", [("antigravity",), ("codex",), None])
-def test_installer_installs_research_and_architect_workflows(
-    tmp_path: Path, vendors: tuple[str, ...] | None
-) -> None:
+def test_installer_installs_research_and_architect_workflows(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path)
-    if vendors is None:
-        installer.install(repo)
-    else:
-        installer.install(repo, vendors=vendors)
+    installer.install(repo)
 
     for tmpl_name, dst_name in (
         ("research_batch.py.tmpl", "research_batch.py"),
@@ -73,17 +67,11 @@ def test_installer_installs_research_and_architect_workflows(
         assert dst.read_bytes() == src.read_bytes()
 
 
-def test_installer_skips_workflows_for_claude_only_install(tmp_path: Path) -> None:
-    repo = _make_repo(tmp_path)
-    installer.install(repo, vendors=("claude",))
-    assert not (repo / ".agents" / "workflows").exists()
-
-
 def test_research_batch_workflow_executes_parallel_tracks_and_outputs_summary(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     repo = _make_repo(tmp_path)
-    installer.install(repo, vendors=("antigravity",))
+    installer.install(repo)
     wf = repo / ".agents" / "workflows" / "research_batch.py"
     code = compile(wf.read_text(encoding="utf-8"), str(wf), "exec", ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
 
@@ -190,7 +178,7 @@ def test_architect_audit_workflow_computes_git_churn_and_audits_hotspots(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     repo = _make_repo(tmp_path)
-    installer.install(repo, vendors=("codex",))
+    installer.install(repo)
     wf = repo / ".agents" / "workflows" / "architect_audit.py"
     code = compile(wf.read_text(encoding="utf-8"), str(wf), "exec", ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
 

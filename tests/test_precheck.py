@@ -12,7 +12,7 @@ from types import ModuleType
 
 import pytest
 
-PRECHECK_PATH = Path(__file__).resolve().parents[1] / "harness" / ".claude" / "hooks" / "precheck.py"
+PRECHECK_PATH = Path(__file__).resolve().parents[1] / "harness" / "tools" / "precheck.py"
 
 
 def _load() -> ModuleType:
@@ -470,7 +470,7 @@ def test_tdd_test_file_outside_expected_files_is_allowed_with_note(
     assert any("tests/test_docs_site.py" in n for n in res["notes"])
 
 
-WORKSPACE_PATH = Path(__file__).resolve().parents[1] / "harness" / ".claude" / "hooks" / "workspace.py"
+WORKSPACE_PATH = Path(__file__).resolve().parents[1] / "harness" / "tools" / "workspace.py"
 
 
 def _load_workspace() -> ModuleType:

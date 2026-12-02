@@ -16,11 +16,12 @@ from types import ModuleType
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-HOOKS_DIR = ROOT / "harness" / ".claude" / "hooks"
-BOARD_PATH = HOOKS_DIR / "board.py"
-OPS_PATH = HOOKS_DIR / "ops.py"
-GTQ_PATH = HOOKS_DIR / "gtq.py"
-AGY_HOOKS_PATH = HOOKS_DIR / "agy_hooks.py"
+TOOLS_DIR = ROOT / "harness" / "tools"
+RUNTIME_DIR = ROOT / "harness" / "runtime"
+BOARD_PATH = TOOLS_DIR / "board.py"
+OPS_PATH = TOOLS_DIR / "ops.py"
+GTQ_PATH = TOOLS_DIR / "gtq.py"
+AGY_HOOKS_PATH = RUNTIME_DIR / "hooks.py"
 INSTALL_PATH = ROOT / "install.py"
 
 
@@ -324,9 +325,7 @@ def test_install_bundles_board_and_registers_repo(tmp_path: Path, monkeypatch: p
 
     res = installer.install(repo, owner="@alice")
     assert (repo / ".agents" / "board.py").is_file()
-    assert (repo / ".claude" / "hooks" / "board.py").is_file()
     assert ".agents/board.py" in res.written
-    assert ".claude/hooks/board.py" in res.written
 
     repos = board.load_repos(agency_dir=agency)
     assert len(repos) == 1

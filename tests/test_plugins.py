@@ -13,7 +13,8 @@ from types import ModuleType
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-AGY_PLUGINS_PATH = ROOT / "harness" / ".claude" / "hooks" / "agy_plugins.py"
+AGY_PLUGINS_PATH = ROOT / "harness" / "runtime" / "plugins.py"
+ENV_PATH = ROOT / "harness" / "runtime" / "env.py"
 
 
 def _load() -> ModuleType:
@@ -68,16 +69,35 @@ def _make_plugin(
 
 
 def test_agy_plugins_parses_with_python39_syntax_and_is_stdlib_only() -> None:
-    source = AGY_PLUGINS_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(AGY_PLUGINS_PATH), feature_version=(3, 9))
-    imported: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                imported.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.add(node.module.split(".")[0])
-    assert imported <= sys.stdlib_module_names
+    for path in (AGY_PLUGINS_PATH, ENV_PATH):
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(path), feature_version=(3, 9))
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split(".")[0])
+        assert imported <= sys.stdlib_module_names
+
+
+def test_runtime_env_isolates_host_env_vars_and_paths() -> None:
+    spec = importlib.util.spec_from_file_location("runtime_env_test", ENV_PATH)
+    assert spec and spec.loader
+    env_mod = importlib.util.module_from_spec(spec)
+    sys.modules["runtime_env_test"] = env_mod
+    spec.loader.exec_module(env_mod)
+
+    assert env_mod.conversation_id({"ANTIGRAVITY_CONVERSATION_ID": "conv-1"}) == "conv-1"
+    assert env_mod.conversation_id({"AGY_CONVERSATION_ID": "conv-2"}) == "conv-2"
+    assert env_mod.conversation_id({}) == ""
+    assert env_mod.runtime_label({}) == "agy"
+    assert env_mod.runtime_label({"AGENCY_HARNESS": "custom"}) == "custom"
+    assert env_mod.plugin_config_dir({}) == env_mod.DEFAULT_PLUGIN_CONFIG_DIR
+    assert env_mod.plugin_config_dir({"AGENCY_PLUGIN_CONFIG_DIR": "/tmp/cfg"}) == Path("/tmp/cfg")
+    assert env_mod.plugin_stash_dir({}) == env_mod.DEFAULT_PLUGIN_STASH_DIR
+    assert env_mod.plugin_stash_dir({"AGENCY_PLUGIN_STASH_DIR": "/tmp/stash"}) == Path("/tmp/stash")
 
 
 # ------------------------------------------------------------------ audit

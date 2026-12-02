@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-REPOMAP_PATH = Path(__file__).resolve().parents[1] / "harness" / ".claude" / "hooks" / "repomap.py"
+REPOMAP_PATH = Path(__file__).resolve().parents[1] / "harness" / "tools" / "repomap.py"
 
 
 def _load_repomap() -> ModuleType:

@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-TMPL = ROOT / "harness" / "core" / "workflows" / "next_batch.py.tmpl"
+TMPL = ROOT / "harness" / "runtime" / "workflows" / "next_batch.py.tmpl"
 SKILLS = ROOT / "harness" / "core" / "skills"
 
 
@@ -126,7 +126,7 @@ def test_workflow_templates_pass_ruff_check() -> None:
     ruff = shutil.which("ruff")
     if not ruff:
         pytest.skip("ruff not on PATH")
-    workflows_dir = ROOT / "harness" / "core" / "workflows"
+    workflows_dir = ROOT / "harness" / "runtime" / "workflows"
     for tmpl in sorted(workflows_dir.glob("*.py.tmpl")):
         src = tmpl.read_text(encoding="utf-8")
         proc = subprocess.run(

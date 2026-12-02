@@ -15,7 +15,7 @@ from types import ModuleType
 
 import pytest
 
-GTQ_PATH = Path(__file__).resolve().parents[1] / "harness" / ".claude" / "hooks" / "gtq.py"
+GTQ_PATH = Path(__file__).resolve().parents[1] / "harness" / "tools" / "gtq.py"
 
 
 def _load() -> ModuleType:

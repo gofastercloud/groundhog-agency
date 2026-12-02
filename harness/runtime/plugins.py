@@ -15,10 +15,11 @@ from __future__ import annotations
 import sys
 
 if sys.version_info < (3, 9):  # noqa: UP036 (may run on system python3)
-    print("agy_plugins.py requires Python 3.9 or later", file=sys.stderr)
+    print("plugins.py requires Python 3.9 or later", file=sys.stderr)
     sys.exit(1)
 
 import argparse
+import importlib.util
 import json
 import os
 import shutil
@@ -28,9 +29,28 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from types import ModuleType
 
-DEFAULT_CONFIG_DIR = Path("~/.gemini/config")
-DEFAULT_STASH_DIR = Path("~/.gemini/plugins-stash")
+HERE = Path(__file__).resolve().parent
+
+
+def _load_runtime_env() -> ModuleType:
+    mod_name = "env_for_runtime_plugins"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(mod_name, HERE / "env.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+runtime_env = _load_runtime_env()
+
+DEFAULT_CONFIG_DIR: Path = runtime_env.plugin_config_dir()
+DEFAULT_STASH_DIR: Path = runtime_env.plugin_stash_dir()
 
 # Heuristic Turn-1 token weights: skill frontmatter (name + description) + wrapper,
 # MCP server tool catalogue, and unconditionally injected rules/*.md content.
