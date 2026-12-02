@@ -2318,3 +2318,109 @@ def test_templates_and_orchestrator_reflect_cow_workspaces_and_board() -> None:
     assert "agency-ops sync --all" in orchestrator
     assert "createCommitOnBranch" in orchestrator
     assert "vcs-blind" in orchestrator.lower()
+
+
+def test_create_labels_and_ship_pass_explicit_repo_slug(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = make_repo(tmp_path)
+    calls: list[list[str]] = []
+
+    def fake_which(name: str) -> str | None:
+        return f"/usr/local/bin/{name}" if name in {"agent-git", "agent-gh"} else None
+
+    def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[1] == "status":
+            return subprocess.CompletedProcess(cmd, 0, "A  AGENTS.md\n", "")
+        if cmd[1] == "symbolic-ref":
+            return subprocess.CompletedProcess(cmd, 0, "origin/main\n", "")
+        if cmd[1:3] == ["pr", "create"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, "https://github.com/gofastercloud/open-dejenol/pull/3\n", ""
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(installer.shutil, "which", fake_which)
+    monkeypatch.setattr(installer.subprocess, "run", fake_run)
+
+    created = installer.create_labels(repo, repo_slug="gofastercloud/open-dejenol")
+    assert len(created) == 5
+    label_calls = [c for c in calls if c[1:3] == ["label", "create"]]
+    assert label_calls and all("--repo" in c and "gofastercloud/open-dejenol" in c for c in label_calls)
+
+    result = installer.ship_install_pr(
+        repo,
+        "autonomous",
+        paths=["AGENTS.md"],
+        repo_slug="gofastercloud/open-dejenol",
+    )
+    assert "merged harness PR" in result
+    pr_create = next(c for c in calls if c[1:3] == ["pr", "create"])
+    pr_merge = next(c for c in calls if c[1:3] == ["pr", "merge"])
+    assert "--repo" in pr_create and "gofastercloud/open-dejenol" in pr_create
+    assert "--repo" in pr_merge and "gofastercloud/open-dejenol" in pr_merge
+    assert "https://github.com/gofastercloud/open-dejenol/pull/3" in pr_merge
+
+
+def test_ship_install_pr_skips_gitignored_paths_in_real_git_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    real_run = subprocess.run
+
+    def git(*args: str) -> str:
+        proc = real_run(["git", *args], cwd=repo, capture_output=True, text=True, check=True)
+        return proc.stdout.rstrip("\r\n")
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Test User")
+    git("config", "user.email", "test@example.com")
+    git("config", "commit.gpgsign", "false")
+    (repo / ".gitignore").write_text(".claude/\n", encoding="utf-8")
+    git("add", ".gitignore")
+    git("commit", "-m", "initial")
+
+    res = installer.install(repo, owner="@octo-cat")
+    assert any(p.startswith(".claude/") for p in res.paths)
+    assert "AGENTS.md" in res.paths
+
+    def fake_which(name: str) -> str | None:
+        return f"/usr/bin/{name}" if name in {"git", "gh"} else None
+
+    def intercept_run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "/usr/bin/git" and cmd[1] == "push":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[0] == "/usr/bin/gh":
+            return subprocess.CompletedProcess(cmd, 0, "https://github.com/org/repo/pull/2\n", "")
+        return real_run(cmd, **kw)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(installer.shutil, "which", fake_which)
+    monkeypatch.setattr(installer.subprocess, "run", intercept_run)
+
+    summary = installer.ship_install_pr(repo, "human-review", paths=res.paths)
+    assert "opened draft PR" in summary
+    assert "skipping" in capsys.readouterr().err
+    committed = set(git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines())
+    assert "AGENTS.md" in committed
+    assert not any(p.startswith(".claude/") for p in committed)
+
+
+def test_self_check_defaults_to_antigravity_and_codex(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: list[tuple[Path, tuple[str, ...]]] = []
+
+    def fake_check_drift(target: Path, vendors: tuple[str, ...] = installer.ALL_VENDORS) -> list[str]:
+        seen.append((target, vendors))
+        return []
+
+    monkeypatch.setattr(installer, "check_drift", fake_check_drift)
+    rc = installer.main([str(installer.HERE), "--check"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert seen == [(installer.HERE, ("antigravity", "codex"))]
+    assert "ok: no drift (antigravity, codex)" in out

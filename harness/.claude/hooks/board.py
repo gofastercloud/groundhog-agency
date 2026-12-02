@@ -552,6 +552,35 @@ def mark_repo_synced(
         return False
 
 
+def list_active_tickets(
+    repo_slug: str,
+    *,
+    agency_dir: Path | str | None = None,
+    busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
+) -> set[int]:
+    """Return ticket numbers for `repo_slug` currently not in the `merged` column."""
+    slug = repo_slug.strip()
+    if not slug:
+        return set()
+    try:
+        root = _ensure_safe_dir(agency_home(agency_dir), create=False)
+        db_path = root / "board.db"
+        _check_safe_file(db_path)
+        if not db_path.is_file():
+            return set()
+        conn = open_db(agency_dir=root, busy_timeout_ms=busy_timeout_ms)
+        try:
+            rows = conn.execute(
+                'SELECT ticket FROM tickets WHERE repo_slug = ? AND "column" != ?',
+                (slug, "merged"),
+            ).fetchall()
+        finally:
+            conn.close()
+        return {int(row[0]) for row in rows if row and isinstance(row[0], int)}
+    except (sqlite3.Error, OSError, UnsafeBoardPath):
+        return set()
+
+
 def record_event(
     *,
     repo_slug: str,
