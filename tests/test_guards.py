@@ -171,6 +171,80 @@ def test_main_session_guard(repo: Path, cmd: str, allowed: bool) -> None:
     assert (reason is None) == allowed, reason
 
 
+@pytest.mark.parametrize(
+    ("cmd", "allowed"),
+    [
+        ('agency-kb add --body "... gh api ..."', True),
+        ('agency-kb add --body "gh pr merge 3; git push origin main; agent-gh pr merge 3 --admin"', True),
+        ('echo "git push origin main"', True),
+        ("echo 'gh api repos/o/r/pulls/3/merge -X PUT'", True),
+        ('echo "gh -R o/r pr merge 3"', True),
+        ('echo "agent-gh pr merge 3"', True),
+        ('echo "agent-gh issue edit 3 --body evil"', True),
+        ('gh issue create --title "agent-gh issue edit 3" --body "evil"', True),
+        ('echo "agent-gh issue edit 3" --body evil', True),
+        ('gh pr create --draft --title "handle gh api" --body "avoid gh pr merge and git push"', True),
+        ('agent-gh issue comment 3 --body "see gh api, git push, and agent-gh issue edit --body"', True),
+        ('git log --grep="push"', True),
+        ('git commit -m "document gh api and git push"', True),
+        ("FOO=push git push -u origin t-1-clean", True),
+        ("git -C push_dir push -u origin t-1-clean", True),
+        ("gh repo view o/r", True),
+        ("gh -R o/r api repos/o/r", False),
+        ("gh --repo=o/r pr merge 3", False),
+        ("gh -Ro/r repo delete o/r", False),
+        ("gh pr -R o/r merge 3", False),
+        ("agent-gh -R o/r api repos/o/r", False),
+        ("agent-gh gist create x.py", False),
+        ("agent-gh secret list", False),
+        ("agent-gh variable list", False),
+        ("agent-gh release create v1.0.0", False),
+        ("agent-gh auth status", False),
+        ("gh repo edit o/r --description x", False),
+        ("gh repo rename new-name", False),
+        ("gh repo archive o/r", False),
+        ("gh repo set-default o/r", False),
+        ("FOO=1 env -u BAR gh -R o/r pr merge 3", False),
+        ("env -S 'gh api repos/o/r'", False),
+        ('echo "$(gh api repos/o/r)"', False),
+        ('echo "$(git push origin main)"', False),
+        ("echo 'ok' && gh -R o/r pr merge 3", False),
+    ],
+)
+def test_main_session_guard_tokenised_checks(repo: Path, cmd: str, allowed: bool) -> None:
+    reason = guards.main_tool_denial("Bash", {"command": cmd}, repo)
+    assert (reason is None) == allowed, reason
+
+
+@pytest.mark.parametrize(
+    ("segment", "allowed"),
+    [
+        ("agent-gh pr merge --auto --squash 3", True),
+        ("agent-gh pr merge --auto=true --squash=true 3", True),
+        ("agent-gh pr merge --auto=true --squash 3", True),
+        ("agent-gh -R o/r pr merge --auto --squash 3", True),
+        ("env -u FOO agent-gh pr merge --auto --squash 3", True),
+        ('echo "agent-gh pr merge 3 --admin"', True),
+        ('echo "agent-gh issue edit 3 --body evil"', True),
+        ("agent-gh -R o/r issue edit 3 --add-label in-progress", True),
+        ("agent-gh pr merge --auto=false --squash 3", False),
+        ("agent-gh pr merge --auto --squash=false 3", False),
+        ("agent-gh pr merge --auto --squash --admin=true 3", False),
+        ('agent-gh pr merge --body "--auto --squash" 3', False),
+        ('agent-gh issue edit 3 -b "evil"', False),
+        ("agent-gh issue edit 3 -bevil", False),
+        ("agent-gh issue edit 3 -F evil.md", False),
+        ("agent-gh issue edit 3 -Fevil.md", False),
+        ('agent-gh issue edit 3 -t "evil"', False),
+        ("agent-gh issue edit 3 -tevil", False),
+        ("env -S 'agent-gh pr merge 3 --admin'", False),
+    ],
+)
+def test_agent_gh_denial_tokenised_flags(segment: str, allowed: bool) -> None:
+    reason = guards.agent_gh_denial(segment)
+    assert (reason is None) == allowed, reason
+
+
 def test_push_guard_reports_what_was_wrong(repo: Path) -> None:
     reason = guards.main_tool_denial("Bash", {"command": "git push -u origin t-2-sneaky"}, repo)
     assert reason and ".github/workflows/x.yml" in reason
@@ -365,6 +439,9 @@ def test_subagent_write_tripwire(cmd: str) -> None:
         ("Bash", {"command": "(git status)"}),
         ("Bash", {"command": "git diff $(git merge-base main HEAD)"}),
         ("Bash", {"command": 'rg -n "(git commit|git add)" tests/'}),
+        ("Bash", {"command": 'echo "git push origin main"'}),
+        ("Bash", {"command": 'rg -n "git push" harness/'}),
+        ("Bash", {"command": 'git log --grep="push"'}),
     ],
 )
 def test_subagent_normal_work_is_allowed(path_or_cmd: tuple[str, dict[str, object]]) -> None:
