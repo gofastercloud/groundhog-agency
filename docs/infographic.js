@@ -34,14 +34,14 @@ const STAGES = [
     step: '02',
     shortTitle: 'Streaming DAG Pool',
     title: '02 · Streaming DAG Pool',
-    metaTag: '4–6 Workers',
+    metaTag: '4-6 Workers',
     cliSummary: 'next_batch.py · agency-ops · repomap',
     summary:
-      'next_batch.py schedules a streaming DAG worker pool (concurrency 4–6, up to 6 concurrent tickets) over file-disjoint ready issues, dynamically unblocking downstream tickets as blockers merge while repomap.py packs token-lean context.',
+      'next_batch.py schedules a streaming DAG worker pool (concurrency 4 to 6, up to 6 concurrent tickets) over file-disjoint ready issues, dynamically unblocking downstream tickets as blockers merge while repomap.py packs compact context.',
     tools: 'next_batch.py · agency-ops sync|pick|claim · repomap.py pack · trim.py',
     modelTier: '0 LLM tokens (asyncio streaming DAG scheduler + AST repomap)',
     securityRail:
-      'Trusted CODEOWNERS --author filter blocks untrusted-issue prompt injection; enforces disjoint Expected files across active workers.',
+      'Trusted CODEOWNERS --author filter blocks untrusted-issue prompt injection and enforces disjoint Expected files across active workers.',
     layers: {
       tools: {
         note: 'harness/tools/ops.py, repomap.py, and trim.py synchronise backlog state, filter by trusted CODEOWNERS, and pack compact AST outlines.',
@@ -49,9 +49,9 @@ const STAGES = [
           '$ agency-ops sync --repo owner/repo\n$ agency-ops pick --owner <codeowner> --max 6\n$ python3 .agents/repomap.py pack docs/',
       },
       runtime: {
-        note: 'harness/runtime/workflows/next_batch.py runs an asyncio worker pool (concurrency 4–6) with dynamic unblocking — no lockstep batch barriers.',
+        note: 'harness/runtime/workflows/next_batch.py runs an asyncio worker pool (concurrency 4 to 6) with dynamic unblocking and no lockstep batch barriers.',
         snippet:
-          'run_workflow("next_batch.py", args={"run_all": True, "concurrency": 6})\n-> 4–6 disjoint tickets in flight; blockers unblock dynamically',
+          'run_workflow("next_batch.py", args={"run_all": True, "concurrency": 6})\n-> 4-6 disjoint tickets in flight; blockers unblock dynamically',
       },
     },
   },
@@ -90,7 +90,7 @@ const STAGES = [
     metaTag: '0 Tokens',
     cliSummary: 'precheck.py --ws · guards · hooks',
     summary:
-      'precheck.py --ws runs offline verification, validates Expected files scope, and AST-blocks skipped or deleted tests before spending a single reviewer token — backed by fail-closed guards.py and hooks.py.',
+      'precheck.py --ws runs offline verification, validates Expected files scope, and AST-blocks skipped or deleted tests before spending a reviewer token, backed by fail-closed guards.py and hooks.py.',
     tools: 'precheck.py --ws · guards.py · hooks.py · agency-gtq',
     modelTier: '0 LLM tokens (deterministic AST, diff-scope & verify gate)',
     securityRail:
@@ -113,15 +113,15 @@ const STAGES = [
     step: '05',
     shortTitle: 'Fresh-Context Reviewer',
     title: '05 · Fresh-Context Reviewer',
-    metaTag: '1–2 Turns',
+    metaTag: '1-2 Turns',
     cliSummary: 'agency-gtq · receipt + filtered diff',
     retrySummary: 'FAIL → Retry #2 Escalation (max 2)',
     summary:
-      'Independent 1–2 turn read-only spec and security audit on the precheck.py receipt and filtered diff inside .ws/t-<N>. On FAIL, routes along the amber Retry #2 Escalation arc (pro, max 2 attempts else needs-human).',
+      'Independent 1 to 2 turn read-only spec and security audit on the precheck.py receipt and filtered diff inside .ws/t-<N>. On FAIL, routes along the amber Retry #2 Escalation arc (pro, max 2 attempts else needs-human).',
     tools: 'agency-gtq verdict · precheck.py receipt · filtered diff',
-    modelTier: 'Fresh read-only context (1–2 turns) · Retry #2 escalates to pro',
+    modelTier: 'Fresh read-only context (1 to 2 turns) · Retry #2 escalates to pro',
     securityRail:
-      'Zero self-approval; VCS-blind read-only review; hard cap of 2 attempts before escalating safely to needs-human.',
+      'No self-approval; VCS-blind read-only review; hard cap of 2 attempts before escalating to needs-human.',
     layers: {
       tools: {
         note: 'harness/tools/gtq.py records structured PASS/FAIL verdicts and retry metrics into .agency/verdicts.csv and ~/.agency/board.db.',
@@ -480,7 +480,7 @@ export function mountInfographic(root, { prefersReducedMotion = false } = {}) {
 
       <div class="ag-footer">
         <p class="ag-footer-note">
-          Single-runtime Antigravity · runtime-neutral <code>harness/tools/</code> + thin <code>harness/runtime/</code> · streaming DAG pool (4–6) · <code>agency-board</code>
+          Single-runtime Antigravity · runtime-neutral <code>harness/tools/</code> and thin <code>harness/runtime/</code> · streaming DAG pool (4 to 6) · <code>agency-board</code>
         </p>
         <div class="ag-footer-actions">
           <a href="#demos" class="btn btn-secondary" data-action="watch-agency">Watch Demos ↑</a>
