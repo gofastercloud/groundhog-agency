@@ -426,7 +426,13 @@ def check_agent_app_access(target: Path, slug: str, cfg: dict[str, object]) -> t
     return False, f"agent-gh cannot access {slug} yet — add it at {url}"
 
 
-def create_labels(target: Path, *, dry: bool = False, human_review: bool = False) -> list[str]:
+def create_labels(
+    target: Path,
+    *,
+    dry: bool = False,
+    human_review: bool = False,
+    repo_slug: str | None = None,
+) -> list[str]:
     """Create the standard agency labels on GitHub via agent-gh (or gh fallback)."""
     labels = [*AGENCY_LABELS, HUMAN_REVIEW_LABEL] if human_review else list(AGENCY_LABELS)
     if dry:
@@ -437,6 +443,8 @@ def create_labels(target: Path, *, dry: bool = False, human_review: bool = False
     created: list[str] = []
     for name, color, desc in labels:
         cmd = [gh_bin, "label", "create", name, "--color", color, "--description", desc, "--force"]
+        if repo_slug:
+            cmd += ["--repo", repo_slug]
         proc = subprocess.run(cmd, cwd=target, capture_output=True, text=True, timeout=30, check=False)
         if proc.returncode != 0:
             err = (proc.stderr.strip() or proc.stdout.strip() or "failed").splitlines()[-1]
@@ -732,6 +740,47 @@ def _pr_body(stage_paths: Sequence[str], vendors: tuple[str, ...] | None = None)
     return f"Installs the groundhog-agency harness{vendor_note} ({', '.join(items)})."
 
 
+def _filter_gitignored_paths(
+    target: Path,
+    paths: Sequence[str],
+    git_bin: str,
+    env: dict[str, str],
+) -> tuple[list[str], list[str]]:
+    """Split ``paths`` into ``(stageable, skipped_ignored)`` by dropping untracked gitignored files."""
+    if not paths:
+        return [], []
+    proc = subprocess.run(
+        [git_bin, "check-ignore", "--", *paths],
+        cwd=target,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return list(paths), []
+    ignored = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+    tracked_proc = subprocess.run(
+        [git_bin, "ls-files", "--", *sorted(ignored)],
+        cwd=target,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    tracked = (
+        {line.strip() for line in tracked_proc.stdout.splitlines() if line.strip()}
+        if tracked_proc.returncode == 0
+        else set()
+    )
+    skip = ignored - tracked
+    if not skip:
+        return list(paths), []
+    return [p for p in paths if p not in skip], [p for p in paths if p in skip]
+
+
 def ship_install_pr(
     target: Path,
     policy: str,
@@ -739,6 +788,7 @@ def ship_install_pr(
     dry: bool = False,
     paths: Sequence[str] | None = None,
     vendors: tuple[str, ...] | None = None,
+    repo_slug: str | None = None,
 ) -> str:
     """Commit, push, open PR (and squash-merge on autonomous repos) via agent-git/agent-gh or git/gh."""
     branch = "agent/setup/groundhog-agency"
@@ -770,6 +820,16 @@ def ship_install_pr(
             raise RuntimeError(f"{prefix}\n{detail}" if "\n" in detail else f"{prefix}{detail}")
         return proc.stdout.strip()
 
+    stage_paths, skipped_ignored = _filter_gitignored_paths(target, stage_paths, git_bin, env)
+    if skipped_ignored:
+        print(
+            f"NOTE: skipping {len(skipped_ignored)} gitignored path(s) during --ship: "
+            f"{', '.join(skipped_ignored[:5])}{'…' if len(skipped_ignored) > 5 else ''}",
+            file=sys.stderr,
+        )
+    if not stage_paths:
+        return "nothing new to commit"
+
     _step([git_bin, "switch", "-C", branch])
     _step([git_bin, "add", "--", *stage_paths])
     status = _step([git_bin, "status", "--porcelain", "--", *stage_paths])
@@ -788,6 +848,8 @@ def ship_install_pr(
         "--body",
         _pr_body(stage_paths, vendors),
     ]
+    if repo_slug:
+        pr_cmd += ["--repo", repo_slug]
     if effective_policy == "human-review":
         pr_cmd += ["--draft"]
         if policy == "human-review":
@@ -795,7 +857,12 @@ def ship_install_pr(
     pr_url = _step(pr_cmd)
     if effective_policy == "human-review":
         return f"opened draft PR for human review: {pr_url}"
-    _step([gh_bin, "pr", "merge", "--squash", "--delete-branch"])
+    merge_cmd = [gh_bin, "pr", "merge", "--squash", "--delete-branch"]
+    if repo_slug:
+        merge_cmd += ["--repo", repo_slug]
+        if pr_url:
+            merge_cmd.append(pr_url)
+    _step(merge_cmd)
     default_branch = detect_default_branch(target, git_bin)
     _step([git_bin, "switch", default_branch])
     _step([git_bin, "pull", "--ff-only", "--prune"])
@@ -1513,8 +1580,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--owner", help="GitHub @user or @org/team (auto-detected from origin if omitted)")
     p.add_argument(
         "--vendors",
-        default="all",
-        help="all, or comma-separated subset of claude,antigravity,codex (default: all)",
+        default=None,
+        help=(
+            "all, or comma-separated subset of claude,antigravity,codex "
+            "(default: all; antigravity,codex when targeting groundhog-agency itself)"
+        ),
     )
     p.add_argument("--offline", action="store_true", help="skip all GitHub label, ruleset, and App checks")
     p.add_argument("--no-labels", action="store_true", help="skip creating GitHub labels")
@@ -1567,8 +1637,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
     if a.target is None:
         p.error("target repository path is required (unless using --link-skills alone)")
-    vendors = parse_vendors(a.vendors)
     target = a.target.resolve()
+    if a.vendors is None:
+        vendors = ("antigravity", "codex") if target == HERE else parse_vendors("all")
+    else:
+        vendors = parse_vendors(a.vendors)
     if a.check:
         try:
             drifts = check_drift(target, vendors)
@@ -1679,7 +1752,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{'ok' if ok else 'NOTE'}: {msg}")
         if not a.no_labels:
             try:
-                labels = create_labels(target, dry=a.dry_run, human_review=(policy == "human-review"))
+                labels = create_labels(
+                    target,
+                    dry=a.dry_run,
+                    human_review=(policy == "human-review"),
+                    repo_slug=slug,
+                )
             except RuntimeError as exc:
                 print(f"NOTE: label setup skipped ({exc})", file=sys.stderr)
             else:
@@ -1708,7 +1786,16 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
         try:
-            print(ship_install_pr(target, policy, dry=a.dry_run, paths=res.paths, vendors=vendors))
+            print(
+                ship_install_pr(
+                    target,
+                    policy,
+                    dry=a.dry_run,
+                    paths=res.paths,
+                    vendors=vendors,
+                    repo_slug=slug,
+                )
+            )
         except RuntimeError as exc:
             print(f"ship failed: {exc}", file=sys.stderr)
             return 1

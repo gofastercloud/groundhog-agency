@@ -948,3 +948,66 @@ def test_ops_sync_and_board_backfill_unknown_repo_policy(
     repos = {r["slug"]: r["policy"] for r in board.load_repos(agency_dir=agency)}
     assert repos["alice/alpha-repo"] == "human-review"
     assert repos["alice/beta-repo"] == "autonomous"
+
+
+def test_sync_reconciles_merged_prs_to_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ops = _load_ops()
+    agency = tmp_path / "agency"
+    repo = tmp_path / "demo-repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    (repo / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = git@github.com:alice/demo-repo.git\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENCY_HOME", str(agency))
+
+    board = ops._load_board()
+    assert board is not None
+    board.record_event(
+        repo_slug="alice/demo-repo",
+        ticket=42,
+        event="shipped",
+        title="Shipped feature",
+        pr_url="https://github.com/alice/demo-repo/pull/45",
+        agency_dir=agency,
+    )
+    assert board.list_active_tickets("alice/demo-repo", agency_dir=agency) == {42}
+
+    monkeypatch.setattr(
+        ops.shutil,
+        "which",
+        lambda name: f"/usr/local/bin/{name}" if name in {"agent-git", "agent-gh"} else None,
+    )
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        bin_name = Path(cmd[0]).name
+        if bin_name == "agent-git" and cmd[1] == "pull":
+            return _proc("Already up to date.\n")
+        if bin_name == "agent-gh" and cmd[1:3] == ["pr", "list"] and "merged" in cmd:
+            return _proc(
+                json.dumps(
+                    [
+                        {
+                            "number": 45,
+                            "title": "Shipped feature (#42)",
+                            "headRefName": "agent/implementer/t-42-feature",
+                            "body": "Closes #42",
+                            "url": "https://github.com/alice/demo-repo/pull/45",
+                            "mergedAt": "2026-12-02T01:00:00Z",
+                        }
+                    ]
+                )
+            )
+        if bin_name == "agent-gh" and cmd[1:3] in (["pr", "list"], ["issue", "list"]):
+            return _proc("[]")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(ops.subprocess, "run", fake_run)
+    rc = ops.main(["sync", "--project", str(repo)])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload["merged_tickets"] == [42]
+    assert board.list_active_tickets("alice/demo-repo", agency_dir=agency) == set()
