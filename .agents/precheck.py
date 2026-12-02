@@ -135,7 +135,8 @@ _AGENT_BOX_INFRA_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(
             r"(?:^|\b(?:sh|bash|zsh|make):\s*(?:\d+:\s*)?)\S+:\s*command not found\b"
             r"|^/bin/(?:sh|bash|dash):\s*\d+:\s*\S+:\s*not found\s*$"
-            r"|^make:\s*\S+:\s*No such file or directory\s*$",
+            r"|^make:\s*\S+:\s*No such file or directory\s*$"
+            r"|\bexec:\s*(?:\"[^\"]+\"|\S+):\s*(?:executable file )?not found\b",
             re.IGNORECASE | re.MULTILINE,
         ),
         "toolchain unavailable in container",
@@ -500,7 +501,34 @@ def _is_agent_box_infra_failure(returncode: int, output: str) -> str | None:
     for pattern, reason in _AGENT_BOX_INFRA_PATTERNS:
         if pattern.search(output):
             return reason
+    if returncode == 127 and "not found" in output.lower():
+        return "toolchain unavailable in container"
     return None
+
+
+def _detect_default_verify(worktree: Path, verify: str) -> str:
+    """Auto-detect ``package.json`` verify script when default ``make verify`` has no Makefile."""
+    if verify.strip() != "make verify":
+        return verify
+    if any((worktree / name).is_file() for name in ("Makefile", "makefile", "GNUmakefile")):
+        return verify
+    pkg_json = worktree / "package.json"
+    if not pkg_json.is_file() or pkg_json.is_symlink():
+        return verify
+    try:
+        parsed = json.loads(pkg_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return verify
+    scripts = parsed.get("scripts") if isinstance(parsed, dict) else None
+    if not isinstance(scripts, dict):
+        return verify
+    if isinstance(scripts.get("ci"), str) and scripts["ci"].strip():
+        return "npm run ci"
+    if isinstance(scripts.get("verify"), str) and scripts["verify"].strip():
+        return "npm run verify"
+    if isinstance(scripts.get("test"), str) and scripts["test"].strip():
+        return "npm test"
+    return verify
 
 
 def _build_verify_cmd(verify: str) -> list[str]:
@@ -523,11 +551,14 @@ def _trim_tail(text: str, max_chars: int = 1200, max_lines: int = 25) -> str:
 
 
 def _run_verify(worktree: Path, verify: str, *, timeout: int = 300) -> tuple[bool, str, str, list[str]]:
-    cmd = _build_verify_cmd(verify)
+    resolved_verify = _detect_default_verify(worktree, verify)
+    cmd = _build_verify_cmd(resolved_verify)
     if not cmd:
         return True, "skipped", "", ["verify command empty; skipped"]
 
     notes: list[str] = []
+    if resolved_verify != verify:
+        notes.append(f"auto-detected verify command: {resolved_verify}")
     agent_box = shutil.which("agent-box")
     if agent_box:
         box_cmd = [agent_box, "--dir", str(worktree), "--", *cmd]
