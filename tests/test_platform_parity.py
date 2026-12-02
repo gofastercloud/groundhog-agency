@@ -170,3 +170,26 @@ def test_implementer_and_reviewer_roles_are_vcs_blind_and_use_cow_workspace() ->
     assert ".ws/t-" in next_skill
     assert "ws create" in next_skill
     assert "--ws" in next_skill
+
+
+def test_implementer_and_reviewer_roles_include_read_chunking_and_skip_rules() -> None:
+    for path in (
+        CORE_ROLES / "implementer.md",
+        CLAUDE_AGENTS / "implementer.md",
+        CORE_ROLES / "reviewer.md",
+        CLAUDE_AGENTS / "reviewer.md",
+    ):
+        text = path.read_text(encoding="utf-8")
+        rel = path.relative_to(ROOT)
+        assert "StartLine" in text and "EndLine" in text, (
+            f"{rel} missing StartLine/EndLine read-chunking rule"
+        )
+        assert "250" in text, f"{rel} missing <=250 line threshold"
+        assert "read_limit_block" in text, f"{rel} missing read_limit_block reference"
+
+    for path in (CORE_ROLES / "implementer.md", CLAUDE_AGENTS / "implementer.md"):
+        text = path.read_text(encoding="utf-8")
+        rel = path.relative_to(ROOT)
+        assert "@pytest.mark.skipif" in text, f"{rel} missing @pytest.mark.skipif prohibition"
+        assert "xfail" in text, f"{rel} missing xfail prohibition"
+        assert "runtime capability guard" in text.lower(), f"{rel} missing runtime capability guard guidance"

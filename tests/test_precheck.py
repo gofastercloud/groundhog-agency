@@ -153,6 +153,13 @@ def test_expected_files_drift_failure(repo: Path, monkeypatch: pytest.MonkeyPatc
             "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
         ),
         (
+            "pytest.mark.skipif",
+            "import shutil\nimport pytest\nfrom app import add\n\n"
+            "@pytest.mark.skipif(shutil.which('missing') is None, reason='missing')\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+            "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
+        ),
+        (
             "xfail",
             "import pytest\nfrom app import add\n\n@pytest.mark.xfail\n"
             "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
@@ -185,6 +192,11 @@ def test_skipped_or_deleted_test_failure(
     res = precheck.run_precheck(13, branch, project=repo, verify="true")
     assert res["passed"] is False
     assert res["blockers"], f"expected blocker for {kind}"
+    if kind != "deleted test_zero":
+        joined = " ".join(res["blockers"])
+        assert "runtime capability guard" in joined
+        assert "shutil.which" in joined
+        assert "@pytest.mark.skipif" in joined
 
 
 def test_editing_test_or_string_literal_is_not_false_positive(
@@ -587,8 +599,18 @@ def test_ws_ast_test_regression_detection(repo: Path, monkeypatch: pytest.Monkey
     )
     res = precheck.run_precheck(125, ws=ws_dir, project=repo, verify="true")
     assert res["passed"] is False
-    assert any("skip" in b for b in res["blockers"])
+    assert any("skip" in b and "shutil.which" in b for b in res["blockers"])
     assert any("test_zero" in b for b in res["blockers"])
+
+
+def test_fallback_diff_skip_blocker_includes_actionable_hint() -> None:
+    precheck = _load()
+    diff_text = "+@pytest.mark.skipif(True, reason='no tool')\n+def test_bad():\n"
+    problems = precheck._fallback_diff_test_scan(diff_text, "tests/test_app.py")
+    assert problems
+    assert "runtime capability guard" in problems[0]
+    assert "shutil.which" in problems[0]
+    assert "@pytest.mark.skipif" in problems[0]
 
 
 def test_cli_branch_and_ws_are_mutually_exclusive(repo: Path) -> None:
