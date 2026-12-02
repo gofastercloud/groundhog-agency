@@ -376,6 +376,7 @@ def test_harness_skills_use_only_agency_prefixed_directories() -> None:
         "agency-frontend-design",
         "agency-full-auto",
         "agency-handoff",
+        "agency-humanizer",
         "agency-next",
         "agency-next-all",
         "agency-research",

@@ -40,7 +40,7 @@ agency-install /path/to/your/repo --required-check verify --ship
 
 Pass `--required-check <CI check>` (repeatable — matching e.g. `.github/workflows/verify.yml`'s `verify` job) on `autonomous` broker repositories so `install.py` turns on `allow_auto_merge`, letting `/agency-next` and `/agency-next-all` queue `agent-gh pr merge --squash --auto --delete-branch` without prompting.
 
-## Skills (9 included)
+## Skills (10 included)
 
 | Skill | Purpose |
 |---|---|
@@ -50,6 +50,7 @@ Pass `--required-check <CI check>` (repeatable — matching e.g. `.github/workfl
 | `/agency-full-auto <idea>` | Opt-in, user-invoked one-shot pipeline (`disable-model-invocation: true`): KB + `scout` → spec + tickets → `/agency-next-all` → `/agency-retro` |
 | `/agency-architect [path]` | Surveys git-churn hotspots for shallow modules and deepening refactor candidates via `.agents/workflows/architect_audit.py` (read-only; user-invoked only: `disable-model-invocation: true`) |
 | `agency-frontend-design` | Anti-slop UI, typography, layout, and desktop + mobile screenshot verification rules (**auto-applied** on UI, styling, and rendered-media tickets) |
+| `/agency-humanizer` | Rewrites AI-sounding prose to remove common AI writing tells while preserving meaning (vendored from [blader/humanizer](https://github.com/blader/humanizer), MIT) |
 | `/agency-research <question>` | Budgeted parallel primary-source research using `researcher` and `scout`, with straggler cancellation (`.agents/workflows/research_batch.py`) |
 | `/agency-retro [scope]` | Distils PRs and `.agency/verdicts.csv` into `~/.agency-kb/` notes via `agency-kb add` and checks `agency-gtq metrics` |
 | `/agency-handoff` | Rewrites `STATUS.md` (≤40 lines) and triggers invisible automatic context handoff via `agency-ops handoff` (`ConversationService/CreateConversation`) |
@@ -62,7 +63,7 @@ When invoking Groundhog or agency tools inside an agent session, run bare, stand
 
 | Component | Source → Installed Path | Purpose |
 |---|---|---|
-| **Core prompts, roles & skills** | `harness/core/{orchestrator.md,roles,skills}` → `.agents/{orchestrator.md,roles,skills}`, `harness/templates/` → `AGENTS.md`, `STATUS.md`, `.github/` | Shared 9 `agency-*` skills, 4 roles (`implementer` & `reviewer` VCS-blind inside `.ws/t-<N>`, `scout`, `researcher`), and compact `AGENTS.md` workflow block |
+| **Core prompts, roles & skills** | `harness/core/{orchestrator.md,roles,skills}` → `.agents/{orchestrator.md,roles,skills}`, `harness/templates/` → `AGENTS.md`, `STATUS.md`, `.github/` | Shared 10 `agency-*` skills, 4 roles (`implementer` & `reviewer` VCS-blind inside `.ws/t-<N>`, `scout`, `researcher`), and compact `AGENTS.md` workflow block |
 | **Runtime-neutral tools (`harness/tools/`)** | `harness/tools/{guards,kb,gtq,board,board_ui,ops,workspace,precheck,repomap,trim}.py` → `.agents/*.py` | Shared `guards.py` safety rules, slim `gtq.py` (`verdict`/`metrics`), `kb.py`, `board.py`, `board_ui.py`, `ops.py`, `workspace.py`, `precheck.py`, `repomap.py`, and `trim.py` |
 | **Host runtime adapter (`harness/runtime/`)** | `harness/runtime/{env.py,hooks.py,hooks.json,plugins.py,workflows/*.tmpl}` → `.agents/{env.py,hooks.py,hooks.json,plugins.py,workflows/*.py}` | Host env/path isolation (`env.py`), fail-closed `hooks.py` (`PreToolUse`, `PostToolUse`, `PreInvocation` turn/context guards), Turn-1 plugin scoping (`plugins.py`), and streaming DAG `run_workflow` scripts (`next_batch.py`, `research_batch.py`, `architect_audit.py`) |
 | **CoW workspaces & orchestration** | `workspace.py`, `ops.py`, `precheck.py`, `repomap.py`, `trim.py` (`agency-ops`) | Git-free `.ws/t-<N>` CoW workspaces (APFS `cp -c -R` / Linux `--reflink=auto` / stdlib fallback), `sync` (`--all`), `pick`, `claim`, `ship --ws` (GraphQL `createCommitOnBranch` + HTTPS fallback), `ws`, `board`, `watch`, `digest`, `handoff`, zero-token `precheck.py --ws`, AST `repomap.py`, and output `trim.py` |
