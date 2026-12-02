@@ -614,13 +614,16 @@ def test_roles_and_skills_enforce_bare_allowlist_clis() -> None:
     assert "agency-gtq metrics" in retro_skill and "agency-kb add" in retro_skill
 
     handoff_skill = (HARNESS / "core" / "skills" / "agency-handoff" / "SKILL.md").read_text(encoding="utf-8")
-    assert "agency-gtq report" in handoff_skill
+    assert "agency-gtq metrics" in handoff_skill
+    assert "agency-gtq report" not in handoff_skill
 
     full_auto = (HARNESS / "core" / "skills" / "agency-full-auto" / "SKILL.md").read_text(encoding="utf-8")
     assert "agency-gtq verdict" in full_auto and "agency-gtq metrics" in full_auto
     assert "agency-kb search" in full_auto
 
     orchestrator = (HARNESS / "core" / "orchestrator.md").read_text(encoding="utf-8")
+    assert "agency-gtq metrics" in orchestrator
+    assert "agency-gtq report" not in orchestrator
     assert "agency-gtq" in orchestrator and "agency-kb" in orchestrator and "agency-install" in orchestrator
 
     agents_block = (HARNESS / "templates" / "agents-block.md").read_text(encoding="utf-8")
@@ -658,8 +661,8 @@ def test_shared_skills_do_not_hardcode_claude_hooks() -> None:
             "python3 .agents/kb.py",
         ),
         "agency-handoff": (
-            "agency-gtq report",
-            "python3 .agents/gtq.py report",
+            "agency-gtq metrics",
+            "python3 .agents/gtq.py metrics",
             "agency-ops handoff",
             "python3 -I .agents/ops.py handoff",
         ),
@@ -668,6 +671,9 @@ def test_shared_skills_do_not_hardcode_claude_hooks() -> None:
         text = (HARNESS / "core" / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
         for marker in markers:
             assert marker in text, f"{name}/SKILL.md missing {marker!r}"
+    handoff_text = (HARNESS / "core" / "skills" / "agency-handoff" / "SKILL.md").read_text(encoding="utf-8")
+    assert "gtq.py report" not in handoff_text
+    assert "--by agent_type" not in handoff_text
 
 
 def test_frontend_design_skill_is_auto_applied_on_ui_work() -> None:
