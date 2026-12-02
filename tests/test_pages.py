@@ -216,9 +216,7 @@ def test_pages_content_covers_spec_117_and_124_capabilities() -> None:
         "agency-ops ws",
         "createcommitonbranch",
         "--migrate-workspaces",
-        "claude code",
         "antigravity",
-        "codex",
         "agency-ops board",
         "board.db",
         "agent-box",
@@ -226,6 +224,59 @@ def test_pages_content_covers_spec_117_and_124_capabilities() -> None:
     ]
     missing = [phrase for phrase in required_phrases if phrase not in lower]
     assert not missing, f"docs/index.html is missing required capability coverage: {missing}"
+
+
+def test_pages_content_covers_single_runtime_and_streaming_dag() -> None:
+    index_text, _ = _parse_index()
+    infographic_text = (DOCS_DIR / "infographic.js").read_text(encoding="utf-8")
+    combined_lower = (index_text + "\n" + infographic_text).lower()
+
+    required_phrases = [
+        ".ws/t-",
+        "agency-ops ws",
+        "createcommitonbranch",
+        "--migrate-workspaces",
+        "antigravity",
+        "harness/tools/",
+        "harness/runtime/",
+        "agency-board",
+        "agency-ops board",
+        "board.db",
+        "agent-box",
+        "github pages",
+        "streaming dag",
+        "concurrency",
+        "dynamic unblocking",
+        "serialised",
+    ]
+    missing = [phrase for phrase in required_phrases if phrase not in combined_lower]
+    assert not missing, f"docs/ is missing required single-runtime / streaming DAG coverage: {missing}"
+
+
+def test_pages_removes_legacy_multi_vendor_and_dash_references() -> None:
+    forbidden = [
+        "claude code",
+        "codex",
+        "--vendors",
+        "agency-dash",
+        "dash.py",
+        ".claude/",
+        "3-vendor",
+    ]
+    doc_files = [
+        DOCS_DIR / "index.html",
+        DOCS_DIR / "app.js",
+        DOCS_DIR / "infographic.js",
+        DOCS_DIR / "styles.css",
+        DOCS_DIR / "infographic.css",
+    ]
+    hits: list[str] = []
+    for path in doc_files:
+        lower = path.read_text(encoding="utf-8").lower()
+        for term in forbidden:
+            if term in lower:
+                hits.append(f"{path.name}: {term!r}")
+    assert not hits, f"docs/ still contains removed multi-vendor or dash references: {hits}"
 
 
 def test_pages_contains_nojekyll_for_clean_github_pages_serving() -> None:

@@ -1,6 +1,6 @@
 // Groundhog Agency Interactive Animated SVG Infographic — hydrates #agency-infographic-root.
-// Displays the 6-stage autonomous delivery pipeline, Happy Path vs Retry #2 Escalation flow,
-// animated SVG data-packet pulses, Guided Tour, and live 3-Vendor Runtime Switcher.
+// Displays the 6-stage streaming DAG delivery pipeline, Happy Path vs Retry #2 Escalation flow,
+// animated SVG data-packet pulses, Guided Tour, and harness/tools/ vs harness/runtime/ Layer Switcher.
 
 const STAGES = [
   {
@@ -11,89 +11,74 @@ const STAGES = [
     metaTag: 'BM25 Memory',
     cliSummary: '/research · /architect · /spec',
     summary:
-      '/research, /architect, and /spec query ~/.agency-kb BM25 memory, clarify architecture trade-offs, and author a spec issue plus S/M ready-for-agent tickets.',
+      '/research, /architect, and /spec query ~/.agency-kb BM25 memory, clarify architecture trade-offs, and author a spec issue plus S/M ready-for-agent vertical-slice tickets.',
     tools: '/research · /architect · /spec · agency-kb search',
-    modelTier: 'Interactive orchestrator + parallel read-only research scouts',
+    modelTier: 'Interactive Antigravity orchestrator + parallel read-only scouts',
     securityRail:
-      'Read-only research pass; every ready-for-agent ticket declares expected files and an executable verify contract.',
-    vendors: {
-      claude: {
-        note: 'Runs canonical ~/.claude/skills/{research,architect,spec}, queries ~/.agency-kb via Bash, and files scoped issues through bare agent-gh.',
+      'Read-only research pass; every ready-for-agent ticket declares Expected files, dependencies, and an executable verify contract.',
+    layers: {
+      tools: {
+        note: 'harness/tools/kb.py runs offline Okapi BM25 search over ~/.agency-kb/ notes with zero external dependencies.',
         snippet:
-          '$ agency-kb search "pqc ssh"\n$ /spec "interactive agency infographic"\n-> spec #53 + ready-for-agent S/M tickets filed',
+          '$ agency-kb search "streaming dag"\n$ agency-ops sync --repo owner/repo\n-> spec #152 + ready-for-agent S/M tickets filed',
       },
-      antigravity: {
-        note: 'Loads ~/.gemini/config/skills/agency-research, fans out parallel research subagents, and creates spec + tickets via agent-gh.',
+      runtime: {
+        note: 'harness/runtime/workflows/research_batch.py and architect_audit.py fan out parallel read-only subagents in Antigravity.',
         snippet:
-          'invoke_subagent(type="research", model="flash")\n$ agency-kb search "github pages"\n$ agent-gh issue create --label ready-for-agent',
-      },
-      codex: {
-        note: 'Uses ~/.agents/skills/ with read-only repo inspection, retrieves BM25 notes from ~/.agency-kb, and files tickets via agent-gh.',
-        snippet:
-          '$ agency-kb search "worktree isolation"\n$ agent-gh issue create --body-file spec.md\n-> S/M tickets labelled ready-for-agent',
+          'invoke_subagent(type="research", model="flash")\n# harness/core/skills/spec/SKILL.md\n$ agent-gh issue create --label ready-for-agent',
       },
     },
   },
   {
     id: 'sync-pick-pack',
     step: '02',
-    shortTitle: 'Sync, Pick & Pack',
-    title: '02 · Sync, Pick & Pack',
-    metaTag: '≤ 3 Disjoint',
-    cliSummary: 'agency-ops · repomap.py · trim.py',
+    shortTitle: 'Streaming DAG Pool',
+    title: '02 · Streaming DAG Pool',
+    metaTag: '4–6 Workers',
+    cliSummary: 'next_batch.py · agency-ops · repomap',
     summary:
-      'agency-ops (sync, pick, claim) filters issues by trusted CODEOWNERS --author, selects up to 3 file-disjoint tickets, and packs token-lean context via repomap.py pack and trim.py.',
-    tools: 'agency-ops sync|pick|claim · repomap.py pack · trim.py',
-    modelTier: '0 LLM tokens (deterministic Python ops + AST repomap)',
+      'next_batch.py schedules a streaming DAG worker pool (concurrency 4–6, up to 6 concurrent tickets) over file-disjoint ready issues, dynamically unblocking downstream tickets as blockers merge while repomap.py packs token-lean context.',
+    tools: 'next_batch.py · agency-ops sync|pick|claim · repomap.py pack · trim.py',
+    modelTier: '0 LLM tokens (asyncio streaming DAG scheduler + AST repomap)',
     securityRail:
-      'Trusted CODEOWNERS --author filter blocks prompt injection from untrusted external issues; enforces disjoint file ownership.',
-    vendors: {
-      claude: {
-        note: 'Orchestrator invokes bare agency-ops (or .agents/ops.py fallback) to claim up to 3 disjoint tickets and build trimmed context packs.',
+      'Trusted CODEOWNERS --author filter blocks untrusted-issue prompt injection; enforces disjoint Expected files across active workers.',
+    layers: {
+      tools: {
+        note: 'harness/tools/ops.py, repomap.py, and trim.py synchronise backlog state, filter by trusted CODEOWNERS, and pack compact AST outlines.',
         snippet:
-          '$ agency-ops sync --repo owner/repo\n$ agency-ops pick --author <codeowner> --limit 3\n$ python3 repomap.py pack | python3 trim.py',
+          '$ agency-ops sync --repo owner/repo\n$ agency-ops pick --owner <codeowner> --max 6\n$ python3 .agents/repomap.py pack docs/',
       },
-      antigravity: {
-        note: 'Coordinator runs agency-ops sync/pick/claim and passes the compact repomap.py pack slice directly into each implementer prompt.',
+      runtime: {
+        note: 'harness/runtime/workflows/next_batch.py runs an asyncio worker pool (concurrency 4–6) with dynamic unblocking — no lockstep batch barriers.',
         snippet:
-          '$ agency-ops claim --ticket 57\n$ repomap.py pack docs/ --budget 4000\n-> disjoint batch ready: [#55, #56, #57]',
-      },
-      codex: {
-        note: 'Executes .agents/ops.py inside workspace-write sandbox to synchronise backlog state, verify trusted authors, and pack minimal context.',
-        snippet:
-          '$ python3 .agents/ops.py pick --author <owner>\n$ python3 .agents/repomap.py pack\n-> 3 file-disjoint tickets claimed',
+          'run_workflow("next_batch.py", args={"run_all": True, "concurrency": 6})\n-> 4–6 disjoint tickets in flight; blockers unblock dynamically',
       },
     },
   },
   {
     id: 'parallel-implementers',
     step: '03',
-    shortTitle: 'Parallel Implementers',
-    title: '03 · Parallel Implementers',
+    shortTitle: 'VCS-Blind Implementers',
+    title: '03 · VCS-Blind Implementers',
     metaTag: 'S/M Tiered',
-    cliSummary: 'gwt · agent-box · /frontend-design',
-    retrySummary: 'Retry #2 · high/pro escalation',
+    cliSummary: '.ws/t-<N> · agent-box · UI skill',
+    retrySummary: 'Retry #2 · pro escalation',
     summary:
-      'Isolated worktrees run size-tiered models (S → flash/haiku, M → medium/sonnet), automatically apply /frontend-design on UI tickets, and execute offline TDD inside hardened agent-box (--network=none --read-only).',
-    tools: 'gwt · agent-box -- <verify> · /frontend-design · agent-git',
-    modelTier: 'S → flash / haiku · M → medium / sonnet · Retry #2 → high / pro',
+      'VCS-blind implementers work inside git-free .ws/t-<N> CoW workspaces with size-tiered models (S → flash, M → inherit), auto-apply /frontend-design on UI tickets, and run offline TDD inside hardened agent-box (--network=none --read-only).',
+    tools: 'agency-ops ws create · agent-box -- <verify> · /frontend-design',
+    modelTier: 'S → flash · M → inherit (medium) · Retry #2 → pro',
     securityRail:
-      'agent-box runs --network=none --read-only --cap-drop=ALL with .git:ro; ~/.ssh, ~/.aws, and broker keys are never mounted.',
-    vendors: {
-      claude: {
-        note: 'Spawns .claude/agents/implementer.md in isolated .worktrees/t-<N> under macOS Seatbelt denyRead + offline agent-box TDD.',
+      '.ws/t-<N> strips .git/.ws/.agency; agent-box runs --network=none --read-only --cap-drop=ALL with zero host credentials mounted.',
+    layers: {
+      tools: {
+        note: 'harness/tools/workspace.py provisions instant APFS cp -c -R / Linux --reflink=auto CoW workspaces with all Git metadata stripped.',
         snippet:
-          '$ gwt add agent/implementer/t-57-infographic\n$ agent-box -- make verify\n--network=none --read-only --cap-drop=ALL',
+          '$ agency-ops ws create 159\n$ agent-box --dir .ws/t-159 -- make verify\n--network=none --read-only --cap-drop=ALL',
       },
-      antigravity: {
-        note: 'Delegates via invoke_subagent (Workspace: "share") with S/M model tiering, auto /frontend-design visual checks, and offline agent-box.',
+      runtime: {
+        note: 'harness/runtime/hooks.py enforces fail-closed VCS-blind git-mutation blocks, 250-line read limits, and turn circuit breakers (25 warn / 40 stop).',
         snippet:
-          'invoke_subagent(workspace="share", model="inherit")\n# UI ticket -> auto /frontend-design + Playwright\n$ agent-box -- bash tests/test_setup.sh',
-      },
-      codex: {
-        note: 'Runs isolated .worktrees/t-<N> in workspace-write sandbox (network disabled), headless Playwright visual checks, and agent-box verification.',
-        snippet:
-          '$ agent-git switch -c agent/implementer/t-57-slug\n$ agent-box -- make verify\n-> isolated worktree green; ready for precheck',
+          'invoke_subagent(role="Implementer #159", model="inherit")\n# UI ticket -> /frontend-design + desktop/mobile screenshot check\n-> .ws/t-159 green; ready for zero-token precheck',
       },
     },
   },
@@ -103,28 +88,23 @@ const STAGES = [
     shortTitle: 'Zero-Token Precheck',
     title: '04 · Zero-Token Precheck',
     metaTag: '0 Tokens',
-    cliSummary: 'precheck.py · gtq.py · agy_hooks.py',
+    cliSummary: 'precheck.py --ws · guards · hooks',
     summary:
-      'precheck.py runs offline verification, validates expected-files scope, and AST-blocks skipped or deleted tests before spending a single reviewer token, backed by fail-closed gtq.py / agy_hooks.py hooks.',
-    tools: 'precheck.py · gtq.py · agy_hooks.py · agency-gtq',
+      'precheck.py --ws runs offline verification, validates Expected files scope, and AST-blocks skipped or deleted tests before spending a single reviewer token — backed by fail-closed guards.py and hooks.py.',
+    tools: 'precheck.py --ws · guards.py · hooks.py · agency-gtq',
     modelTier: '0 LLM tokens (deterministic AST, diff-scope & verify gate)',
     securityRail:
-      'Fail-closed hook enforcement rejects weakened tests, skipped assertions, out-of-scope file edits, or missing verify receipts.',
-    vendors: {
-      claude: {
-        note: '.claude/hooks/gtq.py enforces fail-closed precheck.py verification and AST test-skip checks before handing off to the reviewer.',
+      'Fail-closed enforcement rejects weakened tests, skipped assertions, protected-path edits, out-of-scope files, or missing verify receipts.',
+    layers: {
+      tools: {
+        note: 'harness/tools/precheck.py and guards.py inspect .ws/t-<N> diffs, verify Expected files, AST-scan tests, and emit a signed verify receipt.',
         snippet:
-          '$ python3 precheck.py --ticket 57\n[ok] expected-files scope (2/2)\n[ok] AST test-skip blocker: 0 skips\n[ok] offline verify receipt signed',
+          '$ python3 .agents/precheck.py --ws .ws/t-159 --ticket 159\n[ok] expected-files scope (6/6)\n[ok] AST test-skip blocker: 0 skips\n[ok] offline verify receipt ready',
       },
-      antigravity: {
-        note: 'agy_hooks.py pairs with precheck.py to validate scope, AST integrity, and clean verify output before spawning any reviewer subagent.',
+      runtime: {
+        note: 'harness/runtime/hooks.py (python3 -I) runs PreToolUse/PostToolUse checks via .agents/hooks.json and trims noisy command output via trim.py.',
         snippet:
-          '$ agy_hooks.py check --worktree .worktrees/t-57\n-> scope verified · 0 skipped tests\n-> receipt ready for fresh reviewer',
-      },
-      codex: {
-        note: 'Executes precheck.py deterministically inside the worktree to emit a signed receipt and filtered diff for independent review.',
-        snippet:
-          '$ python3 .agents/precheck.py --ticket 57\n-> diff filtered to expected files\n-> 0 reviewer tokens spent on broken builds',
+          '# .agents/hooks.json -> python3 -I .agents/hooks.py\n-> pretool-command: guards.py fail-closed\n-> pretool-read/write: protected paths & duplicate reads blocked',
       },
     },
   },
@@ -135,82 +115,71 @@ const STAGES = [
     title: '05 · Fresh-Context Reviewer',
     metaTag: '1–2 Turns',
     cliSummary: 'agency-gtq · receipt + filtered diff',
-    retrySummary: 'FAIL -> Retry #2 Escalation (max 2)',
+    retrySummary: 'FAIL → Retry #2 Escalation (max 2)',
     summary:
-      'Independent 1–2 turn read-only spec and security audit on the precheck.py receipt and filtered diff. On FAIL, routes along the amber Retry #2 Escalation arc (high/pro, max 2 attempts else needs-human).',
+      'Independent 1–2 turn read-only spec and security audit on the precheck.py receipt and filtered diff inside .ws/t-<N>. On FAIL, routes along the amber Retry #2 Escalation arc (pro, max 2 attempts else needs-human).',
     tools: 'agency-gtq verdict · precheck.py receipt · filtered diff',
-    modelTier: 'Fresh read-only context (1–2 turns) · Retry #2 escalates to high / pro',
+    modelTier: 'Fresh read-only context (1–2 turns) · Retry #2 escalates to pro',
     securityRail:
-      'Zero self-approval; read-only worktree; hard cap of 2 attempts before escalating safely to needs-human.',
-    vendors: {
-      claude: {
-        note: 'Spawns fresh .claude/agents/reviewer.md in read-only .worktrees/review-t-<N>; logs PASS/FAIL to agency-gtq and escalates FAIL to Retry #2.',
+      'Zero self-approval; VCS-blind read-only review; hard cap of 2 attempts before escalating safely to needs-human.',
+    layers: {
+      tools: {
+        note: 'harness/tools/gtq.py records structured PASS/FAIL verdicts and retry metrics into .agency/verdicts.csv and ~/.agency/board.db.',
         snippet:
-          '$ agency-gtq verdict --ticket 57 --result PASS\n# On FAIL (attempt 1/2):\n-> route to Retry #2 (high/pro); max 2 -> needs-human',
+          '$ agency-gtq verdict --ticket 159 --result PASS\n# On FAIL (attempt 1/2):\n-> route to Retry #2 (pro); max 2 -> needs-human',
       },
-      antigravity: {
-        note: 'Invokes a separate read-only reviewer subagent with zero implementer history to inspect the receipt, diff, and rendered screenshots.',
+      runtime: {
+        note: 'next_batch.py spawns a fresh read-only Antigravity reviewer subagent with zero implementer history to inspect the receipt and diff.',
         snippet:
-          'invoke_subagent(role="Reviewer", workspace="read-only")\n$ agency-gtq verdict --ticket 57 --pass\n# FAIL -> escalate implementer to pro (attempt 2/2)',
-      },
-      codex: {
-        note: 'Runs an isolated read-only review pass against the filtered diff and receipt, emitting a structured PASS/FAIL verdict via agency-gtq.',
-        snippet:
-          '$ agency-gtq verdict --ticket 57 --status pass\n-> acceptance criteria & security audit verified\n-> cleared for brokered ship',
+          'invoke_subagent(role="Reviewer #159", model="inherit")\n-> acceptance criteria, security & visual checks verified\n-> cleared for serialised ship queue',
       },
     },
   },
   {
     id: 'ship-retro-handoff',
     step: '06',
-    shortTitle: 'Ship, Retro & Handoff',
-    title: '06 · Scoped Ship, Retro & Handoff',
+    shortTitle: 'Serialised Ship & Retro',
+    title: '06 · Serialised Ship, Board & Retro',
     metaTag: '1h App Token',
-    cliSummary: 'agent-git · agent-gh · /retro · handoff',
+    cliSummary: 'ops.py ship · agency-board · /retro',
     summary:
-      'agent-git and agent-gh mint 1-hour single-repo GitHub App tokens (autonomous squash-merge or human-review draft PR cap 3), /retro feeds learnings back into ~/.agency-kb, and agency-ops handoff continues cleanly across 150k/180k context limits.',
-    tools: 'agent-git · agent-gh · /retro · agency-kb add · agency-ops handoff',
-    modelTier: '1h single-repo broker + closed-loop BM25 KB + STATUS.md handoff',
+      'A serialised ship lock runs agency-ops ship --ws via GitHub GraphQL createCommitOnBranch (1-hour single-repo App tokens), updates agency-board (~/.agency/board.db), unblocks dependent DAG tickets, feeds /retro into ~/.agency-kb, and hands off via STATUS.md.',
+    tools: 'agency-ops ship --ws · agent-gh · agency-board · /retro · handoff',
+    modelTier: 'Serialised ship queue + 1h broker + BM25 KB + STATUS.md handoff',
     securityRail:
-      'Human Secretive master keys stay untouched; 1-hour repo-scoped tokens; human-review repos pause as draft PRs (cap 3).',
-    vendors: {
-      claude: {
-        note: 'Pushes and opens PR via bare agent-git/agent-gh, persists /retro insights into ~/.agency-kb, and hands off via STATUS.md at 150k/180k.',
+      'Human Secretive master keys stay untouched; server-signed commits satisfy required_signatures; human-review repos pause as draft PRs (cap 3).',
+    layers: {
+      tools: {
+        note: 'harness/tools/ops.py and board.py serialise server-signed createCommitOnBranch commits (or HTTPS fallback) and update ~/.agency/board.db.',
         snippet:
-          '$ agent-gh pr create --label agent-authored\n-> policy: autonomous (squash-merge) | human-review (draft <=3)\n$ /retro && agency-ops handoff',
+          '$ agency-ops ship 159 --ws .ws/t-159\n-> GraphQL createCommitOnBranch (server-signed)\n$ agency-board up --port 8765',
       },
-      antigravity: {
-        note: 'Ships with repo-scoped 1-hour GitHub App tokens, writes reusable patterns to custom/agency-kb/ via /retro, and refreshes context via handoff.',
+      runtime: {
+        note: 'harness/runtime/env.py + agency-ops handoff trigger clean Antigravity session handoff at 120k/180k context while /retro updates ~/.agency-kb.',
         snippet:
-          '$ agent-git push -u origin agent/implementer/t-57-slug\n$ agency-kb add --tag frontend "SVG mobile gutter"\n$ agency-ops handoff -> STATUS.md updated',
-      },
-      codex: {
-        note: 'Completes PR lifecycle via bare agent-git/agent-gh respecting repo_policies, logs /retro entries, and writes compact STATUS.md handoff.',
-        snippet:
-          '$ agent-gh pr merge --squash --auto\n$ agency-kb add --tag agency "precheck before review"\n-> closed loop ready for next /spec',
+          '$ agency-kb add --kind pattern --title "Streaming DAG pool" --tags "dag,pool" --body "..."\n$ agency-ops handoff -> STATUS.md updated\n-> dependent DAG tickets dynamically unblocked',
       },
     },
   },
 ];
 
-const VENDORS = [
-  { id: 'claude', label: 'Claude Code' },
-  { id: 'antigravity', label: 'Antigravity' },
-  { id: 'codex', label: 'Codex' },
+const LAYERS = [
+  { id: 'tools', label: 'harness/tools/' },
+  { id: 'runtime', label: 'harness/runtime/' },
 ];
 
 // Tour sequences: Happy Path steps 0..5; Retry Loop demonstrates FAIL -> Escalate #2 -> PASS -> Ship.
 const HAPPY_TOUR = [0, 1, 2, 3, 4, 5];
 const RETRY_TOUR = [
   { stage: 0, edge: '0-1', label: '01 · Spec & KB' },
-  { stage: 1, edge: '1-2', label: '02 · Sync, Pick & Pack' },
+  { stage: 1, edge: '1-2', label: '02 · Streaming DAG Pool' },
   { stage: 2, edge: '2-3', label: '03 · Implement (Attempt #1)' },
   { stage: 3, edge: '3-4', label: '04 · Zero-Token Precheck' },
   { stage: 4, edge: 'retry', label: '05 · Reviewer FAIL → Retry #2' },
-  { stage: 2, edge: '2-3', label: '03 · Retry #2 Escalation (high/pro)' },
+  { stage: 2, edge: '2-3', label: '03 · Retry #2 Escalation (pro)' },
   { stage: 3, edge: '3-4', label: '04 · Precheck Re-verify' },
   { stage: 4, edge: '4-5', label: '05 · Reviewer PASS' },
-  { stage: 5, edge: 'retro', label: '06 · Scoped Ship & /retro → KB' },
+  { stage: 5, edge: 'retro', label: '06 · Serialised Ship & /retro → KB' },
 ];
 
 // Desktop 2x3 S-curve geometry (viewBox 0 0 1060 432) — mathematically zero edge crossings.
@@ -360,8 +329,8 @@ function buildDesktopSvg(reducedMotion) {
       </g>
 
       <g class="ag-arc-callout">
-        <rect class="ag-arc-pill-bg ag-arc-pill-retry" x="384" y="206" width="272" height="24" rx="4" />
-        <text class="ag-arc-label ag-arc-label-retry" x="520" y="222" text-anchor="middle">FAIL → Retry #2 Escalation (high/pro)</text>
+        <rect class="ag-arc-pill-bg ag-arc-pill-retry" x="394" y="206" width="252" height="24" rx="4" />
+        <text class="ag-arc-label ag-arc-label-retry" x="520" y="222" text-anchor="middle">FAIL → Retry #2 Escalation (pro)</text>
       </g>
 
       <!-- Glowing SVG Data-Packet Pulses (negative begin ensures every pulse is in-flight at t=0) -->
@@ -431,7 +400,7 @@ function buildMobileSvg(reducedMotion) {
       <path class="ag-edge-flow ag-edge-retro" data-edge="retro" d="${paths.retro}" marker-end="url(#ag-m-arrow-sky)" />
 
       <!-- Rotated Gutter Labels (offset cleanly outside curves) -->
-      <text class="ag-arc-label ag-arc-label-retry" x="304" y="436" text-anchor="middle" transform="rotate(-90 304 436)">Retry #2 (high/pro)</text>
+      <text class="ag-arc-label ag-arc-label-retry" x="304" y="436" text-anchor="middle" transform="rotate(-90 304 436)">Retry #2 (pro)</text>
       <text class="ag-arc-label ag-arc-label-retro" x="348" y="374" text-anchor="middle" transform="rotate(-90 348 374)">/retro → ~/.agency-kb</text>
 
       <!-- Mobile Data-Packet Pulses -->
@@ -454,7 +423,7 @@ export function mountInfographic(root, { prefersReducedMotion = false } = {}) {
   const state = {
     stageIndex: 0,
     scenario: 'happy', // 'happy' | 'retry'
-    vendor: 'claude', // 'claude' | 'antigravity' | 'codex'
+    layer: 'tools', // 'tools' | 'runtime'
     tourActive: false,
     tourCursor: 0,
     activeEdge: '0-1',
@@ -511,11 +480,11 @@ export function mountInfographic(root, { prefersReducedMotion = false } = {}) {
 
       <div class="ag-footer">
         <p class="ag-footer-note">
-          3 canonical skill paths · 5 Groundhog wrappers + <code>.agents/ops.py</code> fallback · identical across Claude Code, Antigravity &amp; Codex
+          Single-runtime Antigravity · runtime-neutral <code>harness/tools/</code> + thin <code>harness/runtime/</code> · streaming DAG pool (4–6) · <code>agency-board</code>
         </p>
         <div class="ag-footer-actions">
-          <a href="#demo" class="btn btn-secondary" data-action="watch-agency">Watch in Terminal ↑</a>
-          <a href="https://github.com/gofastercloud/groundhog/blob/main/skills/groundhog/SKILL.md" class="btn btn-ghost" target="_blank" rel="noopener">Read SKILL.md ↗</a>
+          <a href="#demos" class="btn btn-secondary" data-action="watch-agency">Watch Demos ↑</a>
+          <a href="https://github.com/gofastercloud/groundhog-agency/blob/main/USAGE.md" class="btn btn-ghost" target="_blank" rel="noopener">Read USAGE.md ↗</a>
         </div>
       </div>
     </div>
@@ -541,18 +510,18 @@ export function mountInfographic(root, { prefersReducedMotion = false } = {}) {
   function renderInspector() {
     if (!inspectorEl) return;
     const stage = STAGES[state.stageIndex];
-    const vendorData = stage.vendors[state.vendor];
+    const layerData = stage.layers[state.layer];
     const isEscalateStage = state.scenario === 'retry' && (state.stageIndex === 2 || state.stageIndex === 4);
 
-    const vendorTabsHtml = VENDORS.map(
-      (v) => `
+    const layerTabsHtml = LAYERS.map(
+      (layer) => `
         <button
-          class="ag-vendor-tab"
+          class="ag-layer-tab"
           type="button"
           role="tab"
-          aria-selected="${v.id === state.vendor ? 'true' : 'false'}"
-          data-vendor="${v.id}"
-        >${v.label}</button>
+          aria-selected="${layer.id === state.layer ? 'true' : 'false'}"
+          data-layer="${layer.id}"
+        >${layer.label}</button>
       `,
     ).join('');
 
@@ -585,19 +554,19 @@ export function mountInfographic(root, { prefersReducedMotion = false } = {}) {
 
       <div class="ag-inspector-runtime">
         <div class="ag-runtime-header">
-          <span class="ag-runtime-label">3-Vendor Runtime</span>
-          <div class="ag-vendor-tabs" role="tablist" aria-label="Select agent vendor runtime">
-            ${vendorTabsHtml}
+          <span class="ag-runtime-label">Architecture Layer</span>
+          <div class="ag-layer-tabs" role="tablist" aria-label="Select harness architecture layer">
+            ${layerTabsHtml}
           </div>
         </div>
-        <p class="ag-vendor-note">${escapeHtml(vendorData.note)}</p>
-        <pre class="ag-vendor-code">${escapeHtml(vendorData.snippet)}</pre>
+        <p class="ag-layer-note">${escapeHtml(layerData.note)}</p>
+        <pre class="ag-layer-code">${escapeHtml(layerData.snippet)}</pre>
       </div>
     `;
 
-    inspectorEl.querySelectorAll('.ag-vendor-tab').forEach((tab) => {
+    inspectorEl.querySelectorAll('.ag-layer-tab').forEach((tab) => {
       tab.addEventListener('click', () => {
-        state.vendor = tab.dataset.vendor;
+        state.layer = tab.dataset.layer;
         renderInspector();
       });
     });
