@@ -1265,15 +1265,15 @@ def test_install_agy_plugins_generates_and_updates_plugins_json(
             str(repo),
             "--offline",
             "--dry-run",
-            "--agy-plugins",
+            "--plugins",
             "cloudflare,notion",
         ]
     )
     assert rc_dry == 0
     assert not (repo / ".agents" / "plugins.json").exists()
 
-    # Initial generation with default --agy-plugins-dir
-    rc = installer.main([str(repo), "--offline", "--agy-plugins", "cloudflare, notion"])
+    # Initial generation with default --plugins-dir
+    rc = installer.main([str(repo), "--offline", "--plugins", "cloudflare, notion"])
     assert rc == 0
     plugins_json = repo / ".agents" / "plugins.json"
     assert plugins_json.is_file()
@@ -1302,7 +1302,7 @@ def test_install_agy_plugins_generates_and_updates_plugins_json(
         + "\n",
         encoding="utf-8",
     )
-    rc2 = installer.main([str(repo), "--offline", "--agy-plugins", "cloudflare,worldbuilder"])
+    rc2 = installer.main([str(repo), "--offline", "--plugins", "cloudflare,worldbuilder"])
     assert rc2 == 0
     updated = json.loads(plugins_json.read_text(encoding="utf-8"))
     assert updated["inherits"] == [{"path": "shared/plugins.json"}]
@@ -1311,14 +1311,14 @@ def test_install_agy_plugins_generates_and_updates_plugins_json(
         {"path": "~/.gemini/plugins-stash", "include_only": ["cloudflare", "worldbuilder"]},
     ]
 
-    # Custom --agy-plugins-dir adds a separate entry without removing default one
+    # Custom --plugins-dir adds a separate entry without removing default one
     rc3 = installer.main(
         [
             str(repo),
             "--offline",
-            "--agy-plugins",
+            "--plugins",
             "custom-p",
-            "--agy-plugins-dir",
+            "--plugins-dir",
             str(tmp_path / "custom-stash"),
         ]
     )
@@ -1338,13 +1338,13 @@ def test_install_agy_plugins_rejects_bad_names_and_symlinks(
     _fake_cli(monkeypatch, broker=False)
     for bad in ("", " , ", "../escape", "a/b"):
         with pytest.raises(SystemExit):
-            installer.main([str(repo), "--offline", "--agy-plugins", bad])
+            installer.main([str(repo), "--offline", "--plugins", bad])
 
     (repo / ".agents").mkdir(parents=True)
     outside = tmp_path / "outside.json"
     outside.write_text("{}\n", encoding="utf-8")
     (repo / ".agents" / "plugins.json").symlink_to(outside)
-    rc = installer.main([str(repo), "--offline", "--agy-plugins", "cloudflare"])
+    rc = installer.main([str(repo), "--offline", "--plugins", "cloudflare"])
     assert rc == 1
 
 
@@ -1657,7 +1657,7 @@ def test_migrate_workspaces_dry_run_previews_without_modifying_repo(
     _git_out(repo, "branch", "feat/human-work", "main")
 
     monkeypatch.setenv("AGENCY_HOME", str(agency_dir))
-    monkeypatch.setattr(installer, "DEFAULT_ANTIGRAVITY_WORKTREES_DIR", agy_root)
+    monkeypatch.setattr(installer, "DEFAULT_LEGACY_WORKTREES_DIR", agy_root)
 
     rc = installer.main(["--migrate-workspaces", "--dry-run", str(repo)])
     assert rc == 0
@@ -1725,7 +1725,7 @@ def test_migrate_workspaces_removes_worktrees_prunes_deletes_merged_and_is_idemp
     _git_out(repo, "branch", "feat/human-work", "main")
 
     monkeypatch.setenv("AGENCY_HOME", str(agency_dir))
-    monkeypatch.setattr(installer, "DEFAULT_ANTIGRAVITY_WORKTREES_DIR", agy_root)
+    monkeypatch.setattr(installer, "DEFAULT_LEGACY_WORKTREES_DIR", agy_root)
 
     rc = installer.main(["--migrate-workspaces", str(repo)])
     assert rc == 0
@@ -1758,7 +1758,7 @@ def test_migrate_workspaces_removes_worktrees_prunes_deletes_merged_and_is_idemp
     res2 = installer.migrate_workspaces(
         repo,
         dry=False,
-        antigravity_worktrees_root=agy_root,
+        legacy_worktrees_root=agy_root,
         agency_dir=agency_dir,
     )
     assert res2.worktrees_removed == []
@@ -1785,7 +1785,7 @@ def test_migrate_workspaces_protects_checked_out_branch_and_master_default(
     res = installer.migrate_workspaces(
         repo,
         dry=False,
-        antigravity_worktrees_root=agy_root,
+        legacy_worktrees_root=agy_root,
         agency_dir=agency_dir,
     )
     assert res.default_branch == "master"
@@ -1814,7 +1814,7 @@ def test_migrate_workspaces_prunes_deleted_worktree_and_refuses_symlinked_exclud
     res = installer.migrate_workspaces(
         repo,
         dry=False,
-        antigravity_worktrees_root=agy_root,
+        legacy_worktrees_root=agy_root,
         agency_dir=agency_dir,
     )
     assert str(wt_gone.resolve()) in res.worktrees_removed
@@ -1832,7 +1832,7 @@ def test_migrate_workspaces_prunes_deleted_worktree_and_refuses_symlinked_exclud
         installer.migrate_workspaces(
             repo,
             dry=False,
-            antigravity_worktrees_root=agy_root,
+            legacy_worktrees_root=agy_root,
             agency_dir=agency_dir,
         )
     assert outside.read_text(encoding="utf-8") == "keep\n"
@@ -1895,7 +1895,7 @@ def test_migrate_workspaces_prunes_squash_merged_gone_branches_and_preserves_unm
     _git_out(repo, "fetch", "--prune")
 
     monkeypatch.setenv("AGENCY_HOME", str(agency_dir))
-    monkeypatch.setattr(installer, "DEFAULT_ANTIGRAVITY_WORKTREES_DIR", agy_root)
+    monkeypatch.setattr(installer, "DEFAULT_LEGACY_WORKTREES_DIR", agy_root)
 
     # Dry-run previews deleting [gone] agency branches while preserving unmerged & human branches.
     rc_dry = installer.main(["--migrate-workspaces", "--dry-run", str(repo)])
@@ -1933,7 +1933,7 @@ def test_migrate_workspaces_prunes_squash_merged_gone_branches_and_preserves_unm
     res_repeat = installer.migrate_workspaces(
         repo,
         dry=False,
-        antigravity_worktrees_root=agy_root,
+        legacy_worktrees_root=agy_root,
         agency_dir=agency_dir,
     )
     assert res_repeat.branches_deleted == []
@@ -1993,7 +1993,7 @@ def test_migrate_workspaces_detects_merged_prs_unless_offline(
         return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setenv("AGENCY_HOME", str(agency_dir))
-    monkeypatch.setattr(installer, "DEFAULT_ANTIGRAVITY_WORKTREES_DIR", agy_root)
+    monkeypatch.setattr(installer, "DEFAULT_LEGACY_WORKTREES_DIR", agy_root)
     monkeypatch.setattr(installer.shutil, "which", fake_which)
     monkeypatch.setattr(installer.subprocess, "run", fake_run)
 

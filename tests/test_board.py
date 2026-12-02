@@ -159,7 +159,7 @@ def test_record_event_lifecycle_and_upsert(tmp_path: Path, monkeypatch: pytest.M
         assert t_row[0] == "Build board ledger"
         assert t_row[1] == "merged"
         assert t_row[2] == "merged"
-        assert t_row[3] == "claude"
+        assert t_row[3] == "local"
         assert t_row[4] == "claude-sonnet-5-5"
         assert t_row[5] == 1
         assert t_row[6] == 3
@@ -290,26 +290,27 @@ def test_harness_attribution(monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         monkeypatch.delenv(var, raising=False)
 
-    assert board.detect_harness() == "unknown"
+    assert board.detect_harness() == "local"
     assert board.detect_harness("claude") == "claude"
-    assert board.detect_harness("antigravity") == "agy"
+    assert board.detect_harness("antigravity") == "antigravity"
     assert board.detect_harness("codex") == "codex"
-    assert board.detect_harness("bogus") == "unknown"
+    assert board.detect_harness("Custom-Runner") == "custom-runner"
 
+    # Host vendor env vars are no longer sniffed directly.
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", "/tmp/proj")
-    assert board.detect_harness() == "claude"
+    assert board.detect_harness() == "local"
     monkeypatch.delenv("CLAUDE_PROJECT_DIR")
 
     monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-123")
-    assert board.detect_harness() == "agy"
+    assert board.detect_harness() == "local"
     monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
 
     monkeypatch.setenv("CODEX_THREAD_ID", "thread-1")
-    assert board.detect_harness() == "codex"
+    assert board.detect_harness() == "local"
     monkeypatch.delenv("CODEX_THREAD_ID")
 
-    monkeypatch.setenv("AGENCY_HARNESS", "agy")
-    assert board.detect_harness() == "agy"
+    monkeypatch.setenv("AGENCY_HARNESS", "my-runtime")
+    assert board.detect_harness() == "my-runtime"
 
 
 # ------------------------------------------------------------------ install.py
@@ -528,12 +529,12 @@ def test_record_event_reads_agy_turns_and_cli_flags(tmp_path: Path, monkeypatch:
     repo = _make_repo(tmp_path / "repo", slug="alice/turns-repo")
     repo_agency = repo / ".agency"
     repo_agency.mkdir(parents=True)
-    (repo_agency / "agy-turns-ticket-55.json").write_text(
+    (repo_agency / "turns-ticket-55.json").write_text(
         json.dumps({"turns": 7, "label": "t-55", "updatedAt": 100.0}),
         encoding="utf-8",
     )
 
-    # Reading turns automatically from <project>/.agency/agy-turns-ticket-55.json
+    # Reading turns automatically from <project>/.agency/turns-ticket-55.json
     assert board.read_ticket_turns(repo, 55) == 7
     assert (
         board.record_event(
@@ -550,12 +551,12 @@ def test_record_event_reads_agy_turns_and_cli_flags(tmp_path: Path, monkeypatch:
     # Refuses symlinked turn files
     outside = tmp_path / "outside.json"
     outside.write_text(json.dumps({"turns": 99}), encoding="utf-8")
-    (repo_agency / "agy-turns-ticket-56.json").symlink_to(outside)
+    (repo_agency / "turns-ticket-56.json").symlink_to(outside)
     assert board.read_ticket_turns(repo, 56) is None
 
     # Reads conversation-scoped turn file when ANTIGRAVITY_CONVERSATION_ID matches
     monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-abc-123")
-    (repo_agency / "agy-turns-conv-conv-abc-123.json").write_text(
+    (repo_agency / "turns-conv-conv-abc-123.json").write_text(
         json.dumps({"turns": 11, "label": "session conv-abc-123", "updatedAt": 200.0}),
         encoding="utf-8",
     )
@@ -633,15 +634,15 @@ def test_read_ticket_turns_falls_back_to_freshest_recent_conv(
     repo_agency = repo / ".agency"
     repo_agency.mkdir()
     now = board.datetime.now(board.timezone.utc).timestamp()
-    (repo_agency / "agy-turns-conv-older.json").write_text(
+    (repo_agency / "turns-conv-older.json").write_text(
         json.dumps({"turns": 12, "label": "session older", "updatedAt": now - 300.0}),
         encoding="utf-8",
     )
-    (repo_agency / "agy-turns-conv-freshest.json").write_text(
+    (repo_agency / "turns-conv-freshest.json").write_text(
         json.dumps({"turns": 31, "label": "session freshest", "updatedAt": now - 10.0}),
         encoding="utf-8",
     )
-    (repo_agency / "agy-turns-conv-stale.json").write_text(
+    (repo_agency / "turns-conv-stale.json").write_text(
         json.dumps({"turns": 99, "label": "session stale", "updatedAt": now - 10000.0}),
         encoding="utf-8",
     )

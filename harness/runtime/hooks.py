@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Antigravity (.agents/hooks.json) adapter for groundhog-agency guards and token controls.
+"""Runtime (.agents/hooks.json) adapter for groundhog-agency guards and token controls.
 
-Implements Antigravity's camelCase stdin/stdout JSON contract for:
+Implements the camelCase stdin/stdout JSON contract for:
   pretool-command  PreToolUse on run_command: safety guards + trim.py overwrite wrapping
   pretool-read     PreToolUse on read_file: deny credential, unbounded >250-line, or duplicate reads
   pretool-write    PreToolUse on edit_file|write_file: deny credential and protected-path writes
@@ -65,10 +65,7 @@ _GIT_VAL_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace
 _TRIM_BARE_COMMANDS = frozenset({"ruff", "pyright", "ty"})
 _TRIM_UV_RUN_COMMANDS = frozenset({"pytest", "ruff", "pyright", "ty"})
 _TRIM_GIT_SUBCOMMANDS = frozenset({"diff", "status", "log", "show"})
-_WORKTREE_MARKER_RE = re.compile(
-    r"(?:^|/)(?:\.gemini/antigravity/worktrees|\.claude/worktrees|\.worktrees)(?:/|$)"
-    r"|(?:^|/)\.ws/t-\d+(?:/|$)|(?:^|/)subagent-"
-)
+_WORKTREE_MARKER_RE = re.compile(r"(?:^|/)\.worktrees(?:/|$)|(?:^|/)\.ws/t-\d+(?:/|$)|(?:^|/)subagent-")
 
 
 def _resolve_module_path(filename: str) -> Path:
@@ -152,12 +149,12 @@ def _resolve_project(data: dict[str, object]) -> Path:
 def _is_duplicate_workspace_hook(
     data: dict[str, object], project: Path, *, script_path: Path | None = None
 ) -> bool:
-    """Return True when another workspace root's ``.agents/agy_hooks.py`` owns this event.
+    """Return True when another workspace root's ``.agents/hooks.py`` owns this event.
 
-    In multi-root Antigravity workspaces where multiple roots have ``groundhog-agency``
-    installed, Antigravity invokes every root's ``.agents/hooks.json`` for the same event.
+    In multi-root workspaces where multiple roots have ``groundhog-agency``
+    installed, the host invokes every root's ``.agents/hooks.json`` for the same event.
     Only the primary root (the first candidate among ``project`` and ``workspacePaths`` /
-    ``workspaceRoots`` that has both ``.agents/agy_hooks.py`` and ``.agents/hooks.json``)
+    ``workspaceRoots`` that has both ``.agents/hooks.py`` and ``.agents/hooks.json``)
     should execute; secondary roots no-op to prevent duplicate state writes and self-denials.
     """
     resolved_script = (script_path if script_path is not None else Path(__file__)).resolve()
@@ -178,7 +175,7 @@ def _is_duplicate_workspace_hook(
 
     for cand in candidates:
         agents_dir = cand / ".agents"
-        has_hook = (agents_dir / "hooks.py").is_file() or (agents_dir / "agy_hooks.py").is_file()
+        has_hook = (agents_dir / "hooks.py").is_file()
         if has_hook and (agents_dir / "hooks.json").is_file():
             return cand != hook_root
     return False
@@ -237,7 +234,7 @@ def _extract_line_bound(args: dict[str, object], keys: tuple[str, ...]) -> int |
     return None
 
 
-def is_agy_subagent(data: dict[str, object]) -> bool:
+def is_subagent(data: dict[str, object]) -> bool:
     """Return True when the hook payload or workspace identifies a subagent run."""
     if data.get("isSubagent") is True or data.get("is_subagent") is True:
         return True
@@ -254,7 +251,13 @@ def is_agy_subagent(data: dict[str, object]) -> bool:
         if os.environ.get(env_key, "").strip().lower() in guards.SUBAGENT_TYPES:
             return True
     project = _resolve_project(data)
-    return bool(_WORKTREE_MARKER_RE.search(project.as_posix()))
+    if _WORKTREE_MARKER_RE.search(project.as_posix()):
+        return True
+    with suppress(OSError, ValueError):
+        wt_root = runtime_env.worktrees_dir().resolve()
+        if project.resolve().is_relative_to(wt_root):
+            return True
+    return False
 
 
 def _git_subcommand(tokens: list[str]) -> str | None:
@@ -385,7 +388,7 @@ def _main_bash_denial(cmd: str, project: Path) -> str | None:
 
 
 def handle_pretool_command(data: dict[str, object]) -> dict[str, object]:
-    """Handle Antigravity PreToolUse on ``run_command``."""
+    """Handle PreToolUse on ``run_command``."""
     _name, args = _extract_tool_call(data)
     cmd_key, cmd = _extract_command(args)
     if not cmd.strip():
@@ -401,7 +404,7 @@ def handle_pretool_command(data: dict[str, object]) -> dict[str, object]:
             "reason": "groundhog-agency: subagents may not read credentials or the environment",
         }
 
-    if is_agy_subagent(data):
+    if is_subagent(data):
         reason = guards.subagent_tool_denial("Bash", {"command": cmd}, project)
     else:
         reason = _main_bash_denial(cmd, project)
@@ -593,7 +596,7 @@ def _check_duplicate_read(
     if agency is None:
         return None
 
-    state_path = agency / f"agy-reads-{_conversation_key(data)}.json"
+    state_path = agency / f"reads-{_conversation_key(data)}.json"
     if _is_symlink_safe(state_path):
         return None
 
@@ -646,7 +649,7 @@ def _record_read(
     if agency is None:
         return
 
-    state_file = f"agy-reads-{_conversation_key(data)}.json"
+    state_file = f"reads-{_conversation_key(data)}.json"
     state_path = agency / state_file
     if _is_symlink_safe(state_path):
         return
@@ -712,7 +715,7 @@ def _posttool_has_error(data: dict[str, object]) -> bool:
 
 
 def handle_pretool_read(data: dict[str, object]) -> dict[str, object]:
-    """Handle Antigravity PreToolUse on ``read_file`` (strictly read-only)."""
+    """Handle PreToolUse on ``read_file`` (strictly read-only)."""
     _name, args = _extract_tool_call(data)
     raw_path = _extract_path(args)
     if not raw_path:
@@ -794,7 +797,7 @@ def handle_pretool_read(data: dict[str, object]) -> dict[str, object]:
 
 
 def handle_posttool_read(data: dict[str, object]) -> dict[str, object]:
-    """Handle Antigravity PostToolUse on ``read_file`` by recording dedup state."""
+    """Handle PostToolUse on ``read_file`` by recording dedup state."""
     if _posttool_has_error(data):
         return {}
 
@@ -836,7 +839,7 @@ def handle_posttool_read(data: dict[str, object]) -> dict[str, object]:
     return {}
 
 
-_WORKTREE_REL_PREFIX_RE = re.compile(r"^(?:\.worktrees|\.claude/worktrees|\.ws)/[^/]+/(.+)$")
+_WORKTREE_REL_PREFIX_RE = re.compile(r"^(?:\.worktrees|\.ws)/[^/]+/(.+)$")
 
 
 def _project_roots(project: Path) -> tuple[Path, ...]:
@@ -852,8 +855,8 @@ def _is_protected_write_path(cand: str, project_roots: tuple[Path, ...]) -> bool
     """Return True if ``cand`` targets a protected path, anchored to ``project_roots``.
 
     Paths inside the project (including nested ``.worktrees/<name>/`` or
-    ``.claude/worktrees/<name>/`` worktrees) are matched repo-relatively against
-    ``guards.DIFF_PROTECTED_PATH`` so template files like ``harness/.claude/hooks/*.py``
+    ``.ws/t-<N>/`` workspaces) are matched repo-relatively against
+    ``guards.DIFF_PROTECTED_PATH`` so template files under ``harness/``
     remain editable while root harness/CI/git/instruction paths stay protected.
     Paths outside the project fall back to ``guards.PROTECTED_PATH``.
     """
@@ -885,7 +888,7 @@ def _is_protected_write_path(cand: str, project_roots: tuple[Path, ...]) -> bool
 
 
 def handle_pretool_write(data: dict[str, object]) -> dict[str, object]:
-    """Handle Antigravity PreToolUse on ``edit_file`` and ``write_file``."""
+    """Handle PreToolUse on ``edit_file`` and ``write_file``."""
     _name, args = _extract_tool_call(data)
     raw_path = _extract_path(args)
     if not raw_path:
@@ -903,7 +906,7 @@ def handle_pretool_write(data: dict[str, object]) -> dict[str, object]:
                 "reason": f"groundhog-agency: cannot write credentials ({raw_path})",
             }
 
-    if is_agy_subagent(data):
+    if is_subagent(data):
         project_roots = _project_roots(project)
         for cand in candidates:
             if _is_protected_write_path(cand, project_roots):
@@ -926,7 +929,7 @@ def _truncate_text(text: str, max_chars: int) -> str:
 
 
 def handle_posttool(data: dict[str, object]) -> dict[str, object]:
-    """Handle Antigravity PostToolUse on ``edit_file|write_file``."""
+    """Handle PostToolUse on ``edit_file|write_file``."""
     _name, args = _extract_tool_call(data)
     raw_path = _extract_path(args)
     if not raw_path:
@@ -1338,10 +1341,10 @@ def _evaluate_transcript_guards(data: dict[str, object], project: Path) -> dict[
     ctx_halt = max(1, _env_int("AGENCY_CTX_HALT_TOKENS", DEFAULT_CTX_HALT_TOKENS))
 
     agency = _safe_agency_dir(project)
-    state_file = f"agy-guards-{_conversation_key(data)}.json"
+    state_file = f"guards-{_conversation_key(data)}.json"
     state = _load_guard_state(agency / state_file) if agency is not None else {}
     step_key = _step_marker_key(latest)
-    subagent = is_agy_subagent(data)
+    subagent = is_subagent(data)
 
     if not subagent and tokens >= ctx_halt:
         return _handle_ctx_halt(tokens, ctx_halt, agency, state_file, state)
@@ -1384,7 +1387,7 @@ def _read_turn_count(state_path: Path) -> int:
 
 
 def handle_preinvocation(data: dict[str, object]) -> dict[str, object]:
-    """Handle Antigravity PreInvocation guards and per-ticket turn circuit breaker."""
+    """Handle PreInvocation guards and per-ticket turn circuit breaker."""
     project = _resolve_project(data)
     if _is_duplicate_workspace_hook(data, project):
         return {"decision": "allow"}
@@ -1392,7 +1395,7 @@ def handle_preinvocation(data: dict[str, object]) -> dict[str, object]:
     stop_threshold = max(1, _env_int(runtime_env.TURN_STOP_ENV_VAR, DEFAULT_TURN_STOP))
 
     state_key, label = _ticket_key(data, project)
-    filename = f"agy-turns-{state_key}.json"
+    filename = f"turns-{state_key}.json"
     agency = _safe_agency_dir(project)
     prev_turns = _read_turn_count(agency / filename) if agency is not None else 0
 
@@ -1475,7 +1478,7 @@ def handle_pretool(data: dict[str, object]) -> dict[str, object]:
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="hooks",
-        description="Antigravity (.agents/hooks.json) hook handlers for groundhog-agency.",
+        description="Runtime (.agents/hooks.json) hook handlers for groundhog-agency.",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("pretool", help="Generic PreToolUse dispatcher")
@@ -1500,7 +1503,7 @@ _HANDLERS = {
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for Antigravity hook handlers."""
+    """CLI entrypoint for runtime hook handlers."""
     args = _build_parser().parse_args(argv)
     is_pretool = args.cmd.startswith("pretool")
     try:

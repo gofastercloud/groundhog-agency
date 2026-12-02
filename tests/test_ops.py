@@ -829,7 +829,7 @@ def test_ops_claim_and_ship_accept_harness_and_turns_and_read_agy_turns(
     _git(repo, "commit", "-qam", "telemetry")
 
     (repo / ".agency").mkdir(parents=True)
-    (repo / ".agency" / "agy-turns-ticket-88.json").write_text(
+    (repo / ".agency" / "turns-ticket-88.json").write_text(
         json.dumps({"turns": 12, "label": "t-88", "updatedAt": 100.0}),
         encoding="utf-8",
     )

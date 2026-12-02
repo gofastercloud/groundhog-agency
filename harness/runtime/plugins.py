@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Antigravity global plugin audit and stash helper for groundhog-agency.
+"""Global plugin audit and stash helper for groundhog-agency.
 
 Reduces Turn-1 skill and MCP catalogue token overhead by auditing globally
-installed Antigravity plugins (~/.gemini/config/plugins/ and config.json)
+installed plugins (~/.gemini/config/plugins/ and config.json)
 and stashing heavy or project-specific plugins into ~/.gemini/plugins-stash/
 for per-workspace activation via .agents/plugins.json.
 
@@ -321,7 +321,7 @@ def audit_plugins(config_dir: Path, stash_dir: Path | None = None) -> AuditRepor
 def format_audit_report(report: AuditReport, stash_dir: Path) -> str:
     """Render a concise human-readable Turn-1 plugin overhead report."""
     lines: list[str] = [
-        f"Antigravity global plugins audit ({report.plugins_dir})",
+        f"Global plugins audit ({report.plugins_dir})",
         (
             f"Summary: {report.enabled_count} enabled, {report.disabled_count} disabled | "
             f"{report.total_skills} skills, {report.total_mcp_servers} MCP servers | "
@@ -359,17 +359,17 @@ def format_audit_report(report: AuditReport, stash_dir: Path) -> str:
         joined = " ".join(report.stash_candidates)
         csv = ",".join(report.stash_candidates)
         lines.append(
-            f"  1) Preview stash: python3 .agents/agy_plugins.py stash {joined} --stash-dir {stash_display}"
+            f"  1) Preview stash: python3 .agents/plugins.py stash {joined} --stash-dir {stash_display}"
         )
-        lines.append(f"  2) Apply stash:   python3 .agents/agy_plugins.py stash {joined} --apply")
-        lines.append(f"  3) Scope a repo:  python3 install.py /path/to/repo --agy-plugins {csv}")
+        lines.append(f"  2) Apply stash:   python3 .agents/plugins.py stash {joined} --apply")
+        lines.append(f"  3) Scope a repo:  python3 install.py /path/to/repo --plugins {csv}")
     else:
         lines.append("  Stash candidates: (none — global overhead is already lightweight)")
     return "\n".join(lines)
 
 
 def plugins_json_snippet(plugins: Sequence[str], stash_dir_str: str) -> dict[str, object]:
-    """Return Antigravity's `.agents/plugins.json` schema for the given plugin list."""
+    """Return the `.agents/plugins.json` schema for the given plugin list."""
     return {
         "entries": [
             {
@@ -522,7 +522,7 @@ def format_stash_plan(plan: StashPlan) -> str:
     lines.append(json.dumps(plan.snippet, indent=2, ensure_ascii=False))
     csv = ",".join(mv.name for mv in plan.moves)
     lines.append("")
-    lines.append(f"Or generate via installer: python3 install.py /path/to/repo --agy-plugins {csv}")
+    lines.append(f"Or generate via installer: python3 install.py /path/to/repo --plugins {csv}")
     if not plan.applied:
         lines.append("Re-run with --apply to execute these moves.")
     return "\n".join(lines)
@@ -533,7 +533,7 @@ def _build_parser() -> argparse.ArgumentParser:
     common.add_argument(
         "--config-dir",
         default=str(DEFAULT_CONFIG_DIR),
-        help=f"Antigravity config directory (default: {DEFAULT_CONFIG_DIR})",
+        help=f"Plugin config directory (default: {DEFAULT_CONFIG_DIR})",
     )
     common.add_argument(
         "--stash-dir",
@@ -542,7 +542,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     parser = argparse.ArgumentParser(
-        description="Audit global Antigravity plugins and stash heavy plugins for per-workspace scoping."
+        description="Audit global plugins and stash heavy plugins for per-workspace scoping."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

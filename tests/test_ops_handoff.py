@@ -210,7 +210,7 @@ def test_handoff_non_antigravity_exits_0(
     out = json.loads(capsys.readouterr().out)
     assert out == {
         "spawned": False,
-        "runtime": "non-antigravity",
+        "runtime": "standalone",
         "status_path": str(status),
         "reason": (
             "ANTIGRAVITY_LS_ADDRESS/ANTIGRAVITY_CSRF_TOKEN not set; start a fresh session from STATUS.md"
@@ -297,7 +297,7 @@ def test_handoff_local_http_200_spawns_and_updates_guard_state(
         # Seed existing guard state to verify existing keys are preserved.
         agency = tmp_path / ".agency"
         agency.mkdir(mode=0o700)
-        guard_file = agency / "agy-guards-conv_old-1.json"
+        guard_file = agency / "guards-conv_old-1.json"
         guard_file.write_text(
             json.dumps({"ctx_warned": True, "cold_resume_steps": ["4"]}),
             encoding="utf-8",
