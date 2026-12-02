@@ -338,3 +338,66 @@ def test_install_copies_board_ui_for_agents_and_claude(
     assert (repo / ".claude" / "hooks" / "board_ui.py").is_file()
     assert ".agents/board_ui.py" in res.written
     assert ".claude/hooks/board_ui.py" in res.written
+
+
+def _free_loopback_port() -> int:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def test_board_daemon_lifecycle_and_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    board_ui = _load("board_ui_daemon_test", BOARD_UI_PATH)
+    agency = tmp_path / ".agency"
+    port = _free_loopback_port()
+
+    assert board_ui.daemon_status(agency_dir=agency)["running"] is False
+    assert board_ui.main(["status", "--agency-dir", str(agency)]) == 1
+    assert "stopped" in capsys.readouterr().out
+
+    try:
+        started = board_ui.start_daemon(port=port, agency_dir=agency)
+        assert started["running"] is True
+        assert started["already_running"] is False
+        assert started["port"] == port
+        assert started["url"] == f"http://127.0.0.1:{port}/"
+        assert (agency / "board.pid").is_file()
+        assert (agency / "board.log").is_file()
+
+        # Idempotent re-start returns already_running=True with same PID.
+        again = board_ui.start_daemon(port=port, agency_dir=agency)
+        assert again["running"] is True
+        assert again["already_running"] is True
+        assert again["pid"] == started["pid"]
+
+        # Verify live HTTP endpoint responds on loopback.
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/board", timeout=3) as resp:
+            assert resp.status == 200
+            payload = json.loads(resp.read().decode("utf-8"))
+            assert payload["counts"]["total"] == 0
+
+        # CLI status reports running.
+        assert board_ui.main(["status", "--agency-dir", str(agency)]) == 0
+        assert f"http://127.0.0.1:{port}/" in capsys.readouterr().out
+
+        # CLI down stops daemon cleanly and removes board.pid.
+        assert board_ui.main(["down", "--agency-dir", str(agency)]) == 0
+        assert "stopped" in capsys.readouterr().out
+        assert not (agency / "board.pid").exists()
+        assert board_ui.daemon_status(agency_dir=agency)["running"] is False
+    finally:
+        board_ui.stop_daemon(agency_dir=agency)
+
+
+def test_board_daemon_status_prunes_stale_pid_file(tmp_path: Path) -> None:
+    board_ui = _load("board_ui_stale_pid_test", BOARD_UI_PATH)
+    agency = tmp_path / ".agency"
+    agency.mkdir(parents=True)
+    pid_file = agency / "board.pid"
+    pid_file.write_text(json.dumps({"pid": 999999, "port": 59999}), encoding="utf-8")
+
+    st = board_ui.daemon_status(agency_dir=agency)
+    assert st["running"] is False
+    assert not pid_file.exists()
