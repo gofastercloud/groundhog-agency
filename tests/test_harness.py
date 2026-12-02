@@ -1052,6 +1052,109 @@ def test_link_bin_wrappers_installs_executable_scripts_into_local_bin(
         assert installer.BIN_WRAPPER_MARKER in text
 
 
+def test_link_bin_wrappers_resolves_repo_local_tools_first(tmp_path: Path) -> None:
+    local_bin = tmp_path / "bin"
+    done = installer.link_bin_wrappers(bin_dir=local_bin)
+    assert len(done) == len(installer.BIN_WRAPPERS)
+
+    tool_expectations = {
+        "agency-ops": ("ops.py", "usage: agency-ops"),
+        "agency-kb": ("kb.py", "usage: kb"),
+        "agency-gtq": ("gtq.py", "usage: gtq"),
+        "agency-board": ("board_ui.py", "usage: agency-board"),
+    }
+
+    # Verify generated shim contents for tool wrappers and agency-install.
+    for name, script in installer.BIN_WRAPPERS:
+        text = (local_bin / name).read_text(encoding="utf-8")
+        assert "harness/.claude/hooks/" not in text
+        if name == "agency-install":
+            assert "git rev-parse --show-toplevel" not in text
+            assert f'exec python3 -I "{ROOT / "install.py"}" "$@"' in text
+        else:
+            tool_filename, _ = tool_expectations[name]
+            assert script == HARNESS / "tools" / tool_filename
+            assert "git rev-parse --show-toplevel" in text
+            assert f".agents/{tool_filename}" in text
+            assert f'exec python3 -I "{script}" "$@"' in text
+
+    # (a) Git repo with regular non-symlink .agents/<tool>.py (root and subdir).
+    repo_with_tools = tmp_path / "repo-with-tools"
+    repo_with_tools.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo_with_tools, check=True)
+    agents_dir = repo_with_tools / ".agents"
+    agents_dir.mkdir()
+    for tool_filename, _ in tool_expectations.values():
+        (agents_dir / tool_filename).write_text(
+            "import json, sys\nprint(json.dumps({'tool': sys.argv[0], 'args': sys.argv[1:]}))\n",
+            encoding="utf-8",
+        )
+    # Even if .agents/install.py exists, agency-install must still exec <HERE>/install.py.
+    (agents_dir / "install.py").write_text("print('LOCAL_INSTALL_SHOULD_NOT_RUN')\n", encoding="utf-8")
+    subdir = repo_with_tools / "nested" / "sub"
+    subdir.mkdir(parents=True)
+
+    # (b) Git repo without .agents/<tool>.py, plus a repo with symlinked .agents/<tool>.py.
+    repo_without_tools = tmp_path / "repo-without-tools"
+    repo_without_tools.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo_without_tools, check=True)
+
+    repo_symlink_tools = tmp_path / "repo-symlink-tools"
+    repo_symlink_tools.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo_symlink_tools, check=True)
+    (repo_symlink_tools / ".agents").mkdir()
+    symlink_target = tmp_path / "outside-target.py"
+    symlink_target.write_text("print('SYMLINK_SHOULD_NOT_RUN')\n", encoding="utf-8")
+    for tool_filename, _ in tool_expectations.values():
+        (repo_symlink_tools / ".agents" / tool_filename).symlink_to(symlink_target)
+
+    # (c) Outside a git repo (ceiling stops git from discovering any parent repo).
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    run_env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(tmp_path)}
+
+    for name, (tool_filename, help_marker) in tool_expectations.items():
+        shim = str(local_bin / name)
+        expected_local = str((agents_dir / tool_filename).resolve())
+
+        for cwd in (repo_with_tools, subdir):
+            res = subprocess.run(
+                [shim, "--flag", "arg with spaces"],
+                cwd=cwd,
+                env=run_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload = json.loads(res.stdout)
+            assert Path(payload["tool"]).resolve() == Path(expected_local)
+            assert payload["args"] == ["--flag", "arg with spaces"]
+
+        for fallback_cwd in (repo_without_tools, repo_symlink_tools, outside_dir):
+            res = subprocess.run(
+                [shim, "--help"],
+                cwd=fallback_cwd,
+                env=run_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert help_marker in res.stdout
+            assert "SYMLINK_SHOULD_NOT_RUN" not in res.stdout
+
+    for cwd in (repo_with_tools, outside_dir):
+        res = subprocess.run(
+            [str(local_bin / "agency-install"), "--help"],
+            cwd=cwd,
+            env=run_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "usage: install.py" in res.stdout
+        assert "LOCAL_INSTALL_SHOULD_NOT_RUN" not in res.stdout
+
+
 def test_hooks_and_installer_parse_with_python39_syntax() -> None:
     targets = [
         ROOT / "install.py",
