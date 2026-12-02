@@ -613,6 +613,28 @@ def link_user_skills(*, dry: bool = False) -> list[str]:
     return done
 
 
+def _bin_wrapper_body(script: Path) -> bytes:
+    """Return the bash shim body for a global ~/.local/bin/agency-* wrapper."""
+    lines = [
+        "#!/usr/bin/env bash",
+        f"{BIN_WRAPPER_MARKER} — do not edit directly.",
+        "set -euo pipefail",
+    ]
+    if script.parent == HARNESS / "tools":
+        lines.extend(
+            [
+                'if root="$(git rev-parse --show-toplevel 2>/dev/null)" && [ -n "$root" ]; then',
+                f'    local_tool="$root/.agents/{script.name}"',
+                '    if [ -f "$local_tool" ] && [ ! -L "$local_tool" ]; then',
+                '        exec python3 -I "$local_tool" "$@"',
+                "    fi",
+                "fi",
+            ]
+        )
+    lines.append(f'exec python3 -I "{script}" "$@"')
+    return ("\n".join(lines) + "\n").encode()
+
+
 def link_bin_wrappers(*, dry: bool = False, bin_dir: Path | None = None) -> list[str]:
     """Install executable ~/.local/bin/agency-* wrappers pointing at harness/tools/ and install.py."""
     home = Path.home()
@@ -636,14 +658,8 @@ def link_bin_wrappers(*, dry: bool = False, bin_dir: Path | None = None) -> list
         target_dir.mkdir(parents=True, exist_ok=True)
     for name, script in BIN_WRAPPERS:
         dst = target_dir / name
-        body = (
-            "#!/usr/bin/env bash\n"
-            f"{BIN_WRAPPER_MARKER} — do not edit directly.\n"
-            "set -euo pipefail\n"
-            f'exec python3 -I "{script}" "$@"\n'
-        ).encode()
         if not dry:
-            _write_atomic(dst, body)
+            _write_atomic(dst, _bin_wrapper_body(script))
             dst.chmod(0o755)
         done.append(str(dst))
     return done
