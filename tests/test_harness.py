@@ -79,9 +79,10 @@ def test_next_and_next_all_skills_route_workflows_and_cascade_models() -> None:
         assert "run_workflow" in text, name
         assert ".agents/workflows/next_batch.py" in text, name
         assert "agency-ops" in text, name
+        assert "concurrency" in text, name
         for step in ("pick", "pack", "precheck", "ship"):
             assert step in text, f"{name}/SKILL.md missing {step!r}"
-        for token in ("flash", "haiku", "low", "retry"):
+        for token in ("flash", "inherit", "pro", "retry"):
             assert token in text, f"{name}/SKILL.md missing {token!r}"
 
 
@@ -132,9 +133,8 @@ def test_every_label_used_is_created_by_the_installer() -> None:
 
 def test_next_claims_tickets_and_uses_agent_git_tools() -> None:
     text = (HARNESS / "core" / "skills" / "next" / "SKILL.md").read_text()
-    assert "--author <owner>" in text
     assert "agent-gh" in text and "agent-git" in text
-    assert "--remove-label ready-for-agent --add-label in-progress" in text
+    assert "ready-for-agent" in text and "in-progress" in text
     assert "ready-for-agent,needs-human" not in (HARNESS / "core" / "orchestrator.md").read_text()
 
 
@@ -577,7 +577,6 @@ def test_harness_cli_commands_are_allowlist_friendly() -> None:
 
 def test_roles_and_skills_enforce_bare_allowlist_clis() -> None:
     next_skill = (HARNESS / "core" / "skills" / "next" / "SKILL.md").read_text(encoding="utf-8")
-    assert "agent-gh issue view <N> --json body -q .body" in next_skill
     assert "| grep" not in next_skill
     assert "agency-gtq verdict" in next_skill
 
@@ -644,7 +643,7 @@ def test_shared_skills_do_not_hardcode_claude_hooks() -> None:
 def test_frontend_design_skill_is_auto_applied_on_ui_work() -> None:
     orchestrator = (HARNESS / "core" / "orchestrator.md").read_text(encoding="utf-8")
     assert ".agents/skills/frontend-design/SKILL.md" in orchestrator
-    assert ".claude/skills/frontend-design/SKILL.md" in orchestrator
+    assert ".claude/skills/frontend-design/SKILL.md" not in orchestrator
     assert "brief" in orchestrator.lower()
 
     for rel in (
@@ -1027,19 +1026,142 @@ def test_link_bin_wrappers_installs_executable_scripts_into_local_bin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    wrapper_map = dict(installer.BIN_WRAPPERS)
+    assert wrapper_map["agency-ops"] == HARNESS / "tools" / "ops.py"
+    assert wrapper_map["agency-board"] == HARNESS / "tools" / "board_ui.py"
+    for name, script in installer.BIN_WRAPPERS:
+        assert script.is_file(), f"BIN_WRAPPERS target missing for {name}: {script}"
+
     dry_done = installer.link_bin_wrappers(dry=True)
     assert len(dry_done) == len(installer.BIN_WRAPPERS)
     assert not (tmp_path / ".local" / "bin").exists()
 
+    # Pre-existing Groundhog-managed wrapper pointing at legacy
+    # harness/.claude/hooks/ops.py is upgraded cleanly.
+    local_bin = tmp_path / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    legacy_ops = local_bin / "agency-ops"
+    legacy_ops.write_text(
+        "#!/usr/bin/env bash\n"
+        "# Managed by Groundhog (ansible/roles/agency) — do not edit directly.\n"
+        "set -euo pipefail\n"
+        'exec python3 -I /legacy/harness/.claude/hooks/ops.py "$@"\n',
+        encoding="utf-8",
+    )
+
     done = installer.link_bin_wrappers()
     assert len(done) == len(installer.BIN_WRAPPERS)
     for name, script in installer.BIN_WRAPPERS:
-        wrapper = tmp_path / ".local" / "bin" / name
+        wrapper = local_bin / name
         assert wrapper.is_file()
         assert os.access(wrapper, os.X_OK)
         text = wrapper.read_text(encoding="utf-8")
         assert str(script) in text
+        assert "harness/.claude/hooks/" not in text
         assert installer.BIN_WRAPPER_MARKER in text
+
+
+def test_link_bin_wrappers_resolves_repo_local_tools_first(tmp_path: Path) -> None:
+    local_bin = tmp_path / "bin"
+    done = installer.link_bin_wrappers(bin_dir=local_bin)
+    assert len(done) == len(installer.BIN_WRAPPERS)
+
+    tool_expectations = {
+        "agency-ops": ("ops.py", "usage: agency-ops"),
+        "agency-kb": ("kb.py", "usage: kb"),
+        "agency-gtq": ("gtq.py", "usage: gtq"),
+        "agency-board": ("board_ui.py", "usage: agency-board"),
+    }
+
+    # Verify generated shim contents for tool wrappers and agency-install.
+    for name, script in installer.BIN_WRAPPERS:
+        text = (local_bin / name).read_text(encoding="utf-8")
+        assert "harness/.claude/hooks/" not in text
+        if name == "agency-install":
+            assert "git rev-parse --show-toplevel" not in text
+            assert f'exec python3 -I "{ROOT / "install.py"}" "$@"' in text
+        else:
+            tool_filename, _ = tool_expectations[name]
+            assert script == HARNESS / "tools" / tool_filename
+            assert "git rev-parse --show-toplevel" in text
+            assert f".agents/{tool_filename}" in text
+            assert f'exec python3 -I "{script}" "$@"' in text
+
+    # (a) Git repo with regular non-symlink .agents/<tool>.py (root and subdir).
+    repo_with_tools = tmp_path / "repo-with-tools"
+    repo_with_tools.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo_with_tools, check=True)
+    agents_dir = repo_with_tools / ".agents"
+    agents_dir.mkdir()
+    for tool_filename, _ in tool_expectations.values():
+        (agents_dir / tool_filename).write_text(
+            "import json, sys\nprint(json.dumps({'tool': sys.argv[0], 'args': sys.argv[1:]}))\n",
+            encoding="utf-8",
+        )
+    # Even if .agents/install.py exists, agency-install must still exec <HERE>/install.py.
+    (agents_dir / "install.py").write_text("print('LOCAL_INSTALL_SHOULD_NOT_RUN')\n", encoding="utf-8")
+    subdir = repo_with_tools / "nested" / "sub"
+    subdir.mkdir(parents=True)
+
+    # (b) Git repo without .agents/<tool>.py, plus a repo with symlinked .agents/<tool>.py.
+    repo_without_tools = tmp_path / "repo-without-tools"
+    repo_without_tools.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo_without_tools, check=True)
+
+    repo_symlink_tools = tmp_path / "repo-symlink-tools"
+    repo_symlink_tools.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo_symlink_tools, check=True)
+    (repo_symlink_tools / ".agents").mkdir()
+    symlink_target = tmp_path / "outside-target.py"
+    symlink_target.write_text("print('SYMLINK_SHOULD_NOT_RUN')\n", encoding="utf-8")
+    for tool_filename, _ in tool_expectations.values():
+        (repo_symlink_tools / ".agents" / tool_filename).symlink_to(symlink_target)
+
+    # (c) Outside a git repo (ceiling stops git from discovering any parent repo).
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    run_env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(tmp_path)}
+
+    for name, (tool_filename, help_marker) in tool_expectations.items():
+        shim = str(local_bin / name)
+        expected_local = str((agents_dir / tool_filename).resolve())
+
+        for cwd in (repo_with_tools, subdir):
+            res = subprocess.run(
+                [shim, "--flag", "arg with spaces"],
+                cwd=cwd,
+                env=run_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload = json.loads(res.stdout)
+            assert Path(payload["tool"]).resolve() == Path(expected_local)
+            assert payload["args"] == ["--flag", "arg with spaces"]
+
+        for fallback_cwd in (repo_without_tools, repo_symlink_tools, outside_dir):
+            res = subprocess.run(
+                [shim, "--help"],
+                cwd=fallback_cwd,
+                env=run_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert help_marker in res.stdout
+            assert "SYMLINK_SHOULD_NOT_RUN" not in res.stdout
+
+    for cwd in (repo_with_tools, outside_dir):
+        res = subprocess.run(
+            [str(local_bin / "agency-install"), "--help"],
+            cwd=cwd,
+            env=run_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "usage: install.py" in res.stdout
+        assert "LOCAL_INSTALL_SHOULD_NOT_RUN" not in res.stdout
 
 
 def test_hooks_and_installer_parse_with_python39_syntax() -> None:
@@ -1059,11 +1181,10 @@ def test_invisible_auto_handoff_docs_and_skill_contract() -> None:
     assert "python3 -I .agents/ops.py handoff" in handoff_skill
     assert "ConversationService/CreateConversation" in handoff_skill
     assert "spawned: false" in handoff_skill
-    assert "non-antigravity" in handoff_skill
 
     orchestrator = (HARNESS / "core" / "orchestrator.md").read_text(encoding="utf-8")
     assert "agency-ops handoff" in orchestrator
-    assert "Antigravity" in orchestrator and "context ceiling" in orchestrator.lower()
+    assert "context ceiling" in orchestrator.lower()
 
     usage = (ROOT / "USAGE.md").read_text(encoding="utf-8")
     assert "agency-ops handoff" in usage
@@ -1272,9 +1393,7 @@ def test_medium_default_model_tiering_and_50k_rule() -> None:
         lower = text.lower()
         assert "medium" in lower, f"{path.relative_to(ROOT)} missing medium default"
         assert "inherit" in lower, f"{path.relative_to(ROOT)} missing inherit"
-        assert "flash" in lower and ("haiku" in lower or "low" in lower), (
-            f"{path.relative_to(ROOT)} missing flash/low"
-        )
+        assert "flash" in lower, f"{path.relative_to(ROOT)} missing flash"
         assert "/spec" in text and "/architect" in text, (
             f"{path.relative_to(ROOT)} missing /spec and /architect"
         )
@@ -2045,3 +2164,61 @@ def test_self_check_runs_drift_check_without_vendors(
     assert rc == 0
     assert seen == [installer.HERE]
     assert "ok: no drift" in out
+
+
+def test_skills_single_runtime_and_token_budget() -> None:
+    skill_paths = sorted((HARNESS / "core" / "skills").glob("*/SKILL.md"))
+    assert len(skill_paths) == 9
+    forbidden_re = re.compile(
+        r"##\s*Routing by runtime|\bclaude\b|\bcodex\b|\.claude/|\bhaiku\b|\bAskUserQuestion\b",
+        re.IGNORECASE,
+    )
+    total_words = 0
+    for path in skill_paths:
+        text = path.read_text(encoding="utf-8")
+        assert not forbidden_re.search(text), f"{path.relative_to(ROOT)} still has multi-vendor routing/terms"
+        total_words += len(text.split())
+
+    # Baseline across harness/core/skills/*/SKILL.md was 4,545 words; require >=25% reduction.
+    assert total_words <= 3408, f"skill word count {total_words} exceeds 3408 (>=25% reduction)"
+
+    next_text = (HARNESS / "core" / "skills" / "next" / "SKILL.md").read_text(encoding="utf-8")
+    assert "concurrency" in next_text and "2" in next_text
+    for name in ("next-all", "full-auto"):
+        text = (HARNESS / "core" / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+        assert "concurrency" in text and "4" in text and "6" in text, name
+
+    spec_text = (HARNESS / "core" / "skills" / "spec" / "SKILL.md").read_text(encoding="utf-8")
+    assert "ask_question" in spec_text
+
+
+def test_roles_orchestrator_and_templates_vendor_clean_and_preserve_invariants() -> None:
+    targets = [
+        HARNESS / "core" / "orchestrator.md",
+        HARNESS / "core" / "roles" / "implementer.md",
+        HARNESS / "core" / "roles" / "reviewer.md",
+        HARNESS / "core" / "roles" / "scout.md",
+        HARNESS / "core" / "roles" / "researcher.md",
+        HARNESS / "templates" / "agents-block.md",
+        HARNESS / "templates" / "ticket.md",
+    ]
+    vendor_re = re.compile(r"agy|antigravity|claude|codex|\.claude/", re.IGNORECASE)
+    for path in targets:
+        text = path.read_text(encoding="utf-8")
+        match = vendor_re.search(text)
+        assert match is None, f"{path.relative_to(ROOT)} contains vendor ref {match.group(0)!r}"
+
+    for path in (
+        HARNESS / "core" / "orchestrator.md",
+        HARNESS / "core" / "roles" / "implementer.md",
+        HARNESS / "core" / "roles" / "reviewer.md",
+        HARNESS / "templates" / "agents-block.md",
+    ):
+        text = path.read_text(encoding="utf-8")
+        assert ".ws/t-<N>" in text, path
+        assert "vcs-blind" in text.lower(), path
+        assert "250" in text, path
+        assert "frontend-design" in text, path
+
+    scout_text = (HARNESS / "core" / "roles" / "scout.md").read_text(encoding="utf-8")
+    assert "250" in scout_text

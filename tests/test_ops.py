@@ -757,6 +757,21 @@ def test_ship_ws_fallback_triggers_and_cleanup(
             return _proc(json.dumps({"ref": "refs/heads/agent/implementer/t-140-fallback-graphql-error"}))
         if trigger == "graphql_error" and name == "agent-gh" and cmd[1:3] == ["api", "graphql"]:
             return _proc(json.dumps({"errors": [{"message": "mutation unavailable"}]}))
+        if name == "agent-git" and cmd[1] == "commit":
+            assert "-c" not in cmd
+            return real_run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=groundhog-agent",
+                    "-c",
+                    "user.email=agent@groundhog.local",
+                    "-c",
+                    "commit.gpgsign=false",
+                    *cmd[1:],
+                ],
+                **kwargs,  # type: ignore[arg-type]
+            )
         if name == "agent-git" and cmd[1] == "push":
             push_cwds.append(Path(str(kwargs.get("cwd"))))
             return _proc("")
@@ -1072,3 +1087,210 @@ def test_ship_falls_back_when_auto_merge_is_not_allowed(
     board = ops._load_board()
     assert board is not None
     assert board.list_active_tickets("alice/demo-repo", agency_dir=agency) == set()
+
+
+def test_commit_ws_git_fallback_uses_agent_git_without_config_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ops = _load_ops()
+    ws_mod = _load_workspace()
+    repo = _make_repo(tmp_path)
+
+    created = ws_mod.create_workspace(repo, 171)
+    ws_dir = Path(created["ws_dir"])
+    (ws_dir / "app.py").write_text("x = 171\n", encoding="utf-8")
+    ws_diff = ws_mod.diff_workspace(repo, ws_dir)
+
+    key_path = tmp_path / "agent_sign_ed25519"
+    key_path.write_text("PRIVATE\n", encoding="utf-8")
+    Path(f"{key_path}.pub").write_text("ssh-ed25519 AAAA\n", encoding="utf-8")
+    monkeypatch.setenv("GROUNDHOG_AGENT_SIGN_KEY", str(key_path))
+
+    real_run = subprocess.run
+    observed: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if Path(cmd[0]).name == "agent-git":
+            observed.append(cmd)
+            if cmd[1] == "commit":
+                return real_run(
+                    [
+                        "git",
+                        "-c",
+                        "user.name=groundhog-agent",
+                        "-c",
+                        "user.email=agent@groundhog.local",
+                        "-c",
+                        "commit.gpgsign=false",
+                        *cmd[1:],
+                    ],
+                    **kwargs,  # type: ignore[arg-type]
+                )
+            if cmd[1] == "push":
+                return _proc("")
+        return real_run(cmd, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ops.subprocess, "run", fake_run)
+    ops._commit_ws_git_fallback(
+        "/usr/local/bin/agent-git",
+        repo,
+        "alice/demo-repo",
+        "agent/implementer/t-171-sign",
+        str(ws_diff["base_commit"]),
+        "Sign fallback (#171)",
+        ws_dir,
+        ws_diff,
+    )
+
+    assert observed == [
+        ["/usr/local/bin/agent-git", "commit", "-q", "-m", "Sign fallback (#171)"],
+        ["/usr/local/bin/agent-git", "push", "-u", "origin", "agent/implementer/t-171-sign"],
+    ]
+
+
+@pytest.mark.parametrize("source", ["env", "default_home"])
+def test_commit_ws_git_fallback_plain_git_signs_with_agent_ssh_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    ops = _load_ops()
+    ws_mod = _load_workspace()
+    repo = _make_repo(tmp_path)
+
+    created = ws_mod.create_workspace(repo, 172)
+    ws_dir = Path(created["ws_dir"])
+    (ws_dir / "app.py").write_text("x = 172\n", encoding="utf-8")
+    ws_diff = ws_mod.diff_workspace(repo, ws_dir)
+
+    fake_home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(fake_home))
+    if source == "env":
+        key_path = tmp_path / "custom_agent_ed25519"
+        monkeypatch.setenv("GROUNDHOG_AGENT_SIGN_KEY", str(key_path))
+    else:
+        monkeypatch.delenv("GROUNDHOG_AGENT_SIGN_KEY", raising=False)
+        key_path = fake_home / ".config" / "groundhog" / "agent_sign_ed25519"
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    key_path.write_text("PRIVATE\n", encoding="utf-8")
+    Path(f"{key_path}.pub").write_text("ssh-ed25519 AAAA\n", encoding="utf-8")
+
+    real_run = subprocess.run
+    commit_cmds: list[list[str]] = []
+    push_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "commit" in cmd:
+            commit_cmds.append(cmd)
+            return _proc("")
+        if "push" in cmd:
+            push_cmds.append(cmd)
+            return _proc("")
+        return real_run(cmd, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ops.subprocess, "run", fake_run)
+    ops._commit_ws_git_fallback(
+        "git",
+        repo,
+        "alice/demo-repo",
+        "agent/implementer/t-172-sign",
+        str(ws_diff["base_commit"]),
+        "Sign with SSH key (#172)",
+        ws_dir,
+        ws_diff,
+    )
+
+    assert commit_cmds == [
+        [
+            "git",
+            "-c",
+            "user.name=groundhog-agent",
+            "-c",
+            "user.email=agent@groundhog.local",
+            "-c",
+            "gpg.format=ssh",
+            "-c",
+            f"user.signingkey={key_path}",
+            "-c",
+            "commit.gpgsign=true",
+            "-c",
+            "tag.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "Sign with SSH key (#172)",
+        ]
+    ]
+    assert push_cmds == [["git", "push", "-u", "origin", "agent/implementer/t-172-sign"]]
+
+
+@pytest.mark.parametrize("case", ["no_key", "missing_pub", "missing_priv", "bad_env"])
+def test_commit_ws_git_fallback_plain_git_unsigned_when_key_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    ops = _load_ops()
+    ws_mod = _load_workspace()
+    repo = _make_repo(tmp_path)
+
+    created = ws_mod.create_workspace(repo, 173)
+    ws_dir = Path(created["ws_dir"])
+    (ws_dir / "app.py").write_text("x = 173\n", encoding="utf-8")
+    ws_diff = ws_mod.diff_workspace(repo, ws_dir)
+
+    fake_home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(fake_home))
+    default_key = fake_home / ".config" / "groundhog" / "agent_sign_ed25519"
+    monkeypatch.delenv("GROUNDHOG_AGENT_SIGN_KEY", raising=False)
+
+    if case == "missing_pub":
+        default_key.parent.mkdir(parents=True, exist_ok=True)
+        default_key.write_text("PRIVATE\n", encoding="utf-8")
+    elif case == "missing_priv":
+        default_key.parent.mkdir(parents=True, exist_ok=True)
+        Path(f"{default_key}.pub").write_text("ssh-ed25519 AAAA\n", encoding="utf-8")
+    elif case == "bad_env":
+        default_key.parent.mkdir(parents=True, exist_ok=True)
+        default_key.write_text("PRIVATE\n", encoding="utf-8")
+        Path(f"{default_key}.pub").write_text("ssh-ed25519 AAAA\n", encoding="utf-8")
+        monkeypatch.setenv("GROUNDHOG_AGENT_SIGN_KEY", str(tmp_path / "missing_key"))
+
+    real_run = subprocess.run
+    commit_cmds: list[list[str]] = []
+    push_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "commit" in cmd:
+            commit_cmds.append(cmd)
+        if "push" in cmd:
+            push_cmds.append(cmd)
+            return _proc("")
+        return real_run(cmd, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ops.subprocess, "run", fake_run)
+    ops._commit_ws_git_fallback(
+        "git",
+        repo,
+        "alice/demo-repo",
+        "agent/implementer/t-173-unsigned",
+        str(ws_diff["base_commit"]),
+        "Unsigned fallback (#173)",
+        ws_dir,
+        ws_diff,
+    )
+
+    assert commit_cmds == [
+        [
+            "git",
+            "-c",
+            "user.name=groundhog-agent",
+            "-c",
+            "user.email=agent@groundhog.local",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "Unsigned fallback (#173)",
+        ]
+    ]
+    assert push_cmds == [["git", "push", "-u", "origin", "agent/implementer/t-173-unsigned"]]

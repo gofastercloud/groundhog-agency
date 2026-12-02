@@ -4,19 +4,13 @@ description: Run a post-build retrospective, log reusable patterns, library note
 argument-hint: "[optional scope or spec #N]"
 ---
 
-Run a concise retrospective after a `/next-all` run, completed spec, or repeated reviewer failure so learnings carry over across projects. Always invoke allowlisted commands (`agent-git`, `agent-gh`, `agency-kb`, `agency-gtq`, `agency-install`) as bare standalone commands — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full binary paths (`/abs/path/.local/bin/...` or `~/.local/bin/...`).
+Run a concise retrospective after `/next-all`, a completed spec, or repeated reviewer failures. Invoke allowlisted commands (`agent-git`, `agent-gh`, `agency-kb`, `agency-gtq`, `agency-install`) as bare standalone commands — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&`, `$(...)`, `VAR=`, or full paths.
 
-1. **Gather signals:**
-   - Read `STATUS.md` and recent merged PRs (`agent-gh pr list --state merged --limit 10` or `gh pr list --state merged --limit 10`).
-   - Run bare `agency-gtq metrics` (falling back to `python3 .agents/gtq.py metrics` only when `agency-gtq` is absent) to see first-pass reviewer rate, retries, and `.agency/verdicts.csv` failure reasons.
-2. **Distil concrete learnings (3–6 max, no fluff):**
-   - **Patterns (`--kind pattern`):** architectures, test strategies, or workflows that worked cleanly.
-   - **Libraries (`--kind library`):** libraries/CLIs that were easy (or painful) to work with, including exact versions/gotchas.
-   - **Pitfalls (`--kind pitfall`):** causes of reviewer `FAIL`s, flaky tests, or subtle bugs to avoid next time.
-   - **Project retro (`--kind retro`):** 1 short summary of this build block (what shipped, first-pass rate, key takeaway).
-3. **Save to the cross-project knowledge base** (defaults to `~/.agency-kb/` — prefer bare standalone `agency-kb` calls such as `agency-kb add`, `agency-kb search`, and `agency-kb list`, falling back to `python3 .agents/kb.py` only when `agency-kb` is absent):
+1. **Gather signals:** read `STATUS.md`, list recent merged PRs (`agent-gh pr list --state merged --limit 10`), and run bare `agency-gtq metrics` (`python3 .agents/gtq.py metrics` fallback) for first-pass rate and `.agency/verdicts.csv` failure reasons.
+2. **Distil 3–6 concrete learnings** across `--kind pattern` (architectures/test strategies), `library` (CLI/library versions & gotchas), `pitfall` (reviewer `FAIL` causes/flaky bugs), and `retro` (1 build-block summary).
+3. **Save to KB (`~/.agency-kb/`)** with bare `agency-kb` (`python3 .agents/kb.py` fallback):
    ```
    agency-kb add --kind <kind> --title "<short title>" --tags "<tag1,tag2>" --project "<repo-name>" --body "<concise markdown>"
    ```
-4. **Propose repo rule updates (optional):** if a pitfall is specific to this repo and happened more than once, propose a 1-line addition to `AGENTS.md` for the maintainer to approve — never edit `AGENTS.md` without approval.
-5. **Report** in ≤6 lines what was added to the knowledge base and the repo's current first-pass rate.
+4. **Propose rule updates (optional):** suggest a 1-line `AGENTS.md` addition for repeated repo pitfalls — never edit `AGENTS.md` without approval.
+5. **Report** in ≤6 lines what was saved and the current first-pass rate.

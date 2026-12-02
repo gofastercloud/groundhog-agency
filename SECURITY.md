@@ -65,7 +65,7 @@ Every Claude Code tool call (`matcher: "*"`) passes through `.claude/hooks/gtq.p
   - `-c` and `--config-env` git config overrides before `push`,
   - pushes targeting the default branch (`origin/HEAD`, `main`, or `master`),
   - any branch whose `origin/<default>...<branch>` diff fails `gtq.diff_problems()`:
-    - **Root-anchored (`^`) `DIFF_PROTECTED_PATH` entries**: `.claude/` (excluding `.claude/worktrees/`), `.agents/`, `.git/` (not `.git*`, so `.gitignore` and `.gitattributes` remain allowed), `.github/`, `.agency/`, `.mcp.json`, and `STATUS.md` — allowing nested template sources such as `harness/.claude/` inside `groundhog-agency`.
+    - **Root-anchored (`^`) `DIFF_PROTECTED_PATH` entries**: `.claude/` (excluding `.claude/worktrees/`), `.agents/`, `.git/` (not `.git*`, so `.gitignore` and `.gitattributes` remain allowed), `.github/`, `.agency/`, `.mcp.json`, and `STATUS.md` — allowing nested template sources such as `harness/.claude/` inside `groundhog-agency`. For plugin repositories that ship an MCP server definition, use `mcp_config.json` referenced from `plugin.json` / `.claude-plugin/plugin.json` (e.g. `"mcpServers": "./mcp_config.json"`) so root `.mcp.json` stays unconditionally protected against auto-loaded MCP injection.
     - **Root + nested `DIFF_PROTECTED_PATH` entries**: `AGENTS.md`, `CLAUDE.md`, and `CLAUDE.local.md` remain blocked at both root and nested paths.
     - **Mode/link checks**: symlinks (`120000`), submodules (`160000`), and file-mode changes remain blocked.
 - **GitHub CLI & `agent_gh_denial()` guards**:

@@ -133,10 +133,13 @@ _AGENT_BOX_INFRA_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"(?:^|\b(?:sh|bash|zsh|make):\s*(?:\d+:\s*)?)\S+:\s*command not found\b"
+            r"(?:^|\b(?:sh|bash|zsh|make):\s*(?:\d+:\s*)?)"
+            r"(?:\S+:\s*command not found|command not found:\s*\S+)\b"
             r"|^/bin/(?:sh|bash|dash):\s*\d+:\s*\S+:\s*not found\s*$"
-            r"|^make:\s*\S+:\s*No such file or directory\s*$"
-            r"|\bexec:\s*(?:\"[^\"]+\"|\S+):\s*(?:executable file )?not found\b",
+            r"|^(?:/usr/bin/)?env:\s*[^:\n]+:\s*No such file or directory\s*$"
+            r"|^make:\s*(?:execvp:\s*)?\S+:\s*No such file or directory\s*$"
+            r"|\bexec:\s*(?:\"[^\"]+\"|\S+):\s*"
+            r"(?:(?:executable file\s+)?not found|stat\s+[^:\n]+:\s*no such file or directory)\b",
             re.IGNORECASE | re.MULTILINE,
         ),
         "toolchain unavailable in container",
@@ -491,7 +494,7 @@ def _workspace_diff_problems(ws_diff: dict[str, object]) -> list[str]:
     if isinstance(changed_files, list):
         for path in changed_files:
             if isinstance(path, str) and guards.DIFF_PROTECTED_PATH.search(path):
-                problems.append(f"protected path {path}")
+                problems.append(guards.protected_path_problem(path))
     symlinks = ws_diff.get("symlinks")
     if isinstance(symlinks, list):
         for path in symlinks:
@@ -539,8 +542,10 @@ def _is_agent_box_infra_failure(returncode: int, output: str) -> str | None:
     for pattern, reason in _AGENT_BOX_INFRA_PATTERNS:
         if pattern.search(output):
             return reason
-    if returncode == 127 and "not found" in output.lower():
-        return "toolchain unavailable in container"
+    if returncode == 127:
+        lowered = output.lower()
+        if "not found" in lowered or "no such file or directory" in lowered:
+            return "toolchain unavailable in container"
     return None
 
 

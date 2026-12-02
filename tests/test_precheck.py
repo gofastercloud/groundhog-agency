@@ -377,6 +377,59 @@ def test_agent_box_genuine_not_found_assertion_does_not_fallback() -> None:
     assert precheck._is_agent_box_infra_failure(1, test_err) is None
 
 
+@pytest.mark.parametrize(
+    ("returncode", "output"),
+    [
+        (127, 'exec: "npm": executable file not found in $PATH'),
+        (127, 'exec: "cargo": not found'),
+        (127, "sh: npm: command not found"),
+        (127, "bash: cargo: command not found"),
+        (127, "zsh:1: command not found: go"),
+        (127, "/usr/bin/env: 'node': No such file or directory"),
+        (127, "make: execvp: cargo: No such file or directory"),
+        (2, "make: execvp: cargo: No such file or directory\nmake: *** [Makefile:9: verify] Error 127"),
+        (127, 'exec: "go": stat go: no such file or directory'),
+    ],
+)
+def test_agent_box_exit_127_missing_toolchain_variants_detected(returncode: int, output: str) -> None:
+    precheck = _load()
+    assert precheck._is_agent_box_infra_failure(returncode, output) == "toolchain unavailable in container"
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "E   AssertionError: ValueError: config.json: not found\n1 failed in 0.2s",
+        "E   FileNotFoundError: [Errno 2] No such file or directory: 'foo.txt'\n1 failed in 0.2s",
+        "FileNotFoundError: [Errno 2] No such file or directory: 'foo.txt'",
+    ],
+)
+def test_agent_box_genuine_exit_1_not_found_does_not_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output: str
+) -> None:
+    precheck = _load()
+    assert precheck._is_agent_box_infra_failure(1, output) is None
+
+    monkeypatch.setattr(
+        precheck.shutil,
+        "which",
+        lambda name: "/usr/local/bin/agent-box" if name == "agent-box" else None,
+    )
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1, "", output)
+
+    monkeypatch.setattr(precheck.subprocess, "run", fake_run)
+    ok, runner, tail, notes = precheck._run_verify(tmp_path, "pytest -q")
+    assert ok is False
+    assert runner == "agent-box"
+    assert "not found" in tail.lower() or "no such file or directory" in tail.lower()
+    assert not any("fell back to host" in n for n in notes)
+    assert len(calls) == 1
+
+
 def test_fetches_expected_files_via_agent_gh_and_cleans_up_on_exception(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -668,6 +721,42 @@ def test_agent_box_exec_not_found_triggers_host_fallback(
     assert len(calls) == 2
 
 
+@pytest.mark.parametrize(
+    ("verify_cmd", "stderr"),
+    [
+        ("npm run ci", "/usr/bin/env: 'node': No such file or directory"),
+        ("npm test", "sh: npm: command not found"),
+        ("go test ./...", 'exec: "go": stat go: no such file or directory'),
+        ("cargo test", "make: execvp: cargo: No such file or directory"),
+        ("cargo test", 'exec: "cargo": not found'),
+    ],
+)
+def test_agent_box_missing_toolchain_exit_127_falls_back_with_explicit_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verify_cmd: str, stderr: str
+) -> None:
+    precheck = _load()
+    monkeypatch.setattr(
+        precheck.shutil,
+        "which",
+        lambda name: "/usr/local/bin/agent-box" if name == "agent-box" else None,
+    )
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if Path(cmd[0]).name == "agent-box":
+            return subprocess.CompletedProcess(cmd, 127, "", stderr)
+        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+    monkeypatch.setattr(precheck.subprocess, "run", fake_run)
+    ok, runner, tail, notes = precheck._run_verify(tmp_path, verify_cmd)
+    assert ok is True
+    assert runner == "host"
+    assert tail == ""
+    assert "agent-box unavailable (toolchain unavailable in container); fell back to host" in notes
+    assert len(calls) == 2
+
+
 def test_allow_test_deletion_downgrades_deleted_tests_but_blocks_skips(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -736,3 +825,12 @@ def test_fetch_ticket_metadata_parses_body_and_allow_test_deletion_label(
     assert note is None
     assert body is not None and "tests/test_old.py" in body
     assert "allow-test-deletion" in labels
+
+
+def test_workspace_diff_problems_hints_mcp_config_for_dot_mcp_json() -> None:
+    precheck = _load()
+    problems = precheck._workspace_diff_problems({"changed_files": [".mcp.json", "mcp_config.json"]})
+    assert len(problems) == 1
+    assert problems[0].startswith("protected path .mcp.json (")
+    assert "mcp_config.json" in problems[0]
+    assert "plugin.json" in problems[0]

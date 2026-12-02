@@ -1041,7 +1041,7 @@ def _workspace_diff_problems(ws_diff: dict[str, Any]) -> list[str]:
     problems: list[str] = []
     for path in ws_diff.get("changed_files") or []:
         if guards.DIFF_PROTECTED_PATH.search(path):
-            problems.append(f"protected path {path}")
+            problems.append(guards.protected_path_problem(path))
     for path in ws_diff.get("symlinks") or []:
         problems.append(f"symlink, submodule or mode change: mode 120000 {path}")
     for item in ws_diff.get("mode_changes") or []:
@@ -1161,6 +1161,20 @@ def _https_origin_url(project: Path, slug: str | None) -> str | None:
     return url or None
 
 
+def _agent_sign_key() -> Path | None:
+    """Return Groundhog's agent Ed25519 signing key path when key and `.pub` both exist."""
+    env_path = os.environ.get("GROUNDHOG_AGENT_SIGN_KEY", "").strip()
+    key_path = (
+        Path(env_path).expanduser()
+        if env_path
+        else (Path.home() / ".config" / "groundhog" / "agent_sign_ed25519")
+    )
+    pub_path = Path(f"{key_path}.pub")
+    if key_path.is_file() and pub_path.is_file():
+        return key_path
+    return None
+
+
 def _commit_ws_git_fallback(
     git_bin: str,
     project: Path,
@@ -1190,24 +1204,37 @@ def _commit_ws_git_fallback(
             shutil.copy2(src, dst, follow_symlinks=False)
 
         _run(["git", "add", "-A"], cwd=tmp_repo)
-        _run(
-            [
-                "git",
+        if Path(git_bin).name == "agent-git":
+            commit_cmd = [git_bin, "commit", "-q", "-m", headline]
+        else:
+            sign_key = _agent_sign_key()
+            signing_flags = (
+                [
+                    "-c",
+                    "gpg.format=ssh",
+                    "-c",
+                    f"user.signingkey={sign_key}",
+                    "-c",
+                    "commit.gpgsign=true",
+                    "-c",
+                    "tag.gpgsign=false",
+                ]
+                if sign_key is not None
+                else ["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
+            )
+            commit_cmd = [
+                git_bin,
                 "-c",
                 "user.name=groundhog-agent",
                 "-c",
                 "user.email=agent@groundhog.local",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "tag.gpgsign=false",
+                *signing_flags,
                 "commit",
                 "-q",
                 "-m",
                 headline,
-            ],
-            cwd=tmp_repo,
-        )
+            ]
+        _run(commit_cmd, cwd=tmp_repo)
         problems = guards.diff_problems(tmp_repo, base_commit, branch)
         if problems:
             raise RuntimeError("refusing to ship: " + "; ".join(problems))

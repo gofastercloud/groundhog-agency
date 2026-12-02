@@ -566,12 +566,27 @@ def _git(project: Path, *args: str) -> str:
     return out.stdout
 
 
+MCP_CONFIG_HINT = (
+    "for plugin repos, use mcp_config.json referenced from plugin.json / "
+    '.claude-plugin/plugin.json (e.g. "mcpServers": "./mcp_config.json"), '
+    "or have the maintainer commit .mcp.json directly"
+)
+
+
+def protected_path_problem(path: str) -> str:
+    """Format a protected-path blocker message with actionable hints where applicable."""
+    norm = os.path.normpath(path.replace("\\", "/"))
+    if norm == ".mcp.json":
+        return f"protected path {path} ({MCP_CONFIG_HINT})"
+    return f"protected path {path}"
+
+
 def diff_problems(project: Path, base: str, branch: str) -> list[str]:
     """What in base...branch the orchestrator must never push without the maintainer."""
     problems: list[str] = []
     for line in _git(project, "diff", "--name-only", "--no-renames", f"{base}...{branch}").splitlines():
         if DIFF_PROTECTED_PATH.search(line):
-            problems.append(f"protected path {line}")
+            problems.append(protected_path_problem(line))
     for line in _git(project, "diff", "--summary", f"{base}...{branch}").splitlines():
         if re.search(r"mode (?:120000|160000)|mode change", line):
             problems.append(f"symlink, submodule or mode change: {line.strip()}")
