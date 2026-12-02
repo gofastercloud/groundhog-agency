@@ -236,7 +236,7 @@ def test_pages_contains_nojekyll_for_clean_github_pages_serving() -> None:
 
 def test_pages_aligns_with_groundhog_and_mounts_infographic_and_captions() -> None:
     text, parser = _parse_index()
-    assert "https://gofastercloud.github.io/groundhog/" in text
+    assert "https://groundhog.davebarton.cc/" in text
     assert "agency-infographic-root" in parser.ids
     assert (DOCS_DIR / "infographic.js").is_file()
     assert (DOCS_DIR / "infographic.css").is_file()
