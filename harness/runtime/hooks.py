@@ -3,7 +3,7 @@
 
 Implements Antigravity's camelCase stdin/stdout JSON contract for:
   pretool-command  PreToolUse on run_command: safety guards + trim.py overwrite wrapping
-  pretool-read     PreToolUse on read_file: deny credential, unbounded >250-line, or duplicate reads (read-only)
+  pretool-read     PreToolUse on read_file: deny credential, unbounded >250-line, or duplicate reads
   pretool-write    PreToolUse on edit_file|write_file: deny credential and protected-path writes
   posttool         PostToolUse on edit_file|write_file: fast ruff check --fix + ruff format
   posttool-read    PostToolUse on read_file: record read_file deduplication state
@@ -71,12 +71,19 @@ _WORKTREE_MARKER_RE = re.compile(
 )
 
 
+def _resolve_module_path(filename: str) -> Path:
+    for candidate in (HERE / filename, HERE.parent / "tools" / filename):
+        if candidate.is_file():
+            return candidate
+    return HERE / filename
+
+
 def _load_sibling(name: str, filename: str) -> ModuleType:
-    mod_name = f"{name}_for_agy_hooks"
+    mod_name = f"{name}_for_runtime_hooks"
     existing = sys.modules.get(mod_name)
     if existing is not None:
         return existing
-    spec = importlib.util.spec_from_file_location(mod_name, HERE / filename)
+    spec = importlib.util.spec_from_file_location(mod_name, _resolve_module_path(filename))
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = mod
@@ -84,13 +91,14 @@ def _load_sibling(name: str, filename: str) -> ModuleType:
     return mod
 
 
+runtime_env = _load_sibling("env", "env.py")
 guards = _load_sibling("guards", "guards.py")
 gtq = _load_sibling("gtq", "gtq.py")
 repomap = _load_sibling("repomap", "repomap.py")
 
 
 def _load_optional_sibling(name: str, filename: str) -> ModuleType | None:
-    path = HERE / filename
+    path = _resolve_module_path(filename)
     if not path.is_file():
         return None
     try:
@@ -170,7 +178,8 @@ def _is_duplicate_workspace_hook(
 
     for cand in candidates:
         agents_dir = cand / ".agents"
-        if (agents_dir / "agy_hooks.py").is_file() and (agents_dir / "hooks.json").is_file():
+        has_hook = (agents_dir / "hooks.py").is_file() or (agents_dir / "agy_hooks.py").is_file()
+        if has_hook and (agents_dir / "hooks.json").is_file():
             return cand != hook_root
     return False
 
@@ -239,7 +248,7 @@ def is_agy_subagent(data: dict[str, object]) -> bool:
         val = str(data.get(key) or "").strip().lower()
         if val in guards.SUBAGENT_TYPES:
             return True
-    if os.environ.get("AGY_SUBAGENT", "").strip().lower() in {"1", "true", "yes"}:
+    if os.environ.get(runtime_env.SUBAGENT_ENV_VAR, "").strip().lower() in {"1", "true", "yes"}:
         return True
     for env_key in ("AGENT_ROLE", "AGENT_NAME"):
         if os.environ.get(env_key, "").strip().lower() in guards.SUBAGENT_TYPES:
@@ -306,7 +315,7 @@ def _should_wrap_trim(cmd: str) -> bool:
 
 
 def _trim_script_ref(project: Path) -> str:
-    trim_path = HERE / "trim.py"
+    trim_path = _resolve_module_path("trim.py")
     with suppress(ValueError):
         return trim_path.relative_to(project).as_posix()
     return str(trim_path)
@@ -870,9 +879,7 @@ def _is_protected_write_path(cand: str, project_roots: tuple[Path, ...]) -> bool
         if guards.DIFF_PROTECTED_PATH.search(rel_posix):
             return True
         wt = _WORKTREE_REL_PREFIX_RE.match(rel_posix)
-        if wt and guards.DIFF_PROTECTED_PATH.search(wt.group(1)):
-            return True
-        return False
+        return bool(wt and guards.DIFF_PROTECTED_PATH.search(wt.group(1)))
 
     return bool(guards.PROTECTED_PATH.search(cand))
 
@@ -1381,8 +1388,8 @@ def handle_preinvocation(data: dict[str, object]) -> dict[str, object]:
     project = _resolve_project(data)
     if _is_duplicate_workspace_hook(data, project):
         return {"decision": "allow"}
-    warn_threshold = max(1, _env_int("AGY_TURN_WARN", DEFAULT_TURN_WARN))
-    stop_threshold = max(1, _env_int("AGY_TURN_STOP", DEFAULT_TURN_STOP))
+    warn_threshold = max(1, _env_int(runtime_env.TURN_WARN_ENV_VAR, DEFAULT_TURN_WARN))
+    stop_threshold = max(1, _env_int(runtime_env.TURN_STOP_ENV_VAR, DEFAULT_TURN_STOP))
 
     state_key, label = _ticket_key(data, project)
     filename = f"agy-turns-{state_key}.json"
@@ -1410,7 +1417,7 @@ def handle_preinvocation(data: dict[str, object]) -> dict[str, object]:
                 repo_slug=board.detect_repo_slug(project),
                 ticket=state_key.removeprefix("ticket-"),
                 event="implementing",
-                harness="agy",
+                harness=runtime_env.DEFAULT_RUNTIME_LABEL,
                 model=model_name,
                 turns=turns,
             )
@@ -1467,7 +1474,7 @@ def handle_pretool(data: dict[str, object]) -> dict[str, object]:
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="agy_hooks",
+        prog="hooks",
         description="Antigravity (.agents/hooks.json) hook handlers for groundhog-agency.",
     )
     sub = p.add_subparsers(dest="cmd", required=True)

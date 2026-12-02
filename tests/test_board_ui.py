@@ -16,10 +16,10 @@ from types import ModuleType
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-HOOKS_DIR = ROOT / "harness" / ".claude" / "hooks"
-BOARD_PATH = HOOKS_DIR / "board.py"
-BOARD_UI_PATH = HOOKS_DIR / "board_ui.py"
-OPS_PATH = HOOKS_DIR / "ops.py"
+TOOLS_DIR = ROOT / "harness" / "tools"
+BOARD_PATH = TOOLS_DIR / "board.py"
+BOARD_UI_PATH = TOOLS_DIR / "board_ui.py"
+OPS_PATH = TOOLS_DIR / "ops.py"
 INSTALL_PATH = ROOT / "install.py"
 
 
@@ -335,9 +335,7 @@ def test_install_copies_board_ui_for_agents_and_claude(
 
     res = install_mod.install(repo, owner="@alice")
     assert (repo / ".agents" / "board_ui.py").is_file()
-    assert (repo / ".claude" / "hooks" / "board_ui.py").is_file()
     assert ".agents/board_ui.py" in res.written
-    assert ".claude/hooks/board_ui.py" in res.written
 
 
 def _free_loopback_port() -> int:

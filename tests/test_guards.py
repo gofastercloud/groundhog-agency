@@ -13,8 +13,9 @@ from types import ModuleType
 
 import pytest
 
-HOOKS_DIR = Path(__file__).resolve().parents[1] / "harness" / ".claude" / "hooks"
-GUARDS_PATH = HOOKS_DIR / "guards.py"
+TOOLS_DIR = Path(__file__).resolve().parents[1] / "harness" / "tools"
+RUNTIME_DIR = Path(__file__).resolve().parents[1] / "harness" / "runtime"
+GUARDS_PATH = TOOLS_DIR / "guards.py"
 
 
 def _load(name: str, path: Path) -> ModuleType:
@@ -90,12 +91,12 @@ def test_guards_py312_ruff_and_py39_compat() -> None:
     assert proc.returncode == 0, f"ruff py312 failed:\n{proc.stdout}\n{proc.stderr}"
 
 
-def test_agy_hooks_and_precheck_import_guards() -> None:
-    agy_src = (HOOKS_DIR / "agy_hooks.py").read_text(encoding="utf-8")
-    precheck_src = (HOOKS_DIR / "precheck.py").read_text(encoding="utf-8")
-    assert '"guards.py"' in agy_src
-    assert "guards.subagent_tool_denial" in agy_src
-    assert "guards.main_tool_denial" in agy_src
+def test_hooks_and_precheck_import_guards() -> None:
+    hooks_src = (RUNTIME_DIR / "hooks.py").read_text(encoding="utf-8")
+    precheck_src = (TOOLS_DIR / "precheck.py").read_text(encoding="utf-8")
+    assert '"guards.py"' in hooks_src
+    assert "guards.subagent_tool_denial" in hooks_src
+    assert "guards.main_tool_denial" in hooks_src
     assert '"guards.py"' in precheck_src
     assert "guards.diff_problems" in precheck_src
     assert "gtq.py" not in precheck_src
@@ -314,20 +315,6 @@ def test_subagent_symlink_bypasses_are_denied(tmp_path: Path) -> None:
     app_file = wt / "app.py"
     app_file.write_text("x = 1\n")
     assert guards.subagent_tool_denial("Edit", {"file_path": str(app_file)}) is None
-
-
-def test_settings_sandbox_deny_read_and_env_globs() -> None:
-    import json
-
-    root = Path(__file__).resolve().parents[1]
-    s = json.loads((root / "harness" / ".claude" / "settings.json").read_text())
-    deny = s["permissions"]["deny"]
-    deny_read = s["sandbox"]["filesystem"]["denyRead"]
-    assert "~/.config/groundhog" in deny_read
-    assert "./**/.env" in deny_read
-    assert "./**/.env.*" in deny_read
-    assert "Read(./**/.env)" in deny
-    assert "Read(./**/.env.*)" in deny
 
 
 def test_ruleset_template_bypass_actors_match_install() -> None:

@@ -13,7 +13,7 @@ from types import ModuleType
 
 import pytest
 
-OPS_PATH = Path(__file__).resolve().parents[1] / "harness" / ".claude" / "hooks" / "ops.py"
+OPS_PATH = Path(__file__).resolve().parents[1] / "harness" / "tools" / "ops.py"
 
 
 def _load_ops() -> ModuleType:

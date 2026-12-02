@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-TRIM_PATH = Path(__file__).resolve().parents[1] / "harness" / ".claude" / "hooks" / "trim.py"
+TRIM_PATH = Path(__file__).resolve().parents[1] / "harness" / "tools" / "trim.py"
 
 
 def _load_trim() -> ModuleType:

@@ -15,8 +15,8 @@ from types import ModuleType
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKSPACE_PATH = ROOT / "harness" / ".claude" / "hooks" / "workspace.py"
-OPS_PATH = ROOT / "harness" / ".claude" / "hooks" / "ops.py"
+WORKSPACE_PATH = ROOT / "harness" / "tools" / "workspace.py"
+OPS_PATH = ROOT / "harness" / "tools" / "ops.py"
 INSTALL_PATH = ROOT / "install.py"
 
 
@@ -318,9 +318,7 @@ def test_install_bundles_workspace_py_and_excludes_dot_ws(tmp_path: Path) -> Non
     repo = _make_repo(tmp_path)
 
     res = installer.install(repo, owner="@alice")
-    assert (repo / ".claude" / "hooks" / "workspace.py").is_file()
     assert (repo / ".agents" / "workspace.py").is_file()
-    assert ".claude/hooks/workspace.py" in res.written
     assert ".agents/workspace.py" in res.written
 
     exclude_lines = (repo / ".git" / "info" / "exclude").read_text(encoding="utf-8").splitlines()

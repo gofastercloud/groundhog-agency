@@ -220,6 +220,7 @@ def load_board_state(
         conn: sqlite3.Connection | None = None
         try:
             conn = board.open_db(agency_dir=agency_dir)
+            assert conn is not None
             conn.row_factory = sqlite3.Row
             for row in conn.execute(
                 "SELECT slug, path, policy, registered_at, last_synced_at FROM repos ORDER BY slug ASC"
@@ -1139,7 +1140,7 @@ class _BoardHTTPServer(ThreadingHTTPServer):
 
 
 class _BoardRequestHandler(BaseHTTPRequestHandler):
-    server: _BoardHTTPServer
+    server: _BoardHTTPServer  # type: ignore[assignment]
 
     def log_message(self, format: str, *args: object) -> None:
         return

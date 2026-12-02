@@ -509,8 +509,10 @@ def _workspace_diff_problems(ws_diff: dict[str, object]) -> list[str]:
 
 
 def _format_ws_diff_stat(ws_diff: dict[str, object]) -> str:
-    additions = set(ws_diff.get("additions") or []) if isinstance(ws_diff.get("additions"), list) else set()
-    deletions = set(ws_diff.get("deletions") or []) if isinstance(ws_diff.get("deletions"), list) else set()
+    raw_add = ws_diff.get("additions")
+    raw_del = ws_diff.get("deletions")
+    additions = set(raw_add) if isinstance(raw_add, list) else set()
+    deletions = set(raw_del) if isinstance(raw_del, list) else set()
     changed = ws_diff.get("changed_files")
     if not isinstance(changed, list) or not changed:
         return ""

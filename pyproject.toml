@@ -18,8 +18,8 @@ dev = [
 package = false
 
 [tool.ruff]
-# Hooks run on whatever python3 is on PATH; macOS ships 3.9.
-extend-exclude = [".worktrees", ".agents", ".claude"]
+# Hooks and tools run on whatever python3 is on PATH; macOS ships 3.9.
+extend-exclude = [".worktrees", ".agents", ".ws"]
 per-file-target-version = { "harness/**/*.py" = "py39", "install.py" = "py39" }
 line-length = 110
 target-version = "py312"
@@ -27,8 +27,11 @@ target-version = "py312"
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
+[tool.ruff.lint.per-file-ignores]
+"harness/tools/board_ui.py" = ["E501"]
+
 [tool.pyright]
-include = ["harness/.claude/hooks", "tests", "install.py"]
+include = ["harness/tools", "harness/runtime", "tests", "install.py"]
 pythonVersion = "3.12"
 typeCheckingMode = "standard"
 

@@ -279,9 +279,8 @@ def read_ticket_turns(project: Path | str, ticket: int | str) -> int | None:
             if parsed is None:
                 continue
             turns, label, updated = parsed
-            if label == target_label:
-                if best_match is None or (updated, turns) > best_match:
-                    best_match = (updated, turns)
+            if label == target_label and (best_match is None or (updated, turns) > best_match):
+                best_match = (updated, turns)
     if best_match is not None:
         return best_match[1]
 
@@ -303,9 +302,12 @@ def read_ticket_turns(project: Path | str, ticket: int | str) -> int | None:
             if parsed is None:
                 continue
             turns, _label, updated = parsed
-            if turns > 0 and updated >= cutoff:
-                if freshest_conv is None or (updated, turns) > freshest_conv:
-                    freshest_conv = (updated, turns)
+            if (
+                turns > 0
+                and updated >= cutoff
+                and (freshest_conv is None or (updated, turns) > freshest_conv)
+            ):
+                freshest_conv = (updated, turns)
     if freshest_conv is not None:
         return freshest_conv[1]
     return None

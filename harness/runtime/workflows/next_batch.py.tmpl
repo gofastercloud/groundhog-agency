@@ -110,7 +110,7 @@ REVIEWER_SCHEMA: dict[str, Any] = {
 
 
 def _tool_script(filename: str) -> str:
-    for rel in (Path(".agents") / filename, Path(".claude/hooks") / filename, Path("harness/.claude/hooks") / filename):
+    for rel in (Path(".agents") / filename, Path("harness/tools") / filename):
         candidate = PROJECT / rel
         if candidate.is_file():
             return str(candidate)

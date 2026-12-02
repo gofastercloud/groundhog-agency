@@ -27,8 +27,8 @@ def _load(name: str, path: Path) -> ModuleType:
     return mod
 
 
-guards = _load("guards_h", HARNESS / ".claude" / "hooks" / "guards.py")
-gtq = _load("gtq_h", HARNESS / ".claude" / "hooks" / "gtq.py")
+guards = _load("guards_h", HARNESS / "tools" / "guards.py")
+gtq = _load("gtq_h", HARNESS / "tools" / "gtq.py")
 installer = _load("install", ROOT / "install.py")
 
 
@@ -44,87 +44,13 @@ def frontmatter(path: Path) -> dict[str, str]:
     return out
 
 
-# ------------------------------------------------------------------ settings
-
-
-def settings() -> dict[str, object]:
-    return json.loads((HARNESS / ".claude" / "settings.json").read_text())
-
-
-def test_settings_cost_controls_present() -> None:
-    s = settings()
-    env = s["env"]
-    assert isinstance(env, dict)
-    assert env["CLAUDE_CODE_FORK_SUBAGENT"] == "0"
-    assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "150000"
-    assert env["CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS"] == "3000"
-    assert s["bashOutputMaxChars"] == 4000
-    assert s["promptCacheTtl"] == "1h", "idle compaction needs the 1h main-session cache"
-    assert s["subagentPromptCacheTtl"] == "5m"
-    deny = s["permissions"]["deny"]  # type: ignore[index]
-    assert "Agent(general-purpose)" in deny and "Agent(fork)" in deny
-
-
-def test_settings_hooks_point_at_gtq() -> None:
-    hooks = settings()["hooks"]
-    assert isinstance(hooks, dict)
-    events = {"SessionStart": "brief", "UserPromptSubmit": "guard", "PreToolUse": "pretool",
-              "PostToolUse": "posttool", "SessionEnd": "ledger"}  # fmt: skip
-    for event, sub in events.items():
-        cmd = hooks[event][0]["hooks"][0]["command"]
-        assert f'gtq.py" {sub}' in cmd and "${CLAUDE_PROJECT_DIR}" in cmd and "python3 -I " in cmd
-    assert hooks["PreToolUse"][0]["hooks"][0]["command"].endswith("pretool || exit 2"), "must fail closed"
-    assert hooks["PreToolUse"][0]["hooks"][0]["onFailure"] == "block", "a failed or timed-out hook must block"
-    assert "REPL" not in json.dumps(settings()["permissions"]), "denying REPL stops Code Mode starting"
-    assert hooks["PostToolUse"][0]["matcher"] == "CronCreate"
-    assert hooks["PreToolUse"][0]["matcher"] == "*", "the usage stop must see every tool call"
-    status = settings()["statusLine"]
-    assert isinstance(status, dict) and status["command"].endswith('gtq.py" statusline')
-
-
-def test_settings_security_controls() -> None:
-    s = settings()
-    deny = s["permissions"]["deny"]  # type: ignore[index]
-    for rule in ("Bash(gh pr merge*)", "Bash(gh api *)", "Bash(git push --force*)",
-                 "Bash(git push * main)", "Bash(git push * --delete*)", "Bash(git credential*)",
-                 "Edit(./**/.claude/settings*.json)", "Write(./**/.claude/hooks/**)",
-                 "Write(./.agency/**)", "Write(./.git/**)", "Write(./**/.mcp.json)",
-                 "Read(~/.config/gh/**)", "Read(~/.ssh/**)", "Read(~/.aws/**)",
-                 "Read(~/.git-credentials)"):  # fmt: skip
-        assert rule in deny, rule
-    sandbox = s["sandbox"]
-    assert isinstance(sandbox, dict)
-    assert sandbox["enabled"] and sandbox["failIfUnavailable"]
-    assert sandbox["allowUnsandboxedCommands"] is False
-    assert "~/.ssh" in sandbox["filesystem"]["denyRead"]
-    deny_write = sandbox["filesystem"]["denyWrite"]
-    for path in (".agency", ".git/hooks", ".git/config", ".mcp.json", "**/.claude/hooks",
-                 "**/.claude/settings.json", "**/.github/workflows"):  # fmt: skip
-        assert path in deny_write, path
-    assert "~/.git-credentials" in sandbox["filesystem"]["denyRead"]
-    # gh needs its own config to work in the sandbox; the Read tool is denied it instead.
-    assert "~/.config/gh" not in sandbox["filesystem"]["denyRead"]
+# ------------------------------------------------------------------ guards & roles
 
 
 def test_denied_commands_match_pretool_guard() -> None:
-    """Commands the settings deny outright must also be denied to subagents by the hook."""
+    """Dangerous git/gh commands must be denied to subagents by the guard."""
     for cmd in ("gh pr merge 3", "gh api repos/x", "git push --force", "git push origin main"):
         assert guards.subagent_tool_denial("Bash", {"command": cmd}), cmd
-
-
-# ------------------------------------------------------------------ agents & skills
-
-AGENTS = sorted((HARNESS / ".claude" / "agents").glob("*.md"))
-
-
-@pytest.mark.parametrize("path", AGENTS, ids=lambda p: p.stem)
-def test_agent_frontmatter(path: Path) -> None:
-    fm = frontmatter(path)
-    assert fm["name"] == path.stem and fm["description"]
-    assert fm["model"] in {"sonnet", "haiku"}, "no agent may default to the orchestrator's model"
-    assert fm["effort"] in {"low", "medium"}
-    assert int(fm["maxTurns"]) <= 40
-    assert "Agent" not in fm["tools"], "no nested spawning"
 
 
 def test_ticket_template_has_optional_fast_verify() -> None:
@@ -135,22 +61,16 @@ def test_ticket_template_has_optional_fast_verify() -> None:
 
 
 def test_implementer_roles_use_two_tier_verify_and_lower_turn_limit() -> None:
-    claude_fm = frontmatter(HARNESS / ".claude" / "agents" / "implementer.md")
-    assert claude_fm["maxTurns"] == "20"
-    for rel in ("core/roles/implementer.md", ".claude/agents/implementer.md"):
-        text = (HARNESS / rel).read_text(encoding="utf-8")
-        assert "Fast verify" in text, rel
-        assert "once" in text.lower() and "commit" in text.lower(), rel
+    text = (HARNESS / "core" / "roles" / "implementer.md").read_text(encoding="utf-8")
+    assert "Fast verify" in text
+    assert "once" in text.lower() and "commit" in text.lower()
 
 
 def test_reviewer_roles_use_precheck_receipt_and_lower_turn_limit() -> None:
-    claude_fm = frontmatter(HARNESS / ".claude" / "agents" / "reviewer.md")
-    assert claude_fm["maxTurns"] == "8"
-    for rel in ("core/roles/reviewer.md", ".claude/agents/reviewer.md"):
-        text = (HARNESS / rel).read_text(encoding="utf-8")
-        assert "precheck.py" in text, rel
-        assert "1\u20132 turn" in text or "1-2 turn" in text, rel
-        assert "skip" in text.lower() and "worktree" in text.lower(), rel
+    text = (HARNESS / "core" / "roles" / "reviewer.md").read_text(encoding="utf-8")
+    assert "precheck.py" in text
+    assert "1\u20132 turn" in text or "1-2 turn" in text
+    assert "skip" in text.lower() and "worktree" in text.lower()
 
 
 def test_next_and_next_all_skills_route_workflows_and_cascade_models() -> None:
@@ -165,18 +85,7 @@ def test_next_and_next_all_skills_route_workflows_and_cascade_models() -> None:
             assert token in text, f"{name}/SKILL.md missing {token!r}"
 
 
-def test_reviewer_scout_and_researcher_cannot_edit() -> None:
-    for name in ("reviewer", "scout", "researcher"):
-        tools = frontmatter(HARNESS / ".claude" / "agents" / f"{name}.md")["tools"]
-        assert "Edit" not in tools and "Write" not in tools
-
-
-def test_researcher_can_search_the_web_but_not_run_commands() -> None:
-    tools = {
-        t.strip() for t in frontmatter(HARNESS / ".claude" / "agents" / "researcher.md")["tools"].split(",")
-    }
-    assert {"WebSearch", "WebFetch"} <= tools
-    assert "Bash" not in tools
+def test_researcher_role_and_skill_present() -> None:
     assert "researcher" in (HARNESS / "core" / "skills" / "research" / "SKILL.md").read_text()
     assert (HARNESS / "core" / "roles" / "researcher.md").is_file()
 
@@ -188,14 +97,10 @@ def test_backlog_skills_never_trigger_on_casual_words() -> None:
 
 
 @pytest.mark.parametrize("name", ["spec", "full-auto", "architect"])
-def test_user_only_skills_are_user_only_in_codex_too(name: str) -> None:
+def test_user_only_skills_disable_model_invocation(name: str) -> None:
     fm = frontmatter(HARNESS / "core" / "skills" / name / "SKILL.md")
     assert fm["disable-model-invocation"] == "true"
-    policy = (HARNESS / "core" / "skills" / name / "agents" / "openai.yaml").read_text()
-    assert "allow_implicit_invocation: false" in policy
-    assert (f"core/skills/{name}/agents/openai.yaml", f".agents/skills/{name}/agents/openai.yaml") in (
-        installer.AGENTS_FILES
-    )
+    assert not (HARNESS / "core" / "skills" / name / "agents" / "openai.yaml").exists()
 
 
 @pytest.mark.parametrize(
@@ -268,87 +173,41 @@ def test_install_fresh_repo(tmp_path: Path) -> None:
         ".agents/skills/frontend-design/SKILL.md",
         ".agents/skills/research/SKILL.md",
         ".agents/skills/retro/SKILL.md",
+        ".agents/guards.py",
         ".agents/kb.py",
         ".agents/gtq.py",
-        ".claude/agents/implementer.md",
-        ".claude/skills/next/SKILL.md",
-        ".claude/skills/next-all/SKILL.md",
-        ".claude/skills/full-auto/SKILL.md",
-        ".claude/skills/architect/SKILL.md",
-        ".claude/skills/frontend-design/SKILL.md",
-        ".claude/skills/research/SKILL.md",
-        ".claude/skills/retro/SKILL.md",
-        ".claude/hooks/kb.py",
-        ".claude/groundhog-agency.md",
-        ".claude/hooks/gtq.py",
-        ".claude/settings.json",
+        ".agents/board.py",
+        ".agents/board_ui.py",
+        ".agents/ops.py",
+        ".agents/workspace.py",
+        ".agents/precheck.py",
+        ".agents/repomap.py",
+        ".agents/trim.py",
+        ".agents/env.py",
+        ".agents/hooks.py",
+        ".agents/plugins.py",
+        ".agents/hooks.json",
+        ".agents/workflows/next_batch.py",
+        ".agents/workflows/research_batch.py",
+        ".agents/workflows/architect_audit.py",
         ".github/ISSUE_TEMPLATE/ticket.md",
         "STATUS.md",
     ]:
         assert (repo / rel).exists(), rel
+    assert not (repo / ".claude").exists()
+    assert not (repo / "CLAUDE.md").exists()
+    assert (repo / ".agents" / "hooks.json").read_bytes() == (HARNESS / "runtime" / "hooks.json").read_bytes()
+    assert (repo / ".agents" / "workflows" / "next_batch.py").read_bytes() == (
+        HARNESS / "runtime" / "workflows" / "next_batch.py.tmpl"
+    ).read_bytes()
     assert installer.MARKER in (repo / "AGENTS.md").read_text()
-    assert installer.MARKER in (repo / "CLAUDE.md").read_text()
     gitignore_lines = (repo / ".gitignore").read_text().splitlines()
     assert ".agency/" in gitignore_lines
     assert ".worktrees/" in gitignore_lines
 
 
-def test_install_vendor_subset(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path)
-    installer.install(repo, vendors=("antigravity", "codex"))
-    assert (repo / ".agents" / "skills" / "next" / "SKILL.md").exists()
-    assert (repo / "AGENTS.md").exists()
-    assert not (repo / ".claude").exists()
-    assert not (repo / "CLAUDE.md").exists()
-
-
-@pytest.mark.parametrize("vendor", ["codex", "antigravity"])
-def test_install_non_claude_vendors_include_agents_tools(tmp_path: Path, vendor: str) -> None:
-    repo = make_repo(tmp_path)
-    installer.install(repo, vendors=(vendor,))
-    for tool in (
-        "guards.py",
-        "kb.py",
-        "gtq.py",
-        "ops.py",
-        "precheck.py",
-        "repomap.py",
-        "trim.py",
-        "agy_hooks.py",
-        "agy_plugins.py",
-    ):
-        assert (repo / ".agents" / tool).is_file(), tool
-    assert (repo / ".agents" / "hooks.json").is_file()
-    assert (repo / ".agents" / "workflows" / "next_batch.py").is_file()
-    assert (repo / ".agents" / "hooks.json").read_bytes() == (HARNESS / "core" / "hooks.json").read_bytes()
-    assert (repo / ".agents" / "workflows" / "next_batch.py").read_bytes() == (
-        HARNESS / "core" / "workflows" / "next_batch.py.tmpl"
-    ).read_bytes()
-    assert not (repo / ".claude" / "hooks").exists()
-    assert not (repo / ".claude").exists()
-
-
-def test_install_claude_vendor_includes_wave_tools_without_agents_dir(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path)
-    installer.install(repo, vendors=("claude",))
-    for tool in (
-        "guards.py",
-        "gtq.py",
-        "kb.py",
-        "ops.py",
-        "precheck.py",
-        "repomap.py",
-        "trim.py",
-    ):
-        dst = repo / ".claude" / "hooks" / tool
-        assert dst.is_file(), tool
-        assert dst.read_bytes() == (HARNESS / ".claude" / "hooks" / tool).read_bytes()
-    assert not (repo / ".claude" / "hooks" / "agy_hooks.py").exists()
-    assert not (repo / ".agents").exists()
-
-
 def test_next_batch_workflow_template_compiles_with_top_level_await() -> None:
-    tmpl = HARNESS / "core" / "workflows" / "next_batch.py.tmpl"
+    tmpl = HARNESS / "runtime" / "workflows" / "next_batch.py.tmpl"
     assert tmpl.is_file()
     src = tmpl.read_text(encoding="utf-8")
     assert "Dave" not in src
@@ -368,7 +227,7 @@ def test_next_batch_workflow_executes_tiering_retry_and_ship(
     import asyncio
 
     repo = make_repo(tmp_path)
-    installer.install(repo, vendors=("antigravity",))
+    installer.install(repo)
     workflow_path = repo / ".agents" / "workflows" / "next_batch.py"
     code = compile(
         workflow_path.read_text(encoding="utf-8"), str(workflow_path), "exec", ast.PyCF_ALLOW_TOP_LEVEL_AWAIT
@@ -470,9 +329,9 @@ def test_next_batch_workflow_executes_tiering_retry_and_ship(
 
 def test_agents_gtq_verdict_and_metrics_work_without_claude_dir(tmp_path: Path) -> None:
     repo = make_repo(tmp_path)
-    installer.install(repo, vendors=("codex",))
+    installer.install(repo)
     agents_gtq = repo / ".agents" / "gtq.py"
-    canonical_gtq = HARNESS / ".claude" / "hooks" / "gtq.py"
+    canonical_gtq = HARNESS / "tools" / "gtq.py"
     assert agents_gtq.read_text(encoding="utf-8") == canonical_gtq.read_text(encoding="utf-8")
 
     # Python 3.9 syntax compatibility for shipped .agents/gtq.py.
@@ -514,34 +373,17 @@ def test_agents_gtq_verdict_and_metrics_work_without_claude_dir(tmp_path: Path) 
 def test_install_is_idempotent(tmp_path: Path) -> None:
     repo = make_repo(tmp_path)
     installer.install(repo)
-    claude_md = (repo / "CLAUDE.md").read_text()
     agents_md = (repo / "AGENTS.md").read_text()
     res = installer.install(repo)
     assert res.written == [] and res.skipped == []
-    assert (repo / "CLAUDE.md").read_text() == claude_md
     assert (repo / "AGENTS.md").read_text() == agents_md
-
-
-def test_install_never_overwrites_existing_settings(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path)
-    (repo / ".claude").mkdir()
-    (repo / ".claude" / "settings.json").write_text('{"mine": true}')
-    (repo / "CLAUDE.md").write_text("# My rules\n")
-    res = installer.install(repo)
-    assert json.loads((repo / ".claude" / "settings.json").read_text()) == {"mine": True}
-    assert (repo / ".claude" / "settings.groundhog-agency.json").exists()
-    assert res.unmerged and "PROTECTIONS OFF" in res.notes[0]
-    assert (repo / "CLAUDE.md").read_text().startswith("# My rules")
-    installer.install(repo, force=True)
-    assert json.loads((repo / ".claude" / "settings.json").read_text()) == {"mine": True}
-    assert installer.main([str(repo)]) == 2
 
 
 def test_install_writes_codeowners_with_owner(tmp_path: Path) -> None:
     repo = make_repo(tmp_path)
     installer.install(repo, owner="@octo-cat")
     text = (repo / ".github" / "CODEOWNERS").read_text()
-    assert "/.claude/ @octo-cat" in text and "/.github/ @octo-cat" in text and "/.mcp.json" in text
+    assert "/.agents/ @octo-cat" in text and "/.github/ @octo-cat" in text and "/.mcp.json" in text
     assert "{owner}" not in text
 
 
@@ -571,11 +413,6 @@ def test_ruleset_template_blocks_force_push_and_direct_push() -> None:
     rules = json.loads((HARNESS / "templates" / "ruleset.json").read_text())["rules"]
     types = {r["type"] for r in rules}
     assert {"deletion", "non_fast_forward", "pull_request"} <= types
-
-
-def test_settings_orchestrator_is_sonnet_with_opus_advisor() -> None:
-    s = settings()
-    assert str(s["model"]).startswith("claude-sonnet") and str(s["advisorModel"]).startswith("claude-opus")
 
 
 @pytest.mark.parametrize("line", [".agency", ".agency/", "/.agency", "/.agency/"])
@@ -714,7 +551,6 @@ def test_harness_cli_commands_are_allowlist_friendly() -> None:
     targets = sorted(
         {
             *(HARNESS / "core").rglob("*.md"),
-            *(HARNESS / ".claude" / "agents").glob("*.md"),
             HARNESS / "templates" / "agents-block.md",
         }
     )
@@ -751,13 +587,9 @@ def test_roles_and_skills_enforce_bare_allowlist_clis() -> None:
     agents_block = (HARNESS / "templates" / "agents-block.md").read_text(encoding="utf-8")
     assert "agency-gtq" in agents_block and "agency-kb" in agents_block and "agency-install" in agents_block
 
-    # researcher (all platforms) and Claude Code scout have no shell, so CLI rules don't apply to them.
-    role_files = [
-        p
-        for p in (*(HARNESS / "core" / "roles").glob("*.md"), *(HARNESS / ".claude" / "agents").glob("*.md"))
-        if p.stem != "researcher" and p != HARNESS / ".claude" / "agents" / "scout.md"
-    ]
-    assert len(role_files) == 5
+    # researcher has no shell, so CLI rules don't apply to it.
+    role_files = [p for p in (HARNESS / "core" / "roles").glob("*.md") if p.stem != "researcher"]
+    assert len(role_files) == 3
     for path in role_files:
         text = path.read_text(encoding="utf-8")
         assert "| tail -50" not in text, path
@@ -814,18 +646,12 @@ def test_frontend_design_skill_is_auto_applied_on_ui_work() -> None:
         assert "desktop" in text.lower() and "mobile" in text.lower(), rel
         assert "screenshot" in text.lower(), rel
 
-    for rel in (
-        "core/roles/implementer.md",
-        ".claude/agents/implementer.md",
-    ):
+    for rel in ("core/roles/implementer.md",):
         text = (HARNESS / rel).read_text(encoding="utf-8")
         assert "frontend-design" in text, rel
         assert "NOTES" in text and "screenshot" in text.lower(), rel
 
-    for rel in (
-        "core/roles/reviewer.md",
-        ".claude/agents/reviewer.md",
-    ):
+    for rel in ("core/roles/reviewer.md",):
         text = (HARNESS / rel).read_text(encoding="utf-8")
         assert "frontend-design" in text, rel
         assert "FAIL" in text, rel
@@ -846,7 +672,7 @@ def test_install_refuses_symlinked_destination(tmp_path: Path) -> None:
     repo = make_repo(tmp_path)
     outside = tmp_path / "outside"
     outside.mkdir()
-    (repo / ".claude").symlink_to(outside)
+    (repo / ".agents").symlink_to(outside)
     with pytest.raises(installer.UnsafePath):
         installer.install(repo)
     assert list(outside.iterdir()) == []
@@ -857,17 +683,17 @@ def test_install_refuses_hardlinked_destination(tmp_path: Path) -> None:
     repo = make_repo(tmp_path)
     victim = tmp_path / "victim.md"
     victim.write_text("keep")
-    (repo / "CLAUDE.md").hardlink_to(victim)
+    (repo / "AGENTS.md").hardlink_to(victim)
     with pytest.raises(installer.UnsafePath):
         installer.install(repo)
     assert victim.read_text() == "keep"
 
 
-def test_install_refuses_symlinked_claude_md(tmp_path: Path) -> None:
+def test_install_refuses_symlinked_agents_md(tmp_path: Path) -> None:
     repo = make_repo(tmp_path)
     victim = tmp_path / "victim.md"
     victim.write_text("keep")
-    (repo / "CLAUDE.md").symlink_to(victim)
+    (repo / "AGENTS.md").symlink_to(victim)
     with pytest.raises(installer.UnsafePath):
         installer.install(repo)
     assert victim.read_text() == "keep"
@@ -876,18 +702,18 @@ def test_install_refuses_symlinked_claude_md(tmp_path: Path) -> None:
 def test_install_skips_changed_files_without_force(tmp_path: Path) -> None:
     repo = make_repo(tmp_path)
     installer.install(repo)
-    agent = repo / ".claude" / "agents" / "implementer.md"
-    agent.write_text("customised")
+    role = repo / ".agents" / "roles" / "implementer.md"
+    role.write_text("customised")
     res = installer.install(repo)
-    assert agent.read_text() == "customised" and res.skipped
+    assert role.read_text() == "customised" and res.skipped
     installer.install(repo, force=True)
-    assert agent.read_text() != "customised"
+    assert role.read_text() != "customised"
 
 
 def test_install_dry_run_writes_nothing(tmp_path: Path) -> None:
     repo = make_repo(tmp_path)
     res = installer.install(repo, dry=True)
-    assert res.written and not (repo / ".claude").exists() and not (repo / "CLAUDE.md").exists()
+    assert res.written and not (repo / ".agents").exists() and not (repo / "AGENTS.md").exists()
 
 
 def test_install_rejects_non_repo(tmp_path: Path) -> None:
@@ -970,26 +796,6 @@ def test_check_readiness_detects_makefile_and_missing_verify(tmp_path: Path) -> 
     r_checks = installer.check_readiness(ready)
     assert any(lvl == "ok" and "Makefile" in msg for lvl, msg in r_checks)
     assert any(lvl == "ok" and ".worktreeinclude" in msg for lvl, msg in r_checks)
-
-
-def test_ship_skips_when_settings_unmerged(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    repo = make_repo(tmp_path)
-    (repo / ".claude").mkdir()
-    (repo / ".claude" / "settings.json").write_text('{"mine": true}')
-    called = False
-
-    def boom(*_: object, **__: object) -> str:
-        nonlocal called
-        called = True
-        return ""
-
-    monkeypatch.setattr(installer, "ship_install_pr", boom)
-    rc = installer.main([str(repo), "--offline", "--ship"])
-    assert rc == 2
-    assert not called
-    assert "skipping --ship" in capsys.readouterr().err
 
 
 def test_ship_install_pr_surfaces_full_hook_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1142,7 +948,7 @@ def test_link_user_skills_refuses_real_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    existing_dir = tmp_path / ".claude" / "skills" / "agency-spec"
+    existing_dir = tmp_path / ".agents" / "skills" / "agency-spec"
     existing_dir.mkdir(parents=True)
     sentinel = existing_dir / "keep.txt"
     sentinel.write_text("important", encoding="utf-8")
@@ -1160,8 +966,8 @@ def test_link_user_skills_refuses_symlinked_parent(tmp_path: Path, monkeypatch: 
     home.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
-    (home / ".claude").mkdir()
-    (home / ".claude" / "skills").symlink_to(outside)
+    (home / ".agents").mkdir()
+    (home / ".agents" / "skills").symlink_to(outside)
     monkeypatch.setattr(Path, "home", lambda: home)
 
     with pytest.raises(installer.UnsafePath, match="symlink"):
@@ -1184,8 +990,8 @@ def test_link_user_skills_installs_prefixed_copies_where_each_tool_looks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    # An old install's links, including the folders no tool (or a duplicate) reads.
-    for rel in (".codex/skills", ".gemini/antigravity/skills", ".claude/skills"):
+    # An old install's links, including legacy folders no longer used.
+    for rel in (".codex/skills", ".gemini/antigravity/skills"):
         (tmp_path / rel).mkdir(parents=True)
         (tmp_path / rel / "agency-spec").symlink_to(HARNESS / "core" / "skills" / "spec")
     keep = tmp_path / ".codex" / "skills" / "mine"
@@ -1194,92 +1000,47 @@ def test_link_user_skills_installs_prefixed_copies_where_each_tool_looks(
     installer.link_user_skills()
     installer.link_user_skills()  # re-running updates its own copies
 
-    for rel in (".claude/skills", ".gemini/config/skills", ".agents/skills"):
+    for rel in (".gemini/config/skills", ".agents/skills"):
         for name in installer.USER_SKILL_NAMES:
             dst = tmp_path / rel / f"agency-{name}"
             assert dst.is_dir() and not dst.is_symlink(), dst
             assert frontmatter(dst / "SKILL.md")["name"] == f"agency-{name}"
             assert (dst / installer.USER_SKILL_MARKER).is_file()
-    assert (tmp_path / ".agents/skills/agency-spec/agents/openai.yaml").is_file()
+    assert not (tmp_path / ".claude").exists()
     assert not (tmp_path / ".codex/skills/agency-spec").exists()
     assert not (tmp_path / ".gemini/antigravity/skills/agency-spec").exists()
     assert keep.is_dir()
     assert frontmatter(HARNESS / "core" / "skills" / "spec" / "SKILL.md")["name"] == "spec"
 
 
-def test_claude_md_imports_agents_md(tmp_path: Path) -> None:
-    """Claude Code reads only CLAUDE.md once one exists, so the block must import AGENTS.md."""
-    repo = make_repo(tmp_path)
-    installer.install(repo)
-    claude_md = (repo / "CLAUDE.md").read_text()
-    assert "\n@AGENTS.md\n" in claude_md
-    assert (repo / ".claude" / "agents" / "researcher.md").is_file()
-    assert (repo / ".agents" / "roles" / "researcher.md").is_file()
+def test_link_bin_wrappers_installs_executable_scripts_into_local_bin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    dry_done = installer.link_bin_wrappers(dry=True)
+    assert len(dry_done) == len(installer.BIN_WRAPPERS)
+    assert not (tmp_path / ".local" / "bin").exists()
 
-    other = tmp_path / "other"
-    (other / ".git").mkdir(parents=True)
-    (other / "CLAUDE.md").write_text("# Mine\n@AGENTS.md\n")
-    installer.install(other)
-    assert (other / "CLAUDE.md").read_text().count("@AGENTS.md") == 1
+    done = installer.link_bin_wrappers()
+    assert len(done) == len(installer.BIN_WRAPPERS)
+    for name, script in installer.BIN_WRAPPERS:
+        wrapper = tmp_path / ".local" / "bin" / name
+        assert wrapper.is_file()
+        assert os.access(wrapper, os.X_OK)
+        text = wrapper.read_text(encoding="utf-8")
+        assert str(script) in text
+        assert installer.BIN_WRAPPER_MARKER in text
 
 
 def test_hooks_and_installer_parse_with_python39_syntax() -> None:
-    targets = [ROOT / "install.py", *sorted((HARNESS / ".claude" / "hooks").glob("*.py"))]
+    targets = [
+        ROOT / "install.py",
+        *sorted((HARNESS / "tools").glob("*.py")),
+        *sorted((HARNESS / "runtime").glob("*.py")),
+    ]
     assert targets
     for path in targets:
         ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 9))
-
-
-# ------------------------------------------------------------------ autonomous merge rules
-
-
-def test_merge_rules_only_when_asked(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path)
-    installer.install(repo)
-    base = json.loads((repo / ".claude" / "settings.json").read_text())
-    assert "allow" not in base["permissions"]
-
-    res = installer.install(repo, merge_allow=True)
-    assert not res.unmerged
-    data = json.loads((repo / ".claude" / "settings.json").read_text())
-    assert data["permissions"]["allow"] == list(installer.AUTONOMOUS_ALLOW)
-    assert set(base["permissions"]["deny"]) < set(data["permissions"]["deny"])
-    assert data["permissions"]["ask"] == base["permissions"]["ask"]
-    assert {k: v for k, v in data.items() if k != "permissions"} == {
-        k: v for k, v in base.items() if k != "permissions"
-    }
-
-    installer.install(repo)  # switching back off removes them
-    assert "allow" not in json.loads((repo / ".claude" / "settings.json").read_text())["permissions"]
-
-
-def test_merge_rules_never_touch_a_users_own_settings(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path)
-    (repo / ".claude").mkdir()
-    (repo / ".claude" / "settings.json").write_text('{"permissions": {"allow": ["Bash(ls)"]}}\n')
-    res = installer.install(repo, merge_allow=True)
-    assert res.unmerged
-    assert json.loads((repo / ".claude" / "settings.json").read_text()) == {
-        "permissions": {"allow": ["Bash(ls)"]}
-    }
-    side = json.loads((repo / ".claude" / "settings.groundhog-agency.json").read_text())
-    assert side["permissions"]["allow"] == list(installer.AUTONOMOUS_ALLOW)
-
-
-def test_autonomous_allow_rules_stay_narrow() -> None:
-    for rule in installer.AUTONOMOUS_ALLOW:
-        assert rule.startswith(("Bash(agent-gh ", "Bash(agent-git ", "Bash(agency-ops ")), rule
-        inner = rule[len("Bash(") : -1]
-        assert "*" not in inner[:-1], f"wildcard before the end: {rule}"
-        assert not inner.startswith(("agent-gh api", "agent-gh *", "agent-git *", "agency-ops *")), rule
-    merge = [r for r in installer.AUTONOMOUS_ALLOW if "pr merge" in r]
-    assert merge == ["Bash(agent-gh pr merge --squash --auto --delete-branch *)"]
-    ops_rules = [r for r in installer.AUTONOMOUS_ALLOW if "agency-ops" in r]
-    assert ops_rules, "AUTONOMOUS_ALLOW must include narrow agency-ops rules"
-    assert any("agency-ops pick" in r for r in ops_rules)
-    assert any("agency-ops ship" in r for r in ops_rules)
-    assert "Bash(agency-ops handoff)" in installer.AUTONOMOUS_ALLOW
-    assert "Bash(agency-ops handoff *)" in installer.AUTONOMOUS_ALLOW
 
 
 def test_invisible_auto_handoff_docs_and_skill_contract() -> None:
@@ -1341,14 +1102,12 @@ def _fake_cli(monkeypatch: pytest.MonkeyPatch, *, broker: bool) -> list[list[str
         (True, ["--required-check", "verify", "--no-ruleset"], False),
     ],
 )
-def test_main_writes_merge_rules_only_for_gated_autonomous_broker_repos(
+def test_main_enables_auto_merge_only_for_gated_autonomous_broker_repos(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broker: bool, args: list[str], expect_rules: bool
 ) -> None:
     repo = make_repo(tmp_path)
     calls = _fake_cli(monkeypatch, broker=broker)
     installer.main([str(repo), "--no-labels", *args])
-    perms = json.loads((repo / ".claude" / "settings.json").read_text())["permissions"]
-    assert ("allow" in perms) == expect_rules
     auto = [c for c in calls if "allow_auto_merge=true" in c]
     assert bool(auto) == expect_rules
 
@@ -1375,8 +1134,6 @@ def test_install_agy_plugins_generates_and_updates_plugins_json(
             str(repo),
             "--offline",
             "--dry-run",
-            "--vendors",
-            "antigravity",
             "--agy-plugins",
             "cloudflare,notion",
         ]
@@ -1385,13 +1142,11 @@ def test_install_agy_plugins_generates_and_updates_plugins_json(
     assert not (repo / ".agents" / "plugins.json").exists()
 
     # Initial generation with default --agy-plugins-dir
-    rc = installer.main(
-        [str(repo), "--offline", "--vendors", "antigravity", "--agy-plugins", "cloudflare, notion"]
-    )
+    rc = installer.main([str(repo), "--offline", "--agy-plugins", "cloudflare, notion"])
     assert rc == 0
     plugins_json = repo / ".agents" / "plugins.json"
     assert plugins_json.is_file()
-    assert (repo / ".agents" / "agy_plugins.py").is_file()
+    assert (repo / ".agents" / "plugins.py").is_file()
     assert json.loads(plugins_json.read_text(encoding="utf-8")) == {
         "entries": [
             {
@@ -1416,9 +1171,7 @@ def test_install_agy_plugins_generates_and_updates_plugins_json(
         + "\n",
         encoding="utf-8",
     )
-    rc2 = installer.main(
-        [str(repo), "--offline", "--vendors", "antigravity", "--agy-plugins", "cloudflare,worldbuilder"]
-    )
+    rc2 = installer.main([str(repo), "--offline", "--agy-plugins", "cloudflare,worldbuilder"])
     assert rc2 == 0
     updated = json.loads(plugins_json.read_text(encoding="utf-8"))
     assert updated["inherits"] == [{"path": "shared/plugins.json"}]
@@ -1432,8 +1185,6 @@ def test_install_agy_plugins_generates_and_updates_plugins_json(
         [
             str(repo),
             "--offline",
-            "--vendors",
-            "antigravity",
             "--agy-plugins",
             "custom-p",
             "--agy-plugins-dir",
@@ -1486,9 +1237,6 @@ def test_parallel_batch_and_no_reread_rule_present() -> None:
         HARNESS / "core" / "roles" / "implementer.md",
         HARNESS / "core" / "roles" / "reviewer.md",
         HARNESS / "core" / "roles" / "scout.md",
-        HARNESS / ".claude" / "agents" / "implementer.md",
-        HARNESS / ".claude" / "agents" / "reviewer.md",
-        HARNESS / ".claude" / "agents" / "scout.md",
     )
     for path in targets:
         text = path.read_text(encoding="utf-8")
@@ -1496,7 +1244,7 @@ def test_parallel_batch_and_no_reread_rule_present() -> None:
 
 
 def test_medium_default_model_tiering_and_50k_rule() -> None:
-    tmpl = (HARNESS / "core" / "workflows" / "next_batch.py.tmpl").read_text(encoding="utf-8")
+    tmpl = (HARNESS / "runtime" / "workflows" / "next_batch.py.tmpl").read_text(encoding="utf-8")
     assert '"M": "inherit"' in tmpl
     assert 'REVIEWER_MODEL = "inherit"' in tmpl
     assert '"M": "pro"' not in tmpl
@@ -1528,48 +1276,31 @@ def test_medium_default_model_tiering_and_50k_rule() -> None:
         assert "M` → `sonnet`/`medium`, `pro` on Antigravity" not in text, path
 
 
-def test_install_antigravity_codex_subset_includes_guards_without_claude(tmp_path: Path) -> None:
+def test_install_includes_guards_without_claude(tmp_path: Path) -> None:
     repo = make_repo(tmp_path)
-    installer.install(repo, vendors=("antigravity", "codex"))
+    installer.install(repo)
     guards_dst = repo / ".agents" / "guards.py"
     assert guards_dst.is_file()
-    assert guards_dst.read_bytes() == (HARNESS / ".claude" / "hooks" / "guards.py").read_bytes()
+    assert guards_dst.read_bytes() == (HARNESS / "tools" / "guards.py").read_bytes()
     assert not (repo / ".agents" / "dash.py").exists()
     assert not (repo / ".claude").exists()
 
 
-def test_install_codeowners_warns_when_agents_or_claude_missing(tmp_path: Path) -> None:
-    # Missing /.agents/ when want_agents is True
+def test_install_codeowners_warns_when_agents_missing(tmp_path: Path) -> None:
     repo_a = make_repo(tmp_path / "a")
     (repo_a / ".github").mkdir()
-    (repo_a / ".github" / "CODEOWNERS").write_text("/.claude/ @me\n", encoding="utf-8")
-    res_all = installer.install(repo_a, owner="@me")
-    assert any("CODEOWNERS" in n and "/.agents/" in n for n in res_all.notes)
-    res_codex = installer.install(repo_a, owner="@me", vendors=("codex",))
-    assert any("CODEOWNERS" in n and "/.agents/" in n for n in res_codex.notes)
-    res_claude_only = installer.install(repo_a, owner="@me", vendors=("claude",))
-    assert not any("CODEOWNERS" in n for n in res_claude_only.notes)
+    (repo_a / ".github" / "CODEOWNERS").write_text("* @someone\n", encoding="utf-8")
+    res_a = installer.install(repo_a, owner="@me")
+    assert any("CODEOWNERS" in n and "/.agents/" in n for n in res_a.notes)
 
-    # Missing /.claude/ when want_claude is True
-    repo_b = make_repo(tmp_path / "b")
-    (repo_b / ".github").mkdir()
-    (repo_b / ".github" / "CODEOWNERS").write_text("/.agents/ @me\n", encoding="utf-8")
-    res_b_all = installer.install(repo_b, owner="@me")
-    assert any("CODEOWNERS" in n and "/.claude/" in n for n in res_b_all.notes)
-    res_b_codex = installer.install(repo_b, owner="@me", vendors=("codex",))
-    assert not any("CODEOWNERS" in n for n in res_b_codex.notes)
-
-    # Both present -> no warning
     repo_c = make_repo(tmp_path / "c")
     (repo_c / ".github").mkdir()
-    (repo_c / ".github" / "CODEOWNERS").write_text("/.claude/ @me\n/.agents/ @me\n", encoding="utf-8")
+    (repo_c / ".github" / "CODEOWNERS").write_text("/.agents/ @me\n", encoding="utf-8")
     res_c = installer.install(repo_c, owner="@me")
     assert not any("CODEOWNERS" in n for n in res_c.notes)
 
 
-def test_ship_install_pr_body_reflects_vendors_and_paths(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_ship_install_pr_body_reflects_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = make_repo(tmp_path)
     cmds: list[list[str]] = []
 
@@ -1579,7 +1310,7 @@ def test_ship_install_pr_body_reflects_vendors_and_paths(
     def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
         cmds.append(cmd)
         if cmd[1] == "status":
-            return subprocess.CompletedProcess(cmd, 0, "A  .agents/dash.py\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "A  .agents/hooks.py\n", "")
         if cmd[1:3] == ["pr", "create"]:
             return subprocess.CompletedProcess(cmd, 0, "https://github.com/org/repo/pull/42\n", "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -1587,56 +1318,43 @@ def test_ship_install_pr_body_reflects_vendors_and_paths(
     monkeypatch.setattr(installer.shutil, "which", fake_which)
     monkeypatch.setattr(installer.subprocess, "run", fake_run)
 
-    res = installer.install(repo, owner="@me", vendors=("codex",))
-    installer.ship_install_pr(repo, "human-review", paths=res.paths, vendors=("codex",))
+    res = installer.install(repo, owner="@me")
+    installer.ship_install_pr(repo, "human-review", paths=res.paths)
     pr_cmd = next(c for c in cmds if c[1:3] == ["pr", "create"])
     body = pr_cmd[pr_cmd.index("--body") + 1]
     assert ".agents/" in body
     assert ".claude/" not in body
-    assert "codex" in body
 
 
 def test_install_check_mode_reports_clean_and_drift(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     repo = make_repo(tmp_path)
-    installer.install(repo, vendors=("codex",))
+    installer.install(repo)
 
     # Clean repo exits 0
-    assert installer.main([str(repo), "--vendors", "codex", "--check"]) == 0
+    assert installer.main([str(repo), "--check"]) == 0
     out = capsys.readouterr().out
     assert "drift" not in out.lower() or "no drift" in out.lower()
 
     # Differing harness file exits 1 and is not modified
     guards_dst = repo / ".agents" / "guards.py"
     guards_dst.write_text("# modified locally\n", encoding="utf-8")
-    assert installer.main([str(repo), "--vendors", "codex", "--check"]) == 1
+    assert installer.main([str(repo), "--check"]) == 1
     out = capsys.readouterr().out
     assert ".agents/guards.py" in out
     assert guards_dst.read_text(encoding="utf-8") == "# modified locally\n"
 
     # Missing harness file exits 1
     guards_dst.unlink()
-    assert installer.main([str(repo), "--vendors", "codex", "--check"]) == 1
+    assert installer.main([str(repo), "--check"]) == 1
     out = capsys.readouterr().out
     assert ".agents/guards.py" in out
     assert not guards_dst.exists()
 
-    # Claude-only check mode
-    repo_c = make_repo(tmp_path / "claude")
-    installer.install(repo_c, vendors=("claude",))
-    assert installer.main([str(repo_c), "--vendors", "claude", "--check"]) == 0
-    (repo_c / ".claude" / "hooks" / "gtq.py").write_text("# drifted\n", encoding="utf-8")
-    assert installer.main([str(repo_c), "--vendors", "claude", "--check"]) == 1
-    out = capsys.readouterr().out
-    assert ".claude/hooks/gtq.py" in out
-
 
 def test_usage_documents_agents_dash_and_check_flag() -> None:
     usage = (ROOT / "USAGE.md").read_text(encoding="utf-8")
-    assert ".agents/dash.py" in usage
-    assert ".claude/hooks/dash.py" in usage
-    assert "agency-dash" in usage
     assert "--check" in usage
 
 
@@ -1650,26 +1368,17 @@ def test_install_check_and_force_refresh_managed_blocks_in_place(
         "## Repo Footer\nKeep me.\n",
         encoding="utf-8",
     )
-    (repo / "CLAUDE.md").write_text(
-        "# Repo Claude\n\nTop note.\n\n"
-        "<!-- groundhog-agency:start -->\nold claude block\n<!-- groundhog-agency:end -->\n\n"
-        "Bottom note.\n",
-        encoding="utf-8",
-    )
-    # Install everything else cleanly first (without --force, outdated blocks are skipped).
+    # Install everything else cleanly first (without --force, outdated block is skipped).
     res = installer.install(repo)
     assert any("AGENTS.md" in s for s in res.skipped)
-    assert any("CLAUDE.md" in s for s in res.skipped)
     assert "old agents workflow" in (repo / "AGENTS.md").read_text(encoding="utf-8")
-    assert "old claude block" in (repo / "CLAUDE.md").read_text(encoding="utf-8")
 
-    # --check must exit 1 and report both outdated blocks.
+    # --check must exit 1 and report outdated block.
     assert installer.main([str(repo), "--check"]) == 1
     out = capsys.readouterr().out
     assert "AGENTS.md" in out
-    assert "CLAUDE.md" in out
 
-    # --force refreshes both blocks in place while preserving surrounding text.
+    # --force refreshes block in place while preserving surrounding text.
     assert installer.main([str(repo), "--offline", "--force"]) == 0
     capsys.readouterr()
 
@@ -1678,36 +1387,7 @@ def test_install_check_and_force_refresh_managed_blocks_in_place(
     assert agents_text.endswith("<!-- groundhog-agency:end -->\n\n## Repo Footer\nKeep me.\n")
     assert "old agents workflow" not in agents_text
 
-    claude_text = (repo / "CLAUDE.md").read_text(encoding="utf-8")
-    assert claude_text.startswith("# Repo Claude\n\nTop note.\n\n<!-- groundhog-agency:start -->\n")
-    assert claude_text.endswith("<!-- groundhog-agency:end -->\n\nBottom note.\n")
-    assert "old claude block" not in claude_text
-
     # After --force, --check exits 0.
-    assert installer.main([str(repo), "--check"]) == 0
-
-
-def test_install_check_and_force_claude_md_with_external_agents_import(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    repo = make_repo(tmp_path)
-    (repo / "CLAUDE.md").write_text("# Mine\n@AGENTS.md\n", encoding="utf-8")
-    installer.install(repo)
-    assert installer.main([str(repo), "--check"]) == 0
-    capsys.readouterr()
-
-    # Drift the managed block while keeping external @AGENTS.md.
-    (repo / "CLAUDE.md").write_text(
-        "# Mine\n@AGENTS.md\n\n<!-- groundhog-agency:start -->\nstale\n<!-- groundhog-agency:end -->\n",
-        encoding="utf-8",
-    )
-    assert installer.main([str(repo), "--check"]) == 1
-    assert "CLAUDE.md" in capsys.readouterr().out
-
-    installer.install(repo, force=True)
-    claude_text = (repo / "CLAUDE.md").read_text(encoding="utf-8")
-    assert claude_text.count("@AGENTS.md") == 1
-    assert claude_text.startswith("# Mine\n@AGENTS.md\n\n")
     assert installer.main([str(repo), "--check"]) == 0
 
 
@@ -1728,39 +1408,39 @@ def test_install_adds_agents_pycache_to_git_info_exclude_idempotently(tmp_path: 
     assert exclude.read_text(encoding="utf-8").splitlines().count(".agents/__pycache__/") == 1
 
 
-def test_install_check_and_force_clean_obsolete_claude_agy_hooks(
+def test_install_check_and_force_clean_obsolete_agents_agy_hooks(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     repo = make_repo(tmp_path)
     installer.install(repo)
-    stale = repo / ".claude" / "hooks" / "agy_hooks.py"
-    stale.write_text("# stale duplicate\n", encoding="utf-8")
+    stale = repo / ".agents" / "agy_hooks.py"
+    stale.write_text("# stale legacy hook\n", encoding="utf-8")
 
     # --check flags stale file as drift and does not delete it.
     assert installer.main([str(repo), "--check"]) == 1
     out = capsys.readouterr().out
-    assert ".claude/hooks/agy_hooks.py" in out
+    assert ".agents/agy_hooks.py" in out
     assert stale.exists()
 
     # Without --force, install skips removing it.
     res_no_force = installer.install(repo)
     assert stale.exists()
-    assert any(".claude/hooks/agy_hooks.py" in s for s in res_no_force.skipped)
+    assert any(".agents/agy_hooks.py" in s for s in res_no_force.skipped)
 
     # With --force, install removes it and --check passes.
     res_force = installer.install(repo, force=True)
     assert not stale.exists()
-    assert any(".claude/hooks/agy_hooks.py" in w for w in res_force.written)
-    assert ".claude/hooks/agy_hooks.py" in res_force.paths
+    assert any(".agents/agy_hooks.py" in w for w in res_force.written)
+    assert ".agents/agy_hooks.py" in res_force.paths
     assert installer.main([str(repo), "--check"]) == 0
 
 
-def test_install_refuses_symlinked_obsolete_claude_agy_hooks(tmp_path: Path) -> None:
+def test_install_refuses_symlinked_obsolete_agents_agy_hooks(tmp_path: Path) -> None:
     repo = make_repo(tmp_path)
     installer.install(repo)
     outside = tmp_path / "outside.py"
     outside.write_text("keep\n", encoding="utf-8")
-    stale = repo / ".claude" / "hooks" / "agy_hooks.py"
+    stale = repo / ".agents" / "agy_hooks.py"
     stale.symlink_to(outside)
 
     with pytest.raises(installer.UnsafePath):
@@ -2311,12 +1991,12 @@ def test_ship_install_pr_skips_gitignored_paths_in_real_git_repo(
     git("config", "user.name", "Test User")
     git("config", "user.email", "test@example.com")
     git("config", "commit.gpgsign", "false")
-    (repo / ".gitignore").write_text(".claude/\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(".agents/\n", encoding="utf-8")
     git("add", ".gitignore")
     git("commit", "-m", "initial")
 
     res = installer.install(repo, owner="@octo-cat")
-    assert any(p.startswith(".claude/") for p in res.paths)
+    assert any(p.startswith(".agents/") for p in res.paths)
     assert "AGENTS.md" in res.paths
 
     def fake_which(name: str) -> str | None:
@@ -2337,21 +2017,21 @@ def test_ship_install_pr_skips_gitignored_paths_in_real_git_repo(
     assert "skipping" in capsys.readouterr().err
     committed = set(git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines())
     assert "AGENTS.md" in committed
-    assert not any(p.startswith(".claude/") for p in committed)
+    assert not any(p.startswith(".agents/") for p in committed)
 
 
-def test_self_check_defaults_to_antigravity_and_codex(
+def test_self_check_runs_drift_check_without_vendors(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    seen: list[tuple[Path, tuple[str, ...]]] = []
+    seen: list[Path] = []
 
-    def fake_check_drift(target: Path, vendors: tuple[str, ...] = installer.ALL_VENDORS) -> list[str]:
-        seen.append((target, vendors))
+    def fake_check_drift(target: Path) -> list[str]:
+        seen.append(target)
         return []
 
     monkeypatch.setattr(installer, "check_drift", fake_check_drift)
     rc = installer.main([str(installer.HERE), "--check"])
     out = capsys.readouterr().out
     assert rc == 0
-    assert seen == [(installer.HERE, ("antigravity", "codex"))]
-    assert "ok: no drift (antigravity, codex)" in out
+    assert seen == [installer.HERE]
+    assert "ok: no drift" in out

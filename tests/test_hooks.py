@@ -19,8 +19,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 HARNESS = ROOT / "harness"
-AGY_HOOKS_PATH = HARNESS / ".claude" / "hooks" / "agy_hooks.py"
-HOOKS_JSON_PATH = HARNESS / "core" / "hooks.json"
+AGY_HOOKS_PATH = HARNESS / "runtime" / "hooks.py"
+HOOKS_JSON_PATH = HARNESS / "runtime" / "hooks.json"
 
 
 def _load() -> ModuleType:
@@ -92,14 +92,14 @@ def test_hooks_json_schema_matches_antigravity_contract() -> None:
     matchers = {entry["matcher"]: entry for entry in pre_tool}
     assert set(matchers) == {"run_command", "read_file", "edit_file|write_file"}
     write_entry = matchers["edit_file|write_file"]
-    assert write_entry["hooks"][0]["command"] == "python3 -I ./agy_hooks.py pretool-write"
+    assert write_entry["hooks"][0]["command"] == "python3 -I ./hooks.py pretool-write"
     assert write_entry["hooks"][0]["timeout"] == 10
     for entry in pre_tool:
         assert isinstance(entry["hooks"], list) and entry["hooks"]
         for handler in entry["hooks"]:
             assert handler["type"] == "command"
-            assert handler["command"].startswith("python3 -I ./agy_hooks.py ")
-            assert ".agents/agy_hooks.py" not in handler["command"]
+            assert handler["command"].startswith("python3 -I ./hooks.py ")
+            assert ".agents/hooks.py" not in handler["command"]
             assert ".claude/hooks/" not in handler["command"]
             assert isinstance(handler["timeout"], int) and handler["timeout"] > 0
 
@@ -113,8 +113,8 @@ def test_hooks_json_schema_matches_antigravity_contract() -> None:
         assert isinstance(entry["hooks"], list) and entry["hooks"]
         for handler in entry["hooks"]:
             assert handler["type"] == "command"
-            assert handler["command"].startswith("python3 -I ./agy_hooks.py ")
-            assert ".agents/agy_hooks.py" not in handler["command"]
+            assert handler["command"].startswith("python3 -I ./hooks.py ")
+            assert ".agents/hooks.py" not in handler["command"]
             assert ".claude/hooks/" not in handler["command"]
             assert isinstance(handler["timeout"], int) and handler["timeout"] > 0
 
@@ -124,8 +124,8 @@ def test_hooks_json_schema_matches_antigravity_contract() -> None:
     assert "matcher" not in pre_inv[0]
     assert "hooks" not in pre_inv[0]
     assert pre_inv[0]["type"] == "command"
-    assert pre_inv[0]["command"].startswith("python3 -I ./agy_hooks.py ")
-    assert ".agents/agy_hooks.py" not in pre_inv[0]["command"]
+    assert pre_inv[0]["command"].startswith("python3 -I ./hooks.py ")
+    assert ".agents/hooks.py" not in pre_inv[0]["command"]
     assert ".claude/hooks/" not in pre_inv[0]["command"]
     assert isinstance(pre_inv[0]["timeout"], int) and pre_inv[0]["timeout"] > 0
 
@@ -133,10 +133,13 @@ def test_hooks_json_schema_matches_antigravity_contract() -> None:
 def test_hooks_json_commands_resolve_from_agents_cwd(tmp_path: Path) -> None:
     agents_dir = tmp_path / ".agents"
     agents_dir.mkdir()
-    hooks_dir = AGY_HOOKS_PATH.parent
+    runtime_dir = HARNESS / "runtime"
+    tools_dir = HARNESS / "tools"
     shutil.copy2(HOOKS_JSON_PATH, agents_dir / "hooks.json")
-    for script_name in ("agy_hooks.py", "guards.py", "gtq.py", "repomap.py"):
-        shutil.copy2(hooks_dir / script_name, agents_dir / script_name)
+    for script_name in ("hooks.py", "env.py"):
+        shutil.copy2(runtime_dir / script_name, agents_dir / script_name)
+    for script_name in ("guards.py", "gtq.py", "repomap.py"):
+        shutil.copy2(tools_dir / script_name, agents_dir / script_name)
     raw = json.loads((agents_dir / "hooks.json").read_text(encoding="utf-8"))
     group = raw["groundhog-agency"]
 
@@ -1947,14 +1950,17 @@ def test_multiroot_workspace_only_runs_primary_hook_instance(tmp_path: Path) -> 
     for r in (repo_a, repo_b, repo_plain):
         r.mkdir()
 
-    # Copy agy_hooks.py, sibling helpers, and hooks.json into both repo_a/.agents and repo_b/.agents.
-    hooks_dir = AGY_HOOKS_PATH.parent
-    hooks_json_src = hooks_dir.parent.parent / "core" / "hooks.json"
+    # Copy hooks.py, env.py, sibling tools, and hooks.json into both repo_a/.agents and repo_b/.agents.
+    runtime_dir = HARNESS / "runtime"
+    tools_dir = HARNESS / "tools"
+    hooks_json_src = HOOKS_JSON_PATH
     for r in (repo_a, repo_b):
         agents = r / ".agents"
         agents.mkdir()
-        for fname in ("agy_hooks.py", "guards.py", "gtq.py", "repomap.py", "trim.py"):
-            (agents / fname).write_text((hooks_dir / fname).read_text(encoding="utf-8"), encoding="utf-8")
+        for fname in ("hooks.py", "env.py"):
+            (agents / fname).write_text((runtime_dir / fname).read_text(encoding="utf-8"), encoding="utf-8")
+        for fname in ("guards.py", "gtq.py", "repomap.py", "trim.py"):
+            (agents / fname).write_text((tools_dir / fname).read_text(encoding="utf-8"), encoding="utf-8")
         (agents / "hooks.json").write_text(hooks_json_src.read_text(encoding="utf-8"), encoding="utf-8")
 
     # Helper unit check: repo_a owns multi-root [repo_a, repo_b]; repo_b is secondary.
@@ -1963,11 +1969,11 @@ def test_multiroot_workspace_only_runs_primary_hook_instance(tmp_path: Path) -> 
         "workspacePaths": [str(repo_a), str(repo_b)],
     }
     assert (
-        agy._is_duplicate_workspace_hook(multi_data, repo_a, script_path=repo_a / ".agents" / "agy_hooks.py")
+        agy._is_duplicate_workspace_hook(multi_data, repo_a, script_path=repo_a / ".agents" / "hooks.py")
         is False
     )
     assert (
-        agy._is_duplicate_workspace_hook(multi_data, repo_a, script_path=repo_b / ".agents" / "agy_hooks.py")
+        agy._is_duplicate_workspace_hook(multi_data, repo_a, script_path=repo_b / ".agents" / "hooks.py")
         is True
     )
 
@@ -1978,7 +1984,7 @@ def test_multiroot_workspace_only_runs_primary_hook_instance(tmp_path: Path) -> 
     }
     assert (
         agy._is_duplicate_workspace_hook(
-            fallback_data, repo_plain, script_path=repo_b / ".agents" / "agy_hooks.py"
+            fallback_data, repo_plain, script_path=repo_b / ".agents" / "hooks.py"
         )
         is False
     )
@@ -1999,7 +2005,7 @@ def test_multiroot_workspace_only_runs_primary_hook_instance(tmp_path: Path) -> 
 
     def _run_hook(repo: Path, subcmd: str, payload_json: str) -> dict[str, object]:
         proc = subprocess.run(
-            [sys.executable, "-I", "./agy_hooks.py", subcmd],
+            [sys.executable, "-I", "./hooks.py", subcmd],
             input=payload_json,
             cwd=repo / ".agents",
             capture_output=True,
@@ -2428,13 +2434,16 @@ def test_pretool_write_normalises_traversal_and_symlinks(tmp_path: Path) -> None
 def test_pretool_write_honours_duplicate_workspace_hook(tmp_path: Path) -> None:
     repo_a = tmp_path / "repo_a"
     repo_b = tmp_path / "repo_b"
-    hooks_dir = AGY_HOOKS_PATH.parent
-    hooks_json_src = hooks_dir.parent.parent / "core" / "hooks.json"
+    runtime_dir = HARNESS / "runtime"
+    tools_dir = HARNESS / "tools"
+    hooks_json_src = HOOKS_JSON_PATH
     for r in (repo_a, repo_b):
         agents = r / ".agents"
         agents.mkdir(parents=True)
-        for fname in ("agy_hooks.py", "guards.py", "gtq.py", "repomap.py", "trim.py"):
-            (agents / fname).write_text((hooks_dir / fname).read_text(encoding="utf-8"), encoding="utf-8")
+        for fname in ("hooks.py", "env.py"):
+            (agents / fname).write_text((runtime_dir / fname).read_text(encoding="utf-8"), encoding="utf-8")
+        for fname in ("guards.py", "gtq.py", "repomap.py", "trim.py"):
+            (agents / fname).write_text((tools_dir / fname).read_text(encoding="utf-8"), encoding="utf-8")
         (agents / "hooks.json").write_text(hooks_json_src.read_text(encoding="utf-8"), encoding="utf-8")
 
     payload = json.dumps(
@@ -2447,7 +2456,7 @@ def test_pretool_write_honours_duplicate_workspace_hook(tmp_path: Path) -> None:
         }
     )
     primary = subprocess.run(
-        [sys.executable, "-I", "./agy_hooks.py", "pretool-write"],
+        [sys.executable, "-I", "./hooks.py", "pretool-write"],
         input=payload,
         cwd=repo_a / ".agents",
         capture_output=True,
@@ -2455,7 +2464,7 @@ def test_pretool_write_honours_duplicate_workspace_hook(tmp_path: Path) -> None:
         check=False,
     )
     secondary = subprocess.run(
-        [sys.executable, "-I", "./agy_hooks.py", "pretool-write"],
+        [sys.executable, "-I", "./hooks.py", "pretool-write"],
         input=payload,
         cwd=repo_b / ".agents",
         capture_output=True,

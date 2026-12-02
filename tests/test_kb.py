@@ -12,7 +12,7 @@ from types import ModuleType
 import pytest
 from test_gtq import gtq
 
-KB_PATH = Path(__file__).resolve().parents[1] / "harness" / ".claude" / "hooks" / "kb.py"
+KB_PATH = Path(__file__).resolve().parents[1] / "harness" / "tools" / "kb.py"
 
 
 def _load_kb() -> ModuleType:
