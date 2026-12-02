@@ -514,6 +514,58 @@ def test_pretool_command_overwrite_preserves_command_key(repo: Path) -> None:
     assert res["overwrite"]["command"].endswith("trim.py -- git status")
 
 
+def test_trim_script_ref_returns_resolved_path_across_cwds(repo: Path) -> None:
+    agents_dir = repo / ".agents"
+    agents_dir.mkdir(exist_ok=True)
+    for src in (
+        HARNESS / "runtime" / "hooks.py",
+        HARNESS / "runtime" / "env.py",
+        HARNESS / "tools" / "guards.py",
+        HARNESS / "tools" / "gtq.py",
+        HARNESS / "tools" / "repomap.py",
+        HARNESS / "tools" / "trim.py",
+    ):
+        shutil.copy2(src, agents_dir / src.name)
+
+    spec = importlib.util.spec_from_file_location("installed_hooks_trim_test", agents_dir / "hooks.py")
+    assert spec and spec.loader
+    installed = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(installed)
+
+    expected_trim = (agents_dir / "trim.py").resolve()
+    trim_ref = installed._trim_script_ref(repo)
+    assert Path(trim_ref).is_absolute()
+    assert Path(trim_ref) == expected_trim
+    assert installed._trim_script_ref() == str(expected_trim)
+
+    for work_dir in (repo / ".ws" / "t-193", repo / "nested" / "subdir"):
+        work_dir.mkdir(parents=True, exist_ok=True)
+        for base_payload in (
+            {"cwd": str(work_dir), "workspacePaths": [str(repo)]},
+            {"cwd": str(work_dir)},
+        ):
+            res = installed.handle_pretool_command(
+                base_payload
+                | {
+                    "hookEventName": "PreToolUse",
+                    "agentType": "implementer",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "git status --short"}},
+                }
+            )
+            assert res["decision"] == "allow"
+            rewritten = res["overwrite"]["CommandLine"]
+            assert rewritten == f"python3 -I {shlex.quote(str(expected_trim))} -- git status --short"
+            proc = subprocess.run(
+                rewritten,
+                shell=True,
+                cwd=work_dir,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, proc.stderr
+
+
 # ------------------------------------------------------------------ PreToolUse: read_file
 
 
@@ -1440,12 +1492,87 @@ def test_preinvocation_context_ceiling_auto_handoff_and_grace_window(
 def test_preinvocation_skips_context_and_auto_handoff_for_subagents(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Subagents skip cold-resume and auto-handoff prompts while enforcing wrap-up guards."""
     agy = _load()
     now = 1_800_000_000.0
     monkeypatch.setattr(agy.time, "time", lambda: now)
 
+    # Stale transcript below ctx_warn (90k > 80k idle threshold): main session receives cold-resume
+    # /handoff warning, whereas all subagent identification paths skip cold-resume context-reset.
     tr = _write_transcript(
         tmp_path / "tr.jsonl",
+        [
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 500),
+                "model": "gemini-4-hydrogen-medium",
+                "input_tokens": 5_000,
+                "cache_read_tokens": 85_000,
+            }
+        ],
+    )
+    wt = tmp_path / ".worktrees" / "t-105"
+    wt.mkdir(parents=True)
+    ws = tmp_path / ".ws" / "t-193"
+    ws.mkdir(parents=True)
+    subagent_payloads: list[dict[str, Any]] = [
+        {
+            "hookEventName": "PreInvocation",
+            "cwd": str(tmp_path),
+            "conversationId": "sub-skip-1",
+            "transcriptPath": str(tr),
+            "modelName": "gemini-4-hydrogen-medium",
+            "agentType": "implementer",
+        },
+        {
+            "hookEventName": "PreInvocation",
+            "cwd": str(tmp_path),
+            "conversationId": "sub-skip-2",
+            "transcriptPath": str(tr),
+            "modelName": "gemini-4-hydrogen-medium",
+            "isSubagent": True,
+        },
+        {
+            "hookEventName": "PreInvocation",
+            "cwd": str(wt),
+            "conversationId": "sub-skip-3",
+            "transcriptPath": str(tr),
+            "modelName": "gemini-4-hydrogen-medium",
+        },
+        {
+            "hookEventName": "PreInvocation",
+            "cwd": str(ws),
+            "conversationId": "sub-skip-4",
+            "transcriptPath": str(tr),
+            "modelName": "gemini-4-hydrogen-medium",
+        },
+    ]
+
+    main_res = agy.handle_preinvocation(
+        {
+            "hookEventName": "PreInvocation",
+            "cwd": str(tmp_path),
+            "conversationId": "main-cold-check",
+            "transcriptPath": str(tr),
+            "modelName": "gemini-4-hydrogen-medium",
+        }
+    )
+    assert "STATUS.md" in main_res["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    for payload in subagent_payloads:
+        assert agy.handle_preinvocation(payload) == {"decision": "allow"}
+
+    # Model switch guard still applies to subagents (without injecting handoff).
+    switched = agy.handle_preinvocation(subagent_payloads[0] | {"modelName": "claude-sonnet-5-5"})
+    assert switched.get("terminationBehavior") == ""
+    msg = switched["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "pinned" in msg.lower()
+    assert "STATUS.md" not in msg and "agency-ops handoff" not in msg and "/handoff" not in msg
+
+    # Even at >=180k in default or terminate mode, subagents skip auto-handoff prompts.
+    _write_transcript(
+        tr,
         [
             {
                 "step_index": 4,
@@ -1457,9 +1584,46 @@ def test_preinvocation_skips_context_and_auto_handoff_for_subagents(
             }
         ],
     )
+    default_halt = agy.handle_preinvocation(subagent_payloads[1])
+    default_msg = default_halt["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "STATUS.md" not in default_msg
+    assert "agency-ops handoff" not in default_msg
+    assert "/handoff" not in default_msg
+
+    monkeypatch.setenv("AGENCY_CTX_HALT_MODE", "terminate")
+    term_halt = agy.handle_preinvocation(subagent_payloads[2])
+    assert term_halt.get("terminationBehavior") == "terminate"
+    term_msg = term_halt["injectSteps"][0]["errorMessage"]["userMessage"]
+    assert "STATUS.md" not in term_msg
+    assert "agency-ops handoff" not in term_msg
+    assert "/handoff" not in term_msg
+
+
+def test_preinvocation_enforces_context_guards_without_handoff_for_subagents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agy = _load()
+    now = 1_800_000_000.0
+    monkeypatch.setattr(agy.time, "time", lambda: now)
+
+    tr = _write_transcript(
+        tmp_path / "tr.jsonl",
+        [
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 500),
+                "model": "gemini-4-hydrogen-medium",
+                "input_tokens": 5_000,
+                "cache_read_tokens": 115_000,
+            }
+        ],
+    )
 
     wt = tmp_path / ".worktrees" / "t-105"
     wt.mkdir(parents=True)
+    ws = tmp_path / ".ws" / "t-193"
+    ws.mkdir(parents=True)
     subagent_payloads: list[dict[str, Any]] = [
         {
             "hookEventName": "PreInvocation",
@@ -1484,15 +1648,81 @@ def test_preinvocation_skips_context_and_auto_handoff_for_subagents(
             "transcriptPath": str(tr),
             "modelName": "gemini-4-hydrogen-medium",
         },
+        {
+            "hookEventName": "PreInvocation",
+            "cwd": str(ws),
+            "conversationId": "sub-conv-4",
+            "transcriptPath": str(tr),
+            "modelName": "gemini-4-hydrogen-medium",
+        },
     ]
 
+    # At 120k, all subagent identification paths receive a single subagent wrap-up warning
+    # (and cold-resume is still skipped despite stale timestamp).
     for payload in subagent_payloads:
+        warn = agy.handle_preinvocation(payload)
+        assert warn.get("terminationBehavior") == ""
+        steps = warn.get("injectSteps")
+        assert isinstance(steps, list) and len(steps) == 1
+        msg = steps[0]["systemMessage"]["systemMessage"]
+        assert "120,000" in msg
+        assert "return" in msg.lower() or "wrap up" in msg.lower()
+        assert "STATUS.md" not in msg
+        assert "agency-ops handoff" not in msg
+        assert "/handoff" not in msg
+        assert "cold-cache" not in msg.lower()
+        # Second call in same conversation does not re-warn.
         assert agy.handle_preinvocation(payload) == {"decision": "allow"}
 
-    # Even in terminate mode or at warn-level context + cold-resume, subagents never get handoff prompts.
-    monkeypatch.setenv("AGENCY_CTX_HALT_MODE", "terminate")
-    assert agy.handle_preinvocation(subagent_payloads[0]) == {"decision": "allow"}
+    # At 180k in default mode, subagents receive a wrap-up/return prompt, grace window, then overdue reminder.
+    _write_transcript(
+        tr,
+        [
+            {
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "created_at": _iso_ago(now, 500),
+                "model": "gemini-4-hydrogen-medium",
+                "input_tokens": 10_000,
+                "cache_read_tokens": 170_000,
+            }
+        ],
+    )
+    halt_warn = agy.handle_preinvocation(subagent_payloads[0])
+    assert halt_warn.get("terminationBehavior") == ""
+    assert len(halt_warn["injectSteps"]) == 1
+    assert "errorMessage" not in halt_warn["injectSteps"][0]
+    halt_msg = halt_warn["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "180,000" in halt_msg
+    assert "return" in halt_msg.lower()
+    assert "STATUS.md" not in halt_msg
+    assert "agency-ops handoff" not in halt_msg
+    assert "/handoff" not in halt_msg
 
+    # Grace turns (default 3: turns 1 and 2) silently allow, then turn 3 emits overdue wrap-up reminder.
+    assert agy.handle_preinvocation(subagent_payloads[0]) == {"decision": "allow"}
+    assert agy.handle_preinvocation(subagent_payloads[0]) == {"decision": "allow"}
+    overdue = agy.handle_preinvocation(subagent_payloads[0])
+    assert overdue.get("terminationBehavior") == ""
+    overdue_msg = overdue["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "grace" in overdue_msg.lower()
+    assert "return" in overdue_msg.lower()
+    assert "STATUS.md" not in overdue_msg
+    assert "agency-ops handoff" not in overdue_msg
+    assert "/handoff" not in overdue_msg
+
+    # In terminate mode at >=180k, subagent terminates with a subagent-appropriate message.
+    monkeypatch.setenv("AGENCY_CTX_HALT_MODE", "terminate")
+    term = agy.handle_preinvocation(subagent_payloads[1])
+    assert term.get("terminationBehavior") == "terminate"
+    err_msg = term["injectSteps"][0]["errorMessage"]["userMessage"]
+    assert "180,000" in err_msg
+    assert "return" in err_msg.lower()
+    assert "STATUS.md" not in err_msg
+    assert "agency-ops handoff" not in err_msg
+    assert "/handoff" not in err_msg
+
+    # Model switch guard still applies to subagents below halt ceiling (without injecting handoff).
     _write_transcript(
         tr,
         [
@@ -1506,9 +1736,6 @@ def test_preinvocation_skips_context_and_auto_handoff_for_subagents(
             }
         ],
     )
-    assert agy.handle_preinvocation(subagent_payloads[0]) == {"decision": "allow"}
-
-    # Model switch guard still applies to subagents (without injecting handoff).
     switched = agy.handle_preinvocation(subagent_payloads[0] | {"modelName": "claude-sonnet-5-5"})
     assert switched.get("terminationBehavior") == ""
     msg = switched["injectSteps"][0]["systemMessage"]["systemMessage"]
