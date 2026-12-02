@@ -5,7 +5,7 @@ Replaces repetitive orchestrator tool turns with single-shot subcommands:
   sync   Pull default branch, flag failed agent-authored PRs, list in-progress work
   pick   Filter CODEOWNERS-authored ready tickets, resolve blockers, order, check disjoint files
   claim  Swap `ready-for-agent` for `in-progress` via `agent-gh` (with `gh` fallback)
-  ship   Validate diff via `gtq.diff_problems`, check repo policy, push, open PR, queue merge/labels
+  ship   Validate diff via `guards.diff_problems`, check repo policy, push, open PR, queue merge/labels
   watch  Check open agent-authored or specific PRs without `git pull` and label failed tickets
   digest Combine `gtq.py` verdict metrics with open issue counts and open agent-authored PR summary
   handoff Spawn a fresh Antigravity continuation session after updating `STATUS.md`
@@ -76,6 +76,16 @@ _CREATE_COMMIT_MUTATION = (
 )
 
 
+def _load_guards() -> ModuleType:
+    name = "guards_for_ops"
+    spec = importlib.util.spec_from_file_location(name, HERE / "guards.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _load_gtq() -> ModuleType:
     name = "gtq_for_ops"
     spec = importlib.util.spec_from_file_location(name, HERE / "gtq.py")
@@ -86,6 +96,7 @@ def _load_gtq() -> ModuleType:
     return mod
 
 
+guards = _load_guards()
 gtq = _load_gtq()
 _workspace_mod: ModuleType | None = None
 _board_mod: ModuleType | None = None
@@ -591,7 +602,7 @@ def _sync_one(
     git_bin = _resolve_bin("agent-git", "git")
     gh_bin = _resolve_bin("agent-gh", "gh")
 
-    default = gtq.default_branch(project)
+    default = guards.default_branch(project)
     _run([git_bin, "pull", "--ff-only", "--prune"], cwd=project)
 
     prs_raw = _run(
@@ -1029,7 +1040,7 @@ def _slugify_branch(text: str, max_len: int = 40) -> str:
 def _workspace_diff_problems(ws_diff: dict[str, Any]) -> list[str]:
     problems: list[str] = []
     for path in ws_diff.get("changed_files") or []:
-        if gtq.DIFF_PROTECTED_PATH.search(path):
+        if guards.DIFF_PROTECTED_PATH.search(path):
             problems.append(f"protected path {path}")
     for path in ws_diff.get("symlinks") or []:
         problems.append(f"symlink, submodule or mode change: mode 120000 {path}")
@@ -1197,7 +1208,7 @@ def _commit_ws_git_fallback(
             ],
             cwd=tmp_repo,
         )
-        problems = gtq.diff_problems(tmp_repo, base_commit, branch)
+        problems = guards.diff_problems(tmp_repo, base_commit, branch)
         if problems:
             raise RuntimeError("refusing to ship: " + "; ".join(problems))
         _run([git_bin, "push", "-u", "origin", branch], cwd=tmp_repo)
@@ -1206,7 +1217,7 @@ def _commit_ws_git_fallback(
 def cmd_ship(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
     ticket = _parse_ticket_number(args.ticket)
-    default = gtq.default_branch(project)
+    default = guards.default_branch(project)
     base_branch = args.base.removeprefix("origin/") if args.base else default
 
     ws_arg = getattr(args, "ws", None)
@@ -1258,7 +1269,7 @@ def cmd_ship(args: argparse.Namespace) -> int:
         _validate_branch_name(branch, default)
 
         diff_base = args.base or f"origin/{default}"
-        problems = gtq.diff_problems(project, diff_base, branch)
+        problems = guards.diff_problems(project, diff_base, branch)
         if problems:
             print(
                 f"refusing to ship `{branch}`: " + "; ".join(problems),
