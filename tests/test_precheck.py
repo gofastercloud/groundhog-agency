@@ -153,9 +153,16 @@ def test_expected_files_drift_failure(repo: Path, monkeypatch: pytest.MonkeyPatc
             "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
         ),
         (
-            "pytest.mark.skipif",
+            "pytest.mark.skipif(True)",
+            "import pytest\nfrom app import add\n\n"
+            "@pytest.mark.skipif(True, reason='disabled')\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+            "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
+        ),
+        (
+            "pytest.mark.skipif_no_reason",
             "import shutil\nimport pytest\nfrom app import add\n\n"
-            "@pytest.mark.skipif(shutil.which('missing') is None, reason='missing')\n"
+            "@pytest.mark.skipif(shutil.which('missing') is None)\n"
             "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
             "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
         ),
@@ -612,12 +619,12 @@ def test_ws_protected_path_symlink_and_mode_failures(repo: Path, monkeypatch: py
     assert res2["passed"] is False
     assert any("120000" in b or "symlink" in b for b in res2["blockers"])
 
-    # Mode change
+    # Mode change: 100644 -> 100755 (chmod +x) is permitted
     ws3 = Path(ws_mod.create_workspace(repo, 123)["ws_dir"])
     os.chmod(ws3 / "app.py", 0o755)
     res3 = precheck.run_precheck(123, ws=ws3, project=repo, verify="true", expected_files=["app.py"])
-    assert res3["passed"] is False
-    assert any("mode change" in b for b in res3["blockers"])
+    assert res3["passed"] is True, res3["blockers"]
+    assert not any("mode change" in b for b in res3["blockers"])
 
 
 def test_ws_expected_files_drift_and_tdd_test_allowance(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -834,3 +841,305 @@ def test_workspace_diff_problems_hints_mcp_config_for_dot_mcp_json() -> None:
     assert problems[0].startswith("protected path .mcp.json (")
     assert "mcp_config.json" in problems[0]
     assert "plugin.json" in problems[0]
+
+
+@pytest.mark.parametrize(
+    ("kind", "new_test"),
+    [
+        (
+            "pytest.mark.skipif_env",
+            "import shutil\nimport pytest\nfrom app import add\n\n"
+            "@pytest.mark.skipif(shutil.which('missing') is None, reason='requires missing tool')\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+            "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
+        ),
+        (
+            "pytest.mark.skipif_platform",
+            "import sys\nimport pytest\nfrom app import add\n\n"
+            "@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX only')\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+            "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
+        ),
+        (
+            "unittest.skipIf_kw_reason",
+            "import sys\nimport unittest\nfrom app import add\n\n"
+            "@unittest.skipIf(sys.platform == 'win32', reason='POSIX only')\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+            "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
+        ),
+        (
+            "unittest.skipIf_pos_reason",
+            "import sys\nimport unittest\nfrom app import add\n\n"
+            "@unittest.skipIf(sys.platform == 'win32', 'POSIX only')\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+            "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
+        ),
+        (
+            "unittest.skipUnless",
+            "import sys\nimport unittest\nfrom app import add\n\n"
+            "@unittest.skipUnless(sys.platform.startswith('linux'), reason='Linux only')\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+            "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
+        ),
+        (
+            "pytestmark_conditional",
+            "import sys\nimport pytest\nfrom app import add\n\n"
+            "pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='POSIX only')\n\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+            "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
+        ),
+    ],
+)
+def test_conditional_skipif_with_non_constant_condition_and_reason_is_allowed(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, kind: str, new_test: str
+) -> None:
+    precheck = _load()
+    monkeypatch.setattr(precheck.shutil, "which", lambda _name: None)
+
+    branch = f"agent/implementer/t-192-allow-{kind.replace('.', '-')}"
+    _git(repo, "switch", "-qc", branch)
+    (repo / "tests" / "test_app.py").write_text(new_test)
+    _git(repo, "commit", "-qam", f"allow {kind}")
+    _git(repo, "switch", "-q", "main")
+
+    res = precheck.run_precheck(192, branch, project=repo, verify="true")
+    assert res["passed"] is True, f"{kind} unexpectedly blocked: {res['blockers']}"
+    assert res["blockers"] == []
+
+
+@pytest.mark.parametrize(
+    ("kind", "new_test"),
+    [
+        (
+            "skipif_false_const",
+            "import pytest\nfrom app import add\n\n"
+            "@pytest.mark.skipif(False, reason='const')\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+            "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
+        ),
+        (
+            "skipif_not_false_const",
+            "import pytest\nfrom app import add\n\n"
+            "@pytest.mark.skipif(not False, reason='const')\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+            "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
+        ),
+        (
+            "skipif_empty_reason",
+            "import sys\nimport pytest\nfrom app import add\n\n"
+            "@pytest.mark.skipif(sys.platform == 'win32', reason='   ')\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+            "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
+        ),
+        (
+            "unittest_skipIf_true",
+            "import unittest\nfrom app import add\n\n"
+            "@unittest.skipIf(True, reason='const')\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+            "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
+        ),
+        (
+            "unittest_skipIf_no_reason",
+            "import sys\nimport unittest\nfrom app import add\n\n"
+            "@unittest.skipIf(sys.platform == 'win32')\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+            "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
+        ),
+        (
+            "unittest_skipUnless_false",
+            "import unittest\nfrom app import add\n\n"
+            "@unittest.skipUnless(False, reason='const')\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+            "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
+        ),
+        (
+            "pytest_skip_call",
+            "import pytest\nfrom app import add\n\n"
+            "def test_add() -> None:\n    pytest.skip('later')\n    assert add(1, 2) == 3\n\n"
+            "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
+        ),
+        (
+            "pytestmark_list_skipif_true",
+            "import pytest\nfrom app import add\n\n"
+            "pytestmark = [pytest.mark.skipif(True, reason='const')]\n\n"
+            "def test_add() -> None:\n    assert add(1, 2) == 3\n\n"
+            "def test_zero() -> None:\n    assert add(0, 0) == 0\n",
+        ),
+    ],
+)
+def test_constant_or_unreasoned_skipif_and_unconditional_skips_remain_blocked(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, kind: str, new_test: str
+) -> None:
+    precheck = _load()
+    monkeypatch.setattr(precheck.shutil, "which", lambda _name: None)
+
+    branch = f"agent/implementer/t-192-block-{kind}"
+    _git(repo, "switch", "-qc", branch)
+    (repo / "tests" / "test_app.py").write_text(new_test)
+    _git(repo, "commit", "-qam", f"block {kind}")
+    _git(repo, "switch", "-q", "main")
+
+    res = precheck.run_precheck(192, branch, project=repo, verify="true")
+    assert res["passed"] is False, f"{kind} should be blocked"
+    assert res["blockers"], f"expected blocker for {kind}"
+
+
+def test_fallback_diff_test_scan_allows_conditional_skipif_and_blocks_constant_or_unreasoned() -> None:
+    precheck = _load()
+    allowed_diff = "+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX only')\n+def test_ok():\n"
+    assert precheck._fallback_diff_test_scan(allowed_diff, "tests/test_app.py") == []
+
+    no_reason_diff = "+@pytest.mark.skipif(sys.platform == 'win32')\n+def test_bad():\n"
+    assert precheck._fallback_diff_test_scan(no_reason_diff, "tests/test_app.py")
+
+
+def test_test_regression_scan_ignores_non_test_python_files(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    precheck = _load()
+    ws_mod = _load_workspace()
+    monkeypatch.setattr(precheck.shutil, "which", lambda _name: None)
+
+    (repo / "helper.py").write_text("def test_helper() -> int:\n    return 1\n")
+    _git(repo, "add", "helper.py")
+    _git(repo, "commit", "-qm", "add non-test helper")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    branch = "agent/implementer/t-192-nontest-branch"
+    _git(repo, "switch", "-qc", branch)
+    (repo / "helper.py").write_text(
+        "import pytest\n\n@pytest.mark.skip(reason='not a test')\ndef helper() -> int:\n    return 2\n"
+    )
+    _git(repo, "commit", "-qam", "edit non-test helper")
+    _git(repo, "switch", "-q", "main")
+
+    res_branch = precheck.run_precheck(192, branch, project=repo, verify="true", expected_files=["helper.py"])
+    assert res_branch["passed"] is True, res_branch["blockers"]
+
+    ws_dir = Path(ws_mod.create_workspace(repo, 192)["ws_dir"])
+    (ws_dir / "helper.py").write_text(
+        "import pytest\n\n@pytest.mark.skip(reason='not a test')\ndef helper() -> int:\n    return 2\n"
+    )
+    res_ws = precheck.run_precheck(192, ws=ws_dir, project=repo, verify="true", expected_files=["helper.py"])
+    assert res_ws["passed"] is True, res_ws["blockers"]
+
+
+def test_fetch_ticket_metadata_falls_back_to_gh_when_agent_gh_fails(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    precheck = _load()
+    ws_mod = _load_workspace()
+
+    monkeypatch.setattr(
+        precheck.shutil,
+        "which",
+        lambda name: f"/usr/local/bin/{name}" if name in {"agent-gh", "gh"} else None,
+    )
+    payload = json.dumps(
+        {
+            "body": "## Expected files\n- `tests/test_app.py`\n",
+            "labels": [{"name": "allow-test-deletion"}],
+        }
+    )
+
+    seen_clis: list[str] = []
+    real_run = precheck.subprocess.run
+
+    def fake_run_nonzero(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        cli = Path(cmd[0]).name if cmd else ""
+        if cli not in {"agent-gh", "gh"}:
+            return real_run(cmd, **kw)  # type: ignore[arg-type]
+        seen_clis.append(cli)
+        if cli == "agent-gh":
+            return subprocess.CompletedProcess(cmd, 1, "", "agent-gh: token rejected")
+        return subprocess.CompletedProcess(cmd, 0, payload, "")
+
+    monkeypatch.setattr(precheck.subprocess, "run", fake_run_nonzero)
+    body, labels, note = precheck.fetch_ticket_metadata("192", repo)
+    assert seen_clis == ["agent-gh", "gh"]
+    assert note is None
+    assert body is not None and "tests/test_app.py" in body
+    assert "allow-test-deletion" in labels
+
+    # Also test OSError / TimeoutExpired fallback and end-to-end allow-test-deletion resolution
+    def fake_run_oserror(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        cli = Path(cmd[0]).name if cmd else ""
+        if cli not in {"agent-gh", "gh"}:
+            return real_run(cmd, **kw)  # type: ignore[arg-type]
+        if cli == "agent-gh":
+            raise OSError("exec failed")
+        return subprocess.CompletedProcess(cmd, 0, payload, "")
+
+    monkeypatch.setattr(precheck.subprocess, "run", fake_run_oserror)
+    body2, labels2, note2 = precheck.fetch_ticket_metadata("192", repo)
+    assert note2 is None
+    assert body2 is not None and "tests/test_app.py" in body2
+    assert "allow-test-deletion" in labels2
+
+    ws_dir = Path(ws_mod.create_workspace(repo, 192)["ws_dir"])
+    (ws_dir / "tests" / "test_app.py").unlink()
+    res = precheck.run_precheck(192, ws=ws_dir, project=repo, verify="true")
+    assert res["passed"] is True, res["blockers"]
+    assert any("intentional test deletion allowed" in n for n in res["notes"])
+
+    # When both fail, an error note is returned
+    def fake_run_both_fail(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        cli = Path(cmd[0]).name if cmd else ""
+        if cli not in {"agent-gh", "gh"}:
+            return real_run(cmd, **kw)  # type: ignore[arg-type]
+        return subprocess.CompletedProcess(cmd, 1, "", f"{cli} failed")
+
+    monkeypatch.setattr(precheck.subprocess, "run", fake_run_both_fail)
+    body3, labels3, note3 = precheck.fetch_ticket_metadata("192", repo)
+    assert body3 is None
+    assert labels3 == frozenset()
+    assert note3 is not None and "gh failed" in note3
+
+
+def test_workspace_diff_problems_permits_exec_bit_and_blocks_other_modes(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    precheck = _load()
+    ws_mod = _load_workspace()
+    monkeypatch.setattr(precheck.shutil, "which", lambda _name: None)
+
+    # 100755 -> 100644 in real workspace
+    script = repo / "run.sh"
+    script.write_text("#!/bin/sh\necho hi\n")
+    os.chmod(script, 0o755)
+    _git(repo, "add", "run.sh")
+    _git(repo, "commit", "-qm", "add executable script")
+
+    ws_dir = Path(ws_mod.create_workspace(repo, 192)["ws_dir"])
+    os.chmod(ws_dir / "run.sh", 0o644)
+    res = precheck.run_precheck(192, ws=ws_dir, project=repo, verify="true", expected_files=["run.sh"])
+    assert res["passed"] is True, res["blockers"]
+
+    # Unit-level checks on _workspace_diff_problems
+    assert (
+        precheck._workspace_diff_problems(
+            {
+                "changed_files": ["a.sh", "b.sh"],
+                "mode_changes": [
+                    {"path": "a.sh", "old_mode": "100644", "new_mode": "100755"},
+                    {"path": "b.sh", "old_mode": "100755", "new_mode": "100644"},
+                ],
+            }
+        )
+        == []
+    )
+    problems = precheck._workspace_diff_problems(
+        {
+            "changed_files": ["link", "sub", "weird"],
+            "symlinks": ["link"],
+            "mode_changes": [
+                {"path": "link", "old_mode": "100644", "new_mode": "120000"},
+                {"path": "sub", "old_mode": "100644", "new_mode": "160000"},
+                {"path": "weird", "old_mode": "100644", "new_mode": "100664"},
+            ],
+        }
+    )
+    assert len(problems) == 4
+    assert any("120000" in p and "link" in p for p in problems)
+    assert any("160000" in p and "sub" in p for p in problems)
+    assert any("100664" in p and "weird" in p for p in problems)
