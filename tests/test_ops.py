@@ -677,9 +677,6 @@ def test_ship_ws_refuses_protected_paths_modes_and_symlinks(
     ws2 = Path(ws_mod.create_workspace(repo, 131)["ws_dir"])
     (ws2 / "badlink").symlink_to("/etc/passwd")
 
-    ws3 = Path(ws_mod.create_workspace(repo, 132)["ws_dir"])
-    os.chmod(ws3 / "app.py", 0o755)
-
     real_run = subprocess.run
     invoked: list[list[str]] = []
 
@@ -694,7 +691,6 @@ def test_ship_ws_refuses_protected_paths_modes_and_symlinks(
     for ticket, ws_dir, needle in [
         ("130", ws1, ".github/workflows/ci.yml"),
         ("131", ws2, "120000"),
-        ("132", ws3, "mode change"),
     ]:
         rc = ops.main(["ship", "--project", str(repo), ticket, "--ws", str(ws_dir)])
         assert rc != 0
@@ -703,9 +699,30 @@ def test_ship_ws_refuses_protected_paths_modes_and_symlinks(
         assert invoked == []
         assert ws_dir.exists()
 
+    # Pure executable-bit toggles are permitted; submodules, symlinks, and other mode changes stay blocked.
+    assert (
+        ops._workspace_diff_problems(
+            {
+                "changed_files": ["run.sh", "lib.py"],
+                "mode_changes": [
+                    {"path": "run.sh", "old_mode": "100644", "new_mode": "100755"},
+                    {"path": "lib.py", "old_mode": "100755", "new_mode": "100644"},
+                ],
+            }
+        )
+        == []
+    )
+    for bad_diff, expected_needle in [
+        ({"symlinks": ["badlink"]}, "120000"),
+        ({"mode_changes": [{"path": "sub", "old_mode": "100644", "new_mode": "160000"}]}, "160000"),
+        ({"mode_changes": [{"path": "weird", "old_mode": "100644", "new_mode": "100600"}]}, "mode change"),
+    ]:
+        problems = ops._workspace_diff_problems(bad_diff)
+        assert problems and expected_needle in problems[0]
+
 
 @pytest.mark.parametrize(
-    "trigger", ["binary", "file_count", "payload_size", "standalone_gh", "graphql_error"]
+    "trigger", ["mode_changes", "file_count", "payload_size", "standalone_gh", "graphql_error"]
 )
 def test_ship_ws_fallback_triggers_and_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], trigger: str
@@ -715,8 +732,8 @@ def test_ship_ws_fallback_triggers_and_cleanup(
     repo = _make_repo(tmp_path)
 
     ws_dir = Path(ws_mod.create_workspace(repo, 140)["ws_dir"])
-    if trigger == "binary":
-        (ws_dir / "data.bin").write_bytes(b"\x00\xff\x01\x02")
+    if trigger == "mode_changes":
+        os.chmod(ws_dir / "app.py", 0o755)
     elif trigger == "file_count":
         for i in range(51):
             (ws_dir / f"f_{i:02d}.txt").write_text(f"v={i}\n", encoding="utf-8")
@@ -1294,3 +1311,317 @@ def test_commit_ws_git_fallback_plain_git_unsigned_when_key_absent(
         ]
     ]
     assert push_cmds == [["git", "push", "-u", "origin", "agent/implementer/t-173-unsigned"]]
+
+
+def test_can_use_graphql_commit_allows_binary_and_skips_modes_and_symlinks(tmp_path: Path) -> None:
+    ops = _load_ops()
+    (tmp_path / "data.bin").write_bytes(b"\x00\xff\x01\x02")
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+    assert ops._can_use_graphql_commit(
+        "/usr/local/bin/agent-gh",
+        "alice/demo-repo",
+        tmp_path,
+        {
+            "additions": ["data.bin"],
+            "modifications": [],
+            "binary_paths": ["data.bin"],
+            "changed_files": ["data.bin"],
+        },
+    )
+    assert not ops._can_use_graphql_commit(
+        "/usr/local/bin/agent-gh",
+        "alice/demo-repo",
+        tmp_path,
+        {
+            "additions": [],
+            "modifications": ["app.py"],
+            "mode_changes": [{"path": "app.py", "old_mode": "100644", "new_mode": "100755"}],
+            "changed_files": ["app.py"],
+        },
+    )
+    assert not ops._can_use_graphql_commit(
+        "/usr/local/bin/agent-gh",
+        "alice/demo-repo",
+        tmp_path,
+        {"additions": ["link"], "modifications": [], "symlinks": ["link"], "changed_files": ["link"]},
+    )
+
+
+def test_ship_ws_graphql_commits_binary_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import base64
+
+    ops = _load_ops()
+    ws_mod = _load_workspace()
+    repo = _make_repo(tmp_path)
+    (repo / "existing.bin").write_bytes(b"\x01\x02\x03\x00")
+    _git(repo, "add", "existing.bin")
+    _git(repo, "commit", "-qm", "add binary")
+
+    created = ws_mod.create_workspace(repo, 188)
+    ws_dir = Path(created["ws_dir"])
+    (ws_dir / "added.bin").write_bytes(b"\x00\xff\xfe\x89PNG")
+    (ws_dir / "existing.bin").write_bytes(b"\x04\x05\x00\xff")
+
+    real_run = subprocess.run
+    real_which = shutil.which
+    graphql_payloads: list[dict[str, object]] = []
+
+    monkeypatch.setattr(
+        ops.shutil,
+        "which",
+        lambda name: (
+            f"/usr/local/bin/{name}" if name in {"agent-git", "agent-gh", "groundhog"} else real_which(name)
+        ),
+    )
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if Path(cmd[0]).name == "git":
+            return real_run(cmd, **kwargs)  # type: ignore[arg-type]
+        name = Path(cmd[0]).name
+        if name == "groundhog":
+            return _proc("Repo policies:\n  alice/demo-repo: autonomous\n")
+        if name == "agent-gh" and cmd[1:3] == ["issue", "view"]:
+            return _proc(json.dumps({"title": "Binary via GraphQL"}))
+        if name == "agent-gh" and cmd[1] == "api" and "graphql" not in cmd:
+            return _proc(json.dumps({"ref": "refs/heads/agent/implementer/t-188-binary-via-graphql"}))
+        if name == "agent-gh" and cmd[1:3] == ["api", "graphql"]:
+            raw_in = kwargs.get("input")
+            assert isinstance(raw_in, str)
+            graphql_payloads.append(json.loads(raw_in))
+            return _proc(json.dumps({"data": {"createCommitOnBranch": {"commit": {"oid": "bin123"}}}}))
+        if name == "agent-gh" and cmd[1:3] == ["pr", "create"]:
+            return _proc("https://github.com/alice/demo-repo/pull/301\n")
+        if name == "agent-gh" and cmd[1:3] == ["pr", "merge"]:
+            return _proc("")
+        if name == "agent-gh" and cmd[1:3] == ["issue", "edit"]:
+            return _proc("")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(ops.subprocess, "run", fake_run)
+    rc = ops.main(["ship", "--project", str(repo), "188", "--ws", str(ws_dir)])
+    assert rc == 0
+    assert not ws_dir.exists()
+    assert len(graphql_payloads) == 1
+    gql_input = graphql_payloads[0]["variables"]["input"]  # type: ignore[index]
+    additions = {a["path"]: base64.b64decode(a["contents"]) for a in gql_input["fileChanges"]["additions"]}
+    assert additions == {
+        "added.bin": b"\x00\xff\xfe\x89PNG",
+        "existing.bin": b"\x04\x05\x00\xff",
+    }
+    out = json.loads(capsys.readouterr().out)
+    assert out["commit_method"] == "graphql"
+
+
+def test_ship_ws_resumes_when_graphql_branch_and_open_pr_exist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ops = _load_ops()
+    ws_mod = _load_workspace()
+    agency = tmp_path / "agency"
+    monkeypatch.setenv("AGENCY_HOME", str(agency))
+    repo = _make_repo(tmp_path)
+
+    created = ws_mod.create_workspace(repo, 189)
+    ws_dir = Path(created["ws_dir"])
+    (ws_dir / "app.py").write_text("x = 189\n", encoding="utf-8")
+
+    real_run = subprocess.run
+    real_which = shutil.which
+    calls: list[list[str]] = []
+    graphql_inputs: list[dict[str, object]] = []
+
+    monkeypatch.setattr(
+        ops.shutil,
+        "which",
+        lambda name: (
+            f"/usr/local/bin/{name}" if name in {"agent-git", "agent-gh", "groundhog"} else real_which(name)
+        ),
+    )
+
+    branch = "agent/implementer/t-189-resume-ship"
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if Path(cmd[0]).name == "git":
+            return real_run(cmd, **kwargs)  # type: ignore[arg-type]
+        calls.append(cmd)
+        name = Path(cmd[0]).name
+        if name == "groundhog":
+            return _proc("Repo policies:\n  alice/demo-repo: autonomous\n")
+        if name == "agent-gh" and cmd[1:3] == ["issue", "view"]:
+            return _proc(json.dumps({"title": "Resume ship"}))
+        if name == "agent-gh" and cmd[1] == "api" and "graphql" not in cmd:
+            if "--method" in cmd and "POST" in cmd:
+                return _proc("", '{"message":"Reference already exists","status":"422"}', returncode=1)
+            if f"repos/alice/demo-repo/git/ref/heads/{branch}" in cmd:
+                return _proc(json.dumps({"ref": f"refs/heads/{branch}", "object": {"sha": "prevhead999"}}))
+        if name == "agent-gh" and cmd[1:3] == ["api", "graphql"]:
+            raw_in = kwargs.get("input")
+            assert isinstance(raw_in, str)
+            payload = json.loads(raw_in)
+            graphql_inputs.append(payload["variables"]["input"])
+            return _proc(json.dumps({"data": {"createCommitOnBranch": {"commit": {"oid": "newhead111"}}}}))
+        if name == "agent-gh" and cmd[1:3] == ["pr", "create"]:
+            return _proc(
+                "",
+                f'a pull request for branch "{branch}" into branch "main" already exists:\nhttps://github.com/alice/demo-repo/pull/302',
+                returncode=1,
+            )
+        if name == "agent-gh" and cmd[1:3] == ["pr", "list"]:
+            return _proc(
+                json.dumps(
+                    [
+                        {
+                            "number": 302,
+                            "url": "https://github.com/alice/demo-repo/pull/302",
+                            "headRefName": branch,
+                        }
+                    ]
+                )
+            )
+        if name == "agent-gh" and cmd[1:3] == ["pr", "merge"]:
+            return _proc("")
+        if name == "agent-gh" and cmd[1:3] == ["issue", "edit"]:
+            return _proc("")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(ops.subprocess, "run", fake_run)
+    rc = ops.main(["ship", "--project", str(repo), "189", "--ws", str(ws_dir)])
+    assert rc == 0
+    assert not ws_dir.exists()
+    assert len(graphql_inputs) == 1
+    assert graphql_inputs[0]["expectedHeadOid"] == "prevhead999"
+    assert any(Path(c[0]).name == "agent-gh" and c[1:3] == ["pr", "merge"] and "302" in c for c in calls)
+    assert any(Path(c[0]).name == "agent-gh" and c[1:3] == ["issue", "edit"] and "189" in c for c in calls)
+    out = json.loads(capsys.readouterr().out)
+    assert out["pr_url"] == "https://github.com/alice/demo-repo/pull/302"
+    assert out["pr_ref"] == "302"
+    assert out["merged_queued"] is True
+    assert out["ws_cleaned"] is True
+    board = ops._load_board()
+    assert board is not None
+    assert board.list_active_tickets("alice/demo-repo", agency_dir=agency) == {189}
+
+
+@pytest.mark.parametrize("remote_state", ["up_to_date", "updated"])
+def test_ship_ws_resumes_git_fallback_when_remote_branch_and_pr_exist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    remote_state: str,
+) -> None:
+    ops = _load_ops()
+    ws_mod = _load_workspace()
+    repo = _make_repo(tmp_path)
+
+    # Create a bare remote repo holding an existing interrupted push on the branch.
+    remote_repo = tmp_path / "remote.git"
+    _git(tmp_path, "clone", "--bare", str(repo), str(remote_repo))
+    seed_repo = tmp_path / "seed"
+    _git(tmp_path, "clone", str(remote_repo), str(seed_repo))
+    branch = "agent/implementer/t-190-resume-fallback"
+    _git(seed_repo, "switch", "-qc", branch, "main")
+    (seed_repo / "app.py").write_text("x = 190\n", encoding="utf-8")
+    os.chmod(seed_repo / "app.py", 0o755)
+    _git(seed_repo, "commit", "-qam", "previous interrupted push")
+    _git(seed_repo, "push", "-u", "origin", branch)
+
+    created = ws_mod.create_workspace(repo, 190)
+    ws_dir = Path(created["ws_dir"])
+    (ws_dir / "app.py").write_text(
+        "x = 190\n" if remote_state == "up_to_date" else "x = 191\n", encoding="utf-8"
+    )
+    os.chmod(ws_dir / "app.py", 0o755)
+
+    real_run = subprocess.run
+    real_which = shutil.which
+    push_calls: list[list[str]] = []
+    fetch_calls: list[list[str]] = []
+
+    monkeypatch.setattr(
+        ops.shutil,
+        "which",
+        lambda name: (
+            f"/usr/local/bin/{name}" if name in {"agent-git", "agent-gh", "groundhog"} else real_which(name)
+        ),
+    )
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        name = Path(cmd[0]).name
+        if name == "git":
+            # Redirect remote URL overrides in _commit_ws_git_fallback to our local bare remote.
+            if cmd[1:4] == ["remote", "set-url", "origin"]:
+                return real_run(["git", "remote", "set-url", "origin", str(remote_repo)], **kwargs)  # type: ignore[arg-type]
+            return real_run(cmd, **kwargs)  # type: ignore[arg-type]
+        if name == "groundhog":
+            return _proc("Repo policies:\n  alice/demo-repo: human-review\n")
+        if name == "agent-gh" and cmd[1:3] == ["issue", "view"]:
+            return _proc(json.dumps({"title": "Resume fallback"}))
+        if name == "agent-git" and cmd[1] == "commit":
+            return real_run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=groundhog-agent",
+                    "-c",
+                    "user.email=agent@groundhog.local",
+                    "-c",
+                    "commit.gpgsign=false",
+                    *cmd[1:],
+                ],
+                **kwargs,  # type: ignore[arg-type]
+            )
+        if name == "agent-git" and cmd[1] == "push":
+            push_calls.append(cmd)
+            return real_run(["git", *cmd[1:]], **kwargs)  # type: ignore[arg-type]
+        if name == "agent-git" and cmd[1] == "fetch":
+            fetch_calls.append(cmd)
+            return real_run(["git", *cmd[1:]], **kwargs)  # type: ignore[arg-type]
+        if name == "agent-gh" and cmd[1:3] == ["pr", "create"]:
+            return _proc(
+                "",
+                f'a pull request for branch "{branch}" into branch "main" already exists',
+                returncode=1,
+            )
+        if name == "agent-gh" and cmd[1:3] == ["pr", "list"]:
+            return _proc(
+                json.dumps(
+                    [
+                        {
+                            "number": 303,
+                            "url": "https://github.com/alice/demo-repo/pull/303",
+                            "headRefName": branch,
+                        }
+                    ]
+                )
+            )
+        if name == "agent-gh" and cmd[1:3] == ["issue", "edit"]:
+            return _proc("")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(ops.subprocess, "run", fake_run)
+    rc = ops.main(["ship", "--project", str(repo), "190", "--ws", str(ws_dir)])
+    assert rc == 0
+    assert not ws_dir.exists()
+    assert len(fetch_calls) == 1
+    if remote_state == "up_to_date":
+        # Initial push rejected, fetch sees identical tree -> no second push.
+        assert len(push_calls) == 1
+    else:
+        # Initial push rejected -> fetch + reset --soft FETCH_HEAD + recommit -> fast-forward push succeeds.
+        assert len(push_calls) == 2
+        show_proc = real_run(
+            ["git", "--git-dir", str(remote_repo), "show", f"refs/heads/{branch}:app.py"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert show_proc.stdout == "x = 191\n"
+
+    out = json.loads(capsys.readouterr().out)
+    assert out["commit_method"] == "git-fallback"
+    assert out["pr_url"] == "https://github.com/alice/demo-repo/pull/303"
+    assert out["pr_ref"] == "303"
+    assert out["ws_cleaned"] is True
