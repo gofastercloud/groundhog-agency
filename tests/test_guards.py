@@ -481,3 +481,13 @@ def test_subagent_ws_protected_paths_denied_but_nested_template_allowed(tmp_path
 )
 def test_repl_code_tripwire(code: str, allowed: bool) -> None:
     assert (guards.repl_denial({"code": code}) is None) == allowed
+
+
+def test_protected_path_problem_hints_mcp_config_convention() -> None:
+    mcp_msg = guards.protected_path_problem(".mcp.json")
+    assert mcp_msg.startswith("protected path .mcp.json (")
+    assert "mcp_config.json" in mcp_msg
+    assert "plugin.json" in mcp_msg
+    assert (
+        guards.protected_path_problem(".github/workflows/ci.yml") == "protected path .github/workflows/ci.yml"
+    )

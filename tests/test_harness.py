@@ -1017,18 +1017,38 @@ def test_link_bin_wrappers_installs_executable_scripts_into_local_bin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    wrapper_map = dict(installer.BIN_WRAPPERS)
+    assert wrapper_map["agency-ops"] == HARNESS / "tools" / "ops.py"
+    assert wrapper_map["agency-board"] == HARNESS / "tools" / "board_ui.py"
+    for name, script in installer.BIN_WRAPPERS:
+        assert script.is_file(), f"BIN_WRAPPERS target missing for {name}: {script}"
+
     dry_done = installer.link_bin_wrappers(dry=True)
     assert len(dry_done) == len(installer.BIN_WRAPPERS)
     assert not (tmp_path / ".local" / "bin").exists()
 
+    # Pre-existing Groundhog-managed wrapper pointing at legacy
+    # harness/.claude/hooks/ops.py is upgraded cleanly.
+    local_bin = tmp_path / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    legacy_ops = local_bin / "agency-ops"
+    legacy_ops.write_text(
+        "#!/usr/bin/env bash\n"
+        "# Managed by Groundhog (ansible/roles/agency) — do not edit directly.\n"
+        "set -euo pipefail\n"
+        'exec python3 -I /legacy/harness/.claude/hooks/ops.py "$@"\n',
+        encoding="utf-8",
+    )
+
     done = installer.link_bin_wrappers()
     assert len(done) == len(installer.BIN_WRAPPERS)
     for name, script in installer.BIN_WRAPPERS:
-        wrapper = tmp_path / ".local" / "bin" / name
+        wrapper = local_bin / name
         assert wrapper.is_file()
         assert os.access(wrapper, os.X_OK)
         text = wrapper.read_text(encoding="utf-8")
         assert str(script) in text
+        assert "harness/.claude/hooks/" not in text
         assert installer.BIN_WRAPPER_MARKER in text
 
 

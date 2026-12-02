@@ -1041,7 +1041,7 @@ def _workspace_diff_problems(ws_diff: dict[str, Any]) -> list[str]:
     problems: list[str] = []
     for path in ws_diff.get("changed_files") or []:
         if guards.DIFF_PROTECTED_PATH.search(path):
-            problems.append(f"protected path {path}")
+            problems.append(guards.protected_path_problem(path))
     for path in ws_diff.get("symlinks") or []:
         problems.append(f"symlink, submodule or mode change: mode 120000 {path}")
     for item in ws_diff.get("mode_changes") or []:
