@@ -527,7 +527,10 @@ def test_agents_gtq_verdict_metrics_report_work_without_claude_dir(tmp_path: Pat
     # Python 3.9 syntax compatibility for shipped .agents/gtq.py.
     ast.parse(agents_gtq.read_text(encoding="utf-8"), filename=str(agents_gtq), feature_version=(3, 9))
 
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "AGENCY_HOME": str(tmp_path / ".agency"),
+    }
     verdict_cmd = [
         sys.executable,
         str(agents_gtq),
