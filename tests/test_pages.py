@@ -232,3 +232,14 @@ def test_pages_contains_nojekyll_for_clean_github_pages_serving() -> None:
     assert (DOCS_DIR / ".nojekyll").is_file(), (
         "docs/.nojekyll should exist for clean static GitHub Pages serving"
     )
+
+
+def test_pages_aligns_with_groundhog_and_mounts_infographic_and_captions() -> None:
+    text, parser = _parse_index()
+    assert "https://gofastercloud.github.io/groundhog/" in text
+    assert "agency-infographic-root" in parser.ids
+    assert (DOCS_DIR / "infographic.js").is_file()
+    assert (DOCS_DIR / "infographic.css").is_file()
+    assert (DOCS_DIR / "assets" / "agency-mascot.jpg").is_file()
+    vtt = DEMOS_DIR / "agency-showcase.vtt"
+    assert vtt.is_file() and vtt.read_text(encoding="utf-8").startswith("WEBVTT")
