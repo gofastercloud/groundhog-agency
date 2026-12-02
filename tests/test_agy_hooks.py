@@ -135,7 +135,7 @@ def test_hooks_json_commands_resolve_from_agents_cwd(tmp_path: Path) -> None:
     agents_dir.mkdir()
     hooks_dir = AGY_HOOKS_PATH.parent
     shutil.copy2(HOOKS_JSON_PATH, agents_dir / "hooks.json")
-    for script_name in ("agy_hooks.py", "gtq.py", "repomap.py"):
+    for script_name in ("agy_hooks.py", "guards.py", "gtq.py", "repomap.py"):
         shutil.copy2(hooks_dir / script_name, agents_dir / script_name)
     raw = json.loads((agents_dir / "hooks.json").read_text(encoding="utf-8"))
     group = raw["groundhog-agency"]
@@ -1953,7 +1953,7 @@ def test_multiroot_workspace_only_runs_primary_hook_instance(tmp_path: Path) -> 
     for r in (repo_a, repo_b):
         agents = r / ".agents"
         agents.mkdir()
-        for fname in ("agy_hooks.py", "gtq.py", "repomap.py", "trim.py"):
+        for fname in ("agy_hooks.py", "guards.py", "gtq.py", "repomap.py", "trim.py"):
             (agents / fname).write_text((hooks_dir / fname).read_text(encoding="utf-8"), encoding="utf-8")
         (agents / "hooks.json").write_text(hooks_json_src.read_text(encoding="utf-8"), encoding="utf-8")
 
@@ -2433,7 +2433,7 @@ def test_pretool_write_honours_duplicate_workspace_hook(tmp_path: Path) -> None:
     for r in (repo_a, repo_b):
         agents = r / ".agents"
         agents.mkdir(parents=True)
-        for fname in ("agy_hooks.py", "gtq.py", "repomap.py", "trim.py"):
+        for fname in ("agy_hooks.py", "guards.py", "gtq.py", "repomap.py", "trim.py"):
             (agents / fname).write_text((hooks_dir / fname).read_text(encoding="utf-8"), encoding="utf-8")
         (agents / "hooks.json").write_text(hooks_json_src.read_text(encoding="utf-8"), encoding="utf-8")
 
