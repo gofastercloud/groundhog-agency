@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>groundhog-agency — Let AI agents ship real PRs without touching your Git keys</title>
-  <meta name="description" content="A calm, standalone, stdlib-only autonomous software agency harness for Antigravity — runtime-neutral harness/tools/ core, VCS-blind .ws/t-N CoW workspaces, streaming DAG worker pool (up to 6 concurrent tickets), server-signed GitHub API commits, and agency-board.">
-  <meta property="og:title" content="groundhog-agency — Autonomous Delivery with Hard Rails">
-  <meta property="og:description" content="Single-runtime Antigravity harness with runtime-neutral harness/tools/, VCS-blind CoW workspaces, streaming DAG pool (4–6 concurrency), offline agent-box verification, server-signed GitHub commits, and agency-board.">
+  <title>groundhog-agency: Let AI agents ship PRs without touching your Git keys</title>
+  <meta name="description" content="Standalone, stdlib-only autonomous software agency harness for Antigravity with a runtime-neutral harness/tools/ core, VCS-blind .ws/t-N CoW workspaces, a streaming DAG worker pool (up to 6 concurrent tickets), server-signed GitHub API commits, and agency-board.">
+  <meta property="og:title" content="groundhog-agency: Autonomous delivery with hard rails">
+  <meta property="og:description" content="Single-runtime Antigravity harness with runtime-neutral harness/tools/, VCS-blind CoW workspaces, a streaming DAG pool (4 to 6 concurrency), offline agent-box verification, server-signed GitHub commits, and agency-board.">
   <meta property="og:image" content="assets/agency-mascot.jpg">
   <meta name="theme-color" content="#11111b">
   <link rel="icon" type="image/jpeg" href="assets/agency-mascot.jpg">
@@ -58,16 +58,16 @@
             <span class="accent-text">Keep your Git keys to yourself.</span>
           </h1>
           <p class="hero-sub">
-            A calm, stdlib-only <strong>Antigravity</strong> harness built on a runtime-neutral
-            <code>harness/tools/</code> core and thin <code>harness/runtime/</code> adapter. Subagents work
+            A stdlib-only Antigravity harness built on a runtime-neutral
+            <code>harness/tools/</code> core and a thin <code>harness/runtime/</code> adapter. Subagents work
             VCS-blind inside git-free <code>.ws/t-&lt;N&gt;</code> CoW workspaces across a streaming DAG worker
-            pool (up to 6 concurrent tickets), clear zero-token <code>precheck.py</code> and offline
+            pool (up to 6 concurrent tickets), pass zero-token <code>precheck.py</code> and offline
             <code>agent-box</code> gates, publish via server-signed GitHub API commits, and report into
             <code>agency-board</code>.
           </p>
           <div class="hero-cta">
-            <a class="btn btn-primary" href="#demos">Watch the Narrated Tour</a>
-            <a class="btn btn-secondary" href="#install">Quickstart Install</a>
+            <a class="btn btn-primary" href="#demos">Watch the narrated tour</a>
+            <a class="btn btn-secondary" href="#install">Quickstart install</a>
             <a class="btn btn-ghost" href="https://groundhog.davebarton.cc/" target="_blank" rel="noopener">Works best on Groundhog ↗</a>
           </div>
           <div class="install-bar">
@@ -78,7 +78,7 @@
         </div>
 
         <figure class="hero-media">
-          <img src="assets/agency-mascot.jpg" alt="Cheerful groundhog studio lead reviewing a passing pull request at a Catppuccin Mocha desk" class="hero-logo">
+          <img src="assets/agency-mascot.jpg" alt="Groundhog studio lead reviewing a passing pull request at a Catppuccin Mocha desk" class="hero-logo">
           <figcaption class="hero-caption">
             <code>.ws/t-&lt;N&gt;</code> · <code>precheck.py</code> · <code>createCommitOnBranch</code> · <code>~/.agency/board.db</code>
           </figcaption>
@@ -93,7 +93,7 @@
           </div>
           <div class="ledger-item">
             <dt>Streaming DAG pool</dt>
-            <dd><strong>4–6</strong> · Dynamic unblocking &amp; serialised <code>ship</code></dd>
+            <dd><strong>4 to 6</strong> · Dynamic unblocking and serialised <code>ship</code></dd>
           </div>
           <div class="ledger-item">
             <dt>Commit signing</dt>
@@ -110,16 +110,16 @@
     <!-- Narrated Mixed CLI + Browser PiP Demos -->
     <section class="section container reveal" id="demos">
       <div class="section-head">
-        <h2>See it work before you trust it</h2>
+        <h2>CLI and Kanban board demos</h2>
         <p>
-          Start with the 20-second narrated CLI + browser PiP tour, or switch tabs to inspect the live
-          <code>agency-ops board --serve</code> UI and <code>agency-ops ws</code> lifecycle up close.
+          Start with the 20-second narrated CLI and browser PiP tour, or switch tabs to inspect the live
+          <code>agency-ops board --serve</code> UI and <code>agency-ops ws</code> lifecycle.
         </p>
       </div>
 
       <div class="demo-tabs" role="tablist" aria-label="Product walkthrough demos">
         <button class="demo-tab" role="tab" id="tab-showcase" aria-controls="panel-showcase" aria-selected="true" type="button">
-          01 · Narrated Tour (CLI + Board PiP)
+          01 · Narrated tour (CLI + board PiP)
         </button>
         <button class="demo-tab" role="tab" id="tab-board" aria-controls="panel-board" aria-selected="false" tabindex="-1" type="button">
           02 · agency-ops board (--serve)
@@ -137,9 +137,9 @@
         </video>
         <div class="demo-meta">
           <div>
-            <h3>Narrated Tour: CLI Guardrails → Live Kanban Board (with PiP)</h3>
+            <h3>Narrated tour: CLI guardrails and live Kanban board (PiP)</h3>
             <p>
-              Recorded deterministically with <code>demo-builder</code>: real terminal output transitions into
+              Recorded with <code>demo-builder</code>: terminal output transitions into
               <code>agency-ops board --serve</code> with a Picture-in-Picture CLI overlay, synced WebVTT captions,
               and auto-ducked narration.
             </p>
@@ -155,7 +155,7 @@
         </video>
         <div class="demo-meta">
           <div>
-            <h3>Central Local Multi-Project Kanban (<code>~/.agency/board.db</code>)</h3>
+            <h3>Central local multi-project Kanban (<code>~/.agency/board.db</code>)</h3>
             <p>
               Aggregates every registered repository in WAL-mode SQLite (<code>0700</code> dir, <code>0600</code> DB).
               Run <code>agency-board</code> (or <code>agency-ops board</code>) for a compact CLI view, or
@@ -174,9 +174,9 @@
         </video>
         <div class="demo-meta">
           <div>
-            <h3>VCS-Blind CoW Workspace &amp; Server-Signed Ship</h3>
+            <h3>VCS-blind CoW workspace and server-signed ship</h3>
             <p>
-              Shows <code>--migrate-workspaces --dry-run</code>, instant APFS CoW provisioning in
+              Shows <code>--migrate-workspaces --dry-run</code>, APFS CoW provisioning in
               <code>.ws/t-125</code>, zero-token <code>precheck.py --ws</code> inside offline <code>agent-box</code>,
               and GitHub GraphQL <code>createCommitOnBranch</code> publishing.
             </p>
@@ -191,46 +191,45 @@
       <div class="section-head">
         <h2>How a ticket travels from idea to merged PR</h2>
         <p>
-          Click any stage, flip between the happy path and a real retry escalation, or toggle between the
+          Click any stage, switch between the happy path and a retry escalation, or toggle between the
           runtime-neutral <code>harness/tools/</code> core and the <code>harness/runtime/</code> Antigravity adapter.
         </p>
       </div>
       <div id="agency-infographic-root"></div>
     </section>
 
-    <!-- Four Deterministic Boundaries -->
+    <!-- Four Mechanical Boundaries -->
     <section class="section container reveal" id="architecture">
       <div class="section-head">
-        <h2>Four honest boundaries — no hand-waving</h2>
+        <h2>Four mechanical boundaries</h2>
         <p>
-          Asking an LLM politely not to force-push isn't a security boundary. Every ticket moves through a
-          cleanly split harness and four mechanical walls so subagents can't tamper with Git history, protected
-          files, or host keys.
+          Every ticket moves through a split harness and four mechanical walls so subagents cannot alter Git
+          history, protected files, or host keys.
         </p>
       </div>
 
       <div class="matrix-grid">
         <article class="matrix-cell">
           <span class="mono-index">01 · ARCHITECTURE SPLIT</span>
-          <h3>Runtime-neutral <code>harness/tools/</code> + thin <code>harness/runtime/</code></h3>
+          <h3>Runtime-neutral <code>harness/tools/</code> and thin <code>harness/runtime/</code></h3>
           <p>
-            All deterministic operations — <code>ops.py</code>, <code>workspace.py</code>, <code>precheck.py</code>,
+            All deterministic tools (<code>ops.py</code>, <code>workspace.py</code>, <code>precheck.py</code>,
             <code>guards.py</code>, <code>board.py</code>, <code>board_ui.py</code>, <code>kb.py</code>, <code>gtq.py</code>,
-            <code>repomap.py</code>, and <code>trim.py</code> — live in <code>harness/tools/</code> with zero
+            <code>repomap.py</code>, and <code>trim.py</code>) live in <code>harness/tools/</code> with no
             host assumptions. Only <code>harness/runtime/</code> (<code>hooks.py</code>, <code>env.py</code>,
             <code>plugins.py</code>, and <code>workflows/</code>) binds to Antigravity inside <code>.agents/</code>.
           </p>
-          <div class="arch-cmd"><code>harness/tools/ + harness/runtime/ → .agents/</code></div>
+          <div class="arch-cmd"><code>harness/tools/ + harness/runtime/ -&gt; .agents/</code></div>
         </article>
 
         <article class="matrix-cell">
           <span class="mono-index">02 · ISOLATION &amp; STREAMING DAG</span>
-          <h3>VCS-blind <code>.ws/t-&lt;N&gt;</code> CoW &amp; streaming DAG pool</h3>
+          <h3>VCS-blind <code>.ws/t-&lt;N&gt;</code> CoW and streaming DAG pool</h3>
           <p>
-            <code>workspace.py</code> clones the repo into git-free <code>.ws/t-&lt;N&gt;</code> using APFS
-            <code>cp -c -R</code> or Linux <code>--reflink=auto</code> (stripping <code>.git</code>, <code>.ws</code>,
-            and <code>.agency</code>). <code>next_batch.py</code> schedules a streaming DAG worker pool
-            (<code>concurrency</code> 4–6, up to 6 concurrent tickets) with dynamic unblocking as blockers merge
+            <code>workspace.py</code> copies the repo into git-free <code>.ws/t-&lt;N&gt;</code> using APFS
+            <code>cp -c -R</code> or Linux <code>--reflink=auto</code>, stripping <code>.git</code>, <code>.ws</code>,
+            and <code>.agency</code>. <code>next_batch.py</code> schedules a streaming DAG worker pool
+            (<code>concurrency</code> 4 to 6, up to 6 concurrent tickets) with dynamic unblocking as blockers merge
             and a serialised <code>ship</code> queue so <code>main</code> never races.
           </p>
           <div class="arch-cmd"><code>agency-ops ws create 159</code></div>
@@ -238,7 +237,7 @@
 
         <article class="matrix-cell">
           <span class="mono-index">03 · PRE-REVIEW GATE</span>
-          <h3>Zero-token precheck &amp; offline <code>agent-box</code></h3>
+          <h3>Zero-token precheck and offline <code>agent-box</code></h3>
           <p>
             Before spending reviewer tokens, <code>precheck.py --ws</code> checks protected-path diffs,
             verifies modified files against the ticket's <code>Expected files</code>, scans Python ASTs to block
@@ -250,7 +249,7 @@
 
         <article class="matrix-cell">
           <span class="mono-index">04 · PUBLISHING &amp; VISIBILITY</span>
-          <h3>Server-signed commits, migration &amp; <code>agency-board</code></h3>
+          <h3>Server-signed commits, migration, and <code>agency-board</code></h3>
           <p>
             <code>agency-ops ship --ws</code> publishes eligible changesets via GitHub GraphQL
             <code>createCommitOnBranch</code> through <code>agent-gh</code> (with HTTPS <code>git-fallback</code>
@@ -266,15 +265,15 @@
     <section class="section container reveal" id="groundhog-companion">
       <div class="companion-band">
         <div class="companion-copy">
-          <span class="mono-index">SIBLING PROJECT · BETTER TOGETHER</span>
-          <h2>Works standalone — and shines on Groundhog</h2>
+          <span class="mono-index">SIBLING PROJECT · GROUNDHOG</span>
+          <h2>Works standalone or with Groundhog</h2>
           <p>
-            You don't need Groundhog to try <strong>groundhog-agency</strong>. Clone it on any Mac or Linux box with
-            plain <code>git</code> and <code>gh</code>, and it will happily keep subagents in <code>.ws/t-&lt;N&gt;</code>
-            and open safe draft PRs for human review.
+            You do not need Groundhog to run groundhog-agency. Clone it on any Mac or Linux machine with
+            plain <code>git</code> and <code>gh</code>, and it keeps subagents inside <code>.ws/t-&lt;N&gt;</code>
+            and opens draft PRs for human review.
           </p>
           <p class="companion-note">
-            Pair it with <strong>Groundhog</strong> when you want the whole desk hardened underneath: 1-hour single-repo
+            Pair it with Groundhog when you want workstation hardening underneath: 1-hour single-repo
             <code>agent-git</code>/<code>agent-gh</code> broker tokens, offline <code>agent-box</code> containers,
             Secure Enclave SSH, and 4-tier root-owned PAM.
           </p>
@@ -293,11 +292,11 @@
     <!-- Layered Security & Architecture Rails -->
     <section class="section container reveal" id="security">
       <div class="section-head">
-        <h2>Layered security &amp; architecture rails</h2>
+        <h2>Layered security and architecture rails</h2>
         <p>
-          Focusing on a single runtime eliminates multi-vendor drift. Every ticket passes through Antigravity
+          Targeting a single runtime removes multi-vendor drift. Every ticket passes through Antigravity
           fail-closed hooks, git-free CoW workspaces, offline <code>agent-box</code> verification, and
-          authoritative GitHub Branch Rulesets + <code>CODEOWNERS</code>.
+          server-side GitHub Branch Rulesets plus <code>CODEOWNERS</code>.
         </p>
       </div>
 
@@ -305,34 +304,34 @@
         <table>
           <thead>
             <tr>
-              <th scope="col">Control Layer</th>
-              <th scope="col">Enforcement Surface</th>
+              <th scope="col">Control layer</th>
+              <th scope="col">Enforcement surface</th>
               <th scope="col">Guarantee</th>
             </tr>
           </thead>
           <tbody>
             <tr>
-              <th scope="row">Workspace Isolation</th>
+              <th scope="row">Workspace isolation</th>
               <td><code>harness/tools/workspace.py</code> · <code>.ws/t-&lt;N&gt;</code></td>
-              <td>APFS / reflink CoW copies strip <code>.git</code>, <code>.ws</code>, and <code>.agency</code> so implementers and reviewers are physically VCS-blind</td>
+              <td>APFS / reflink CoW copies strip <code>.git</code>, <code>.ws</code>, and <code>.agency</code> so implementers and reviewers stay physically VCS-blind</td>
             </tr>
             <tr>
-              <th scope="row">Command &amp; File Guards</th>
+              <th scope="row">Command and file guards</th>
               <td><code>harness/runtime/hooks.py</code> · <code>.agents/hooks.json</code></td>
               <td>Fail-closed <code>python3 -I</code> hooks enforce <code>harness/tools/guards.py</code> credential checks, VCS-blind git-mutation blocks, 250-line read limits, duplicate-read blocks, and protected-path write denial</td>
             </tr>
             <tr>
-              <th scope="row">Offline Verification</th>
+              <th scope="row">Offline verification</th>
               <td><code>harness/tools/precheck.py</code> · <code>agent-box</code></td>
               <td>Zero-token diff-scope and AST test-skip checks plus <code>make verify</code> inside <code>--network=none --read-only --cap-drop=ALL</code> containers before any reviewer tokens are spent</td>
             </tr>
             <tr>
-              <th scope="row">Turn &amp; Context Limits</th>
+              <th scope="row">Turn and context limits</th>
               <td><code>harness/runtime/hooks.py</code> · <code>agency-ops handoff</code></td>
               <td><code>PreInvocation</code> turn circuit breaker (25 warn / 40 stop), transcript context handoff guard (120k / 180k), and automatic <code>STATUS.md</code> continuity</td>
             </tr>
             <tr>
-              <th scope="row">Serialised Ship &amp; Server Gates</th>
+              <th scope="row">Serialised ship and server gates</th>
               <td><code>harness/tools/ops.py</code> · <code>agent-gh</code> · GitHub Rulesets</td>
               <td>Serialised <code>agency-ops ship --ws</code> via GitHub GraphQL <code>createCommitOnBranch</code> (or HTTPS fallback), 1-hour single-repo broker tokens, Branch Rulesets, and <code>CODEOWNERS</code></td>
             </tr>
@@ -342,16 +341,16 @@
 
       <div class="callout">
         <strong>Standalone personal <code>gh</code> note:</strong> Without Groundhog's scoped GitHub App broker,
-        <code>install.py --ship</code> forces draft PRs and human review — we never auto-merge with personal credentials.
+        <code>install.py --ship</code> forces draft PRs and human review. It never auto-merges with personal credentials.
       </div>
     </section>
 
-    <!-- Nine Composable Skills -->
+    <!-- Core Workflow Skills -->
     <section class="section container reveal" id="skills">
       <div class="section-head">
-        <h2>Nine small, composable skills</h2>
+        <h2>Core workflow skills</h2>
         <p>
-          Canonical skill contracts installed from <code>harness/core/skills/</code> into <code>.agents/skills/</code>
+          Skill contracts installed from <code>harness/core/skills/</code> into <code>.agents/skills/</code>
           and <code>~/.gemini/config/skills/</code>, with user-invoked guards on <code>/spec</code>,
           <code>/full-auto</code>, and <code>/architect</code>.
         </p>
@@ -372,27 +371,27 @@
         </div>
         <div class="skill-row">
           <p class="skill-cmd">/next [N]</p>
-          <p>Syncs <code>main</code>, provisions <code>.ws/t-&lt;N&gt;</code>, and runs VCS-blind implementer → precheck → reviewer → serialised server-signed PR.</p>
+          <p>Syncs <code>main</code>, provisions <code>.ws/t-&lt;N&gt;</code>, and runs VCS-blind implementer, precheck, reviewer, and serialised server-signed PR shipping.</p>
         </div>
         <div class="skill-row">
           <p class="skill-cmd">/next-all [max]</p>
-          <p>Drains the <code>ready-for-agent</code> DAG with a streaming worker pool (<code>concurrency</code> 4–6), dynamic unblocking, and serialised <code>ship</code>.</p>
+          <p>Drains the <code>ready-for-agent</code> DAG with a streaming worker pool (<code>concurrency</code> 4 to 6), dynamic unblocking, and serialised <code>ship</code>.</p>
         </div>
         <div class="skill-row">
           <p class="skill-cmd">/full-auto &lt;idea&gt;</p>
-          <p>Opt-in one-shot pipeline: KB + scout → spec + tickets → <code>/next-all</code> → <code>/retro</code>.</p>
+          <p>Opt-in one-shot pipeline: KB and scout, spec and tickets, <code>/next-all</code>, then <code>/retro</code>.</p>
         </div>
         <div class="skill-row">
           <p class="skill-cmd">/frontend-design</p>
-          <p>Anti-slop typography, layout, and mandatory desktop + mobile screenshot verification auto-applied on UI tickets.</p>
+          <p>Anti-slop typography, layout, and desktop plus mobile screenshot verification auto-applied on UI tickets.</p>
         </div>
         <div class="skill-row">
           <p class="skill-cmd">/retro [scope]</p>
-          <p>Distils merged PRs and <code>.agency/verdicts.csv</code> into <code>~/.agency-kb</code> BM25 notes.</p>
+          <p>Logs merged PRs and <code>.agency/verdicts.csv</code> findings into <code>~/.agency-kb</code> BM25 notes.</p>
         </div>
         <div class="skill-row">
           <p class="skill-cmd">/handoff</p>
-          <p>Rewrites <code>STATUS.md</code> (≤40 lines), logs daily spend, and triggers invisible Antigravity handoff.</p>
+          <p>Rewrites <code>STATUS.md</code> (up to 40 lines), logs daily spend, and triggers Antigravity handoff.</p>
         </div>
       </div>
     </section>
@@ -400,9 +399,9 @@
     <!-- Install or Migrate -->
     <section class="section container reveal" id="install">
       <div class="section-head">
-        <h2>Install or migrate an existing repo in two minutes</h2>
+        <h2>Install or migrate an existing repo</h2>
         <p>
-          Try it standalone with plain <code>git</code> + <code>gh</code>, or plug straight into Groundhog's
+          Run it standalone with plain <code>git</code> and <code>gh</code>, or plug into Groundhog's
           repo-scoped <code>agent-git</code>/<code>agent-gh</code> broker and offline <code>agent-box</code>.
         </p>
       </div>
@@ -410,7 +409,7 @@
       <div class="install-grid">
         <div class="code-block">
           <div class="code-head">
-            <span>Standalone Quickstart (bash / zsh / nu)</span>
+            <span>Standalone quickstart (bash / zsh / nu)</span>
             <button class="copy-btn" type="button" data-copy-target="cmd-standalone">Copy</button>
           </div>
           <pre><code id="cmd-standalone">git clone https://github.com/gofastercloud/groundhog-agency.git ~/groundhog-agency
@@ -421,7 +420,7 @@ python3 ~/groundhog-agency/install.py /path/to/your/repo --migrate-workspaces --
 
         <div class="code-block">
           <div class="code-head">
-            <span>With Groundhog Broker + Central Board</span>
+            <span>With Groundhog broker and central board</span>
             <button class="copy-btn" type="button" data-copy-target="cmd-groundhog">Copy</button>
           </div>
           <pre><code id="cmd-groundhog">agency-install /path/to/your/repo --required-check verify --ship
@@ -433,7 +432,7 @@ agency-board up --port 8765</code></pre>
 
       <div class="pages-note">
         <strong>GitHub Pages note:</strong> This static site lives in <code>docs/</code> with
-        <code>docs/.nojekyll</code> — deploy directly from <strong>Settings → Pages → Deploy from a branch → <code>main</code> / <code>/docs</code></strong>.
+        <code>docs/.nojekyll</code>. Deploy directly from Settings &gt; Pages &gt; Deploy from a branch &gt; <code>main</code> / <code>/docs</code>.
       </div>
     </section>
   </main>
