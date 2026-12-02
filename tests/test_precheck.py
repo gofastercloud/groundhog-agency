@@ -666,3 +666,73 @@ def test_agent_box_exec_not_found_triggers_host_fallback(
     assert tail == ""
     assert any("fell back to host" in n for n in notes)
     assert len(calls) == 2
+
+
+def test_allow_test_deletion_downgrades_deleted_tests_but_blocks_skips(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    precheck = _load()
+    ws_mod = _load_workspace()
+    ws_dir = Path(ws_mod.create_workspace(repo, 154)["ws_dir"])
+    (ws_dir / "tests" / "test_app.py").unlink()
+    monkeypatch.setattr(precheck.shutil, "which", lambda _name: None)
+
+    blocked = precheck.run_precheck(
+        154,
+        ws=ws_dir,
+        project=repo,
+        verify="true",
+        expected_files=["tests/test_app.py"],
+        allow_test_deletion=False,
+    )
+    assert blocked["passed"] is False
+    assert any("deleted test function" in b for b in blocked["blockers"])
+
+    allowed = precheck.run_precheck(
+        154,
+        ws=ws_dir,
+        project=repo,
+        verify="true",
+        expected_files=["tests/test_app.py"],
+        allow_test_deletion=True,
+    )
+    assert allowed["passed"] is True
+    assert not allowed["blockers"]
+    assert any("intentional test deletion allowed" in n for n in allowed["notes"])
+
+    blockers: list[str] = []
+    notes: list[str] = []
+    precheck._apply_test_regressions(
+        ["deleted test function test_old in tests/test_x.py", "added pytest.mark.skip in tests/test_x.py"],
+        allow_test_deletion=True,
+        blockers=blockers,
+        notes=notes,
+    )
+    assert blockers == ["added pytest.mark.skip in tests/test_x.py"]
+    assert len(notes) == 1
+
+
+def test_fetch_ticket_metadata_parses_body_and_allow_test_deletion_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    precheck = _load()
+    monkeypatch.setattr(
+        precheck.shutil,
+        "which",
+        lambda name: "/usr/local/bin/agent-gh" if name == "agent-gh" else None,
+    )
+    payload = json.dumps(
+        {
+            "body": "## Expected files\n- tests/test_old.py\n",
+            "labels": [{"name": "ready-for-agent"}, {"name": "allow-test-deletion"}],
+        }
+    )
+    monkeypatch.setattr(
+        precheck.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, payload, ""),
+    )
+    body, labels, note = precheck.fetch_ticket_metadata("154", tmp_path)
+    assert note is None
+    assert body is not None and "tests/test_old.py" in body
+    assert "allow-test-deletion" in labels
