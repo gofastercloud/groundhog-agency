@@ -1011,3 +1011,64 @@ def test_sync_reconciles_merged_prs_to_done(
     payload = json.loads(capsys.readouterr().out.strip())
     assert payload["merged_tickets"] == [42]
     assert board.list_active_tickets("alice/demo-repo", agency_dir=agency) == set()
+
+
+def test_ship_falls_back_when_auto_merge_is_not_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ops = _load_ops()
+    agency = tmp_path / "agency"
+    monkeypatch.setenv("AGENCY_HOME", str(agency))
+    repo = _make_repo(tmp_path)
+    _git(repo, "switch", "-qc", "agent/implementer/t-11-sfx", "main")
+    (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+    _git(repo, "commit", "-qam", "work")
+
+    real_run = subprocess.run
+    real_which = shutil.which
+    monkeypatch.setattr(
+        ops.shutil,
+        "which",
+        lambda name: (
+            f"/usr/local/bin/{name}" if name in {"agent-git", "agent-gh", "groundhog"} else real_which(name)
+        ),
+    )
+
+    merge_calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if Path(cmd[0]).name == "git" and cmd[1] in {"diff", "remote"}:
+            return real_run(cmd, **kwargs)  # type: ignore[arg-type]
+        bin_name = Path(cmd[0]).name
+        if bin_name == "groundhog":
+            return _proc("Repo policies:\n  alice/other-repo: human-review\n")
+        if bin_name == "agent-git" and cmd[1] == "push":
+            return _proc("")
+        if bin_name == "agent-gh" and cmd[1:3] == ["issue", "view"]:
+            return _proc(json.dumps({"title": "Add SFX"}))
+        if bin_name == "agent-gh" and cmd[1:3] == ["pr", "create"]:
+            return _proc("https://github.com/alice/demo-repo/pull/14\n")
+        if bin_name == "agent-gh" and cmd[1:3] == ["pr", "merge"]:
+            merge_calls.append(cmd)
+            if "--auto" in cmd:
+                return _proc(
+                    "",
+                    "GraphQL: Auto merge is not allowed for this repository (enablePullRequestAutoMerge)",
+                    returncode=1,
+                )
+            return _proc("Merged PR #14\n")
+        if bin_name == "agent-gh" and cmd[1:3] == ["issue", "edit"]:
+            return _proc("")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(ops.subprocess, "run", fake_run)
+    rc = ops.main(["ship", "11", "agent/implementer/t-11-sfx", "--project", str(repo)])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload["merged_queued"] is True
+    assert len(merge_calls) == 2
+    assert "--auto" in merge_calls[0]
+    assert "--auto" not in merge_calls[1]
+    board = ops._load_board()
+    assert board is not None
+    assert board.list_active_tickets("alice/demo-repo", agency_dir=agency) == set()

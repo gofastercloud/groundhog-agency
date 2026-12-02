@@ -622,3 +622,47 @@ def test_cli_branch_and_ws_are_mutually_exclusive(repo: Path) -> None:
     with pytest.raises(SystemExit) as exc_both:
         precheck.main(["--project", str(repo), "--ticket", "126", "--branch", "main", "--ws", ".ws/t-126"])
     assert exc_both.value.code != 0
+
+
+def test_detect_default_verify_prefers_package_json_ci_when_no_makefile(tmp_path: Path) -> None:
+    precheck = _load()
+    node_repo = tmp_path / "node_repo"
+    node_repo.mkdir()
+    (node_repo / "package.json").write_text(
+        json.dumps({"scripts": {"test": "node --test", "ci": "npm test && npm run build"}}),
+        encoding="utf-8",
+    )
+    assert precheck._detect_default_verify(node_repo, "make verify") == "npm run ci"
+    assert precheck._detect_default_verify(node_repo, "npm test") == "npm test"
+
+    # Makefile wins when present.
+    (node_repo / "Makefile").write_text("verify:\n\t@true\n", encoding="utf-8")
+    assert precheck._detect_default_verify(node_repo, "make verify") == "make verify"
+
+
+def test_agent_box_exec_not_found_triggers_host_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    precheck = _load()
+    monkeypatch.setattr(
+        precheck.shutil,
+        "which",
+        lambda name: "/usr/local/bin/agent-box" if name == "agent-box" else None,
+    )
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if Path(cmd[0]).name == "agent-box":
+            return subprocess.CompletedProcess(
+                cmd, 127, "", 'exec: "npm": executable file not found in $PATH'
+            )
+        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+    monkeypatch.setattr(precheck.subprocess, "run", fake_run)
+    ok, runner, tail, notes = precheck._run_verify(tmp_path, "npm run ci")
+    assert ok is True
+    assert runner == "host"
+    assert tail == ""
+    assert any("fell back to host" in n for n in notes)
+    assert len(calls) == 2

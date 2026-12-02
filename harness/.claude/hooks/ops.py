@@ -1306,14 +1306,30 @@ def cmd_ship(args: argparse.Namespace) -> int:
     turns = getattr(args, "turns", None)
     _ensure_repo_policy(project, policy=policy)
     merged_queued = False
+    auto_merge_fallback = False
     if policy == "autonomous":
-        _run([gh_bin, "pr", "merge", "--squash", "--auto", "--delete-branch", pr_ref], cwd=project)
+        try:
+            _run([gh_bin, "pr", "merge", "--squash", "--auto", "--delete-branch", pr_ref], cwd=project)
+        except RuntimeError as exc:
+            err_lower = str(exc).lower()
+            if any(
+                marker in err_lower
+                for marker in (
+                    "auto merge is not allowed",
+                    "enablepullrequestautomerge",
+                    "pull request is in clean status",
+                )
+            ):
+                _run([gh_bin, "pr", "merge", "--squash", "--delete-branch", pr_ref], cwd=project)
+                auto_merge_fallback = True
+            else:
+                raise
         merged_queued = True
         _run([gh_bin, "issue", "edit", "--remove-label", "in-progress", str(ticket)], cwd=project)
         _emit_board_event(
             project,
             ticket=ticket,
-            event="shipped",
+            event="merged" if auto_merge_fallback else "shipped",
             title=title,
             harness=harness,
             turns=turns,

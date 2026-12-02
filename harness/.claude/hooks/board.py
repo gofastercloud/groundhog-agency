@@ -264,7 +264,10 @@ def read_ticket_turns(project: Path | str, ticket: int | str) -> int | None:
     if agency_dir.is_symlink() or not agency_dir.is_dir():
         return None
 
-    direct = _read_turns_file(agency_dir / f"agy-turns-ticket-{ticket_num}.json")
+    direct_path = agency_dir / f"agy-turns-ticket-{ticket_num}.json"
+    if direct_path.is_symlink():
+        return None
+    direct = _read_turns_file(direct_path)
     if direct is not None:
         return direct[0]
 
@@ -290,6 +293,21 @@ def read_ticket_turns(project: Path | str, ticket: int | str) -> int | None:
                 conv_data = _read_turns_file(agency_dir / f"agy-turns-conv-{safe}.json")
                 if conv_data is not None:
                     return conv_data[0]
+
+    # Fallback: use the freshest active conversation counter updated within the last 2 hours.
+    cutoff = datetime.now(timezone.utc).timestamp() - 7200.0
+    freshest_conv: tuple[float, int] | None = None
+    with suppress(OSError):
+        for candidate in sorted(agency_dir.glob("agy-turns-conv-*.json")):
+            parsed = _read_turns_file(candidate)
+            if parsed is None:
+                continue
+            turns, _label, updated = parsed
+            if turns > 0 and updated >= cutoff:
+                if freshest_conv is None or (updated, turns) > freshest_conv:
+                    freshest_conv = (updated, turns)
+    if freshest_conv is not None:
+        return freshest_conv[1]
     return None
 
 
