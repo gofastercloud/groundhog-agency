@@ -84,6 +84,7 @@ def _load_sibling(name: str, filename: str) -> ModuleType:
     return mod
 
 
+guards = _load_sibling("guards", "guards.py")
 gtq = _load_sibling("gtq", "gtq.py")
 repomap = _load_sibling("repomap", "repomap.py")
 
@@ -236,12 +237,12 @@ def is_agy_subagent(data: dict[str, object]) -> bool:
             return True
     for key in ("agentType", "agent_type", "agentName"):
         val = str(data.get(key) or "").strip().lower()
-        if val in gtq.SUBAGENT_TYPES:
+        if val in guards.SUBAGENT_TYPES:
             return True
     if os.environ.get("AGY_SUBAGENT", "").strip().lower() in {"1", "true", "yes"}:
         return True
     for env_key in ("AGENT_ROLE", "AGENT_NAME"):
-        if os.environ.get(env_key, "").strip().lower() in gtq.SUBAGENT_TYPES:
+        if os.environ.get(env_key, "").strip().lower() in guards.SUBAGENT_TYPES:
             return True
     project = _resolve_project(data)
     return bool(_WORKTREE_MARKER_RE.search(project.as_posix()))
@@ -355,20 +356,20 @@ def _git_push_project(segment: str, project: Path) -> Path:
 
 
 def _main_bash_denial(cmd: str, project: Path) -> str | None:
-    """Run ``gtq.main_tool_denial`` while honouring ``-C <dir>`` on push commands."""
-    if not gtq.GIT_PUSH.search(cmd):
-        return gtq.main_tool_denial("Bash", {"command": cmd}, project)
-    segments = gtq.SEGMENT_SPLIT.split(cmd)
+    """Run ``guards.main_tool_denial`` while honouring ``-C <dir>`` on push commands."""
+    if not guards.GIT_PUSH.search(cmd):
+        return guards.main_tool_denial("Bash", {"command": cmd}, project)
+    segments = guards.SEGMENT_SPLIT.split(cmd)
     if len(segments) == 1:
-        return gtq.main_tool_denial("Bash", {"command": cmd}, _git_push_project(cmd, project))
-    non_push = "\n".join(seg for seg in segments if not gtq.GIT_PUSH.search(seg))
+        return guards.main_tool_denial("Bash", {"command": cmd}, _git_push_project(cmd, project))
+    non_push = "\n".join(seg for seg in segments if not guards.GIT_PUSH.search(seg))
     if non_push:
-        reason = gtq.main_tool_denial("Bash", {"command": non_push}, project)
+        reason = guards.main_tool_denial("Bash", {"command": non_push}, project)
         if reason:
             return reason
     for seg in segments:
-        if gtq.GIT_PUSH.search(seg):
-            reason = gtq.main_tool_denial("Bash", {"command": seg}, _git_push_project(seg, project))
+        if guards.GIT_PUSH.search(seg):
+            reason = guards.main_tool_denial("Bash", {"command": seg}, _git_push_project(seg, project))
             if reason:
                 return reason
     return None
@@ -385,14 +386,14 @@ def handle_pretool_command(data: dict[str, object]) -> dict[str, object]:
     if _is_duplicate_workspace_hook(data, project):
         return {"decision": "allow"}
 
-    if gtq.CRED_IN_CMD.search(cmd):
+    if guards.CRED_IN_CMD.search(cmd):
         return {
             "decision": "deny",
             "reason": "groundhog-agency: subagents may not read credentials or the environment",
         }
 
     if is_agy_subagent(data):
-        reason = gtq.subagent_tool_denial("Bash", {"command": cmd}, project)
+        reason = guards.subagent_tool_denial("Bash", {"command": cmd}, project)
     else:
         reason = _main_bash_denial(cmd, project)
 
@@ -713,7 +714,7 @@ def handle_pretool_read(data: dict[str, object]) -> dict[str, object]:
         return {"decision": "allow"}
 
     for cand in _path_candidates(raw_path, project):
-        if gtq.CRED_PATH.search(cand):
+        if guards.CRED_PATH.search(cand):
             return {
                 "decision": "deny",
                 "reason": f"groundhog-agency: cannot read credentials ({raw_path})",
@@ -843,9 +844,9 @@ def _is_protected_write_path(cand: str, project_roots: tuple[Path, ...]) -> bool
 
     Paths inside the project (including nested ``.worktrees/<name>/`` or
     ``.claude/worktrees/<name>/`` worktrees) are matched repo-relatively against
-    ``gtq.DIFF_PROTECTED_PATH`` so template files like ``harness/.claude/hooks/*.py``
+    ``guards.DIFF_PROTECTED_PATH`` so template files like ``harness/.claude/hooks/*.py``
     remain editable while root harness/CI/git/instruction paths stay protected.
-    Paths outside the project fall back to ``gtq.PROTECTED_PATH``.
+    Paths outside the project fall back to ``guards.PROTECTED_PATH``.
     """
     p = Path(cand)
     if not p.is_absolute():
@@ -853,11 +854,11 @@ def _is_protected_write_path(cand: str, project_roots: tuple[Path, ...]) -> bool
         while rel_posix.startswith("./"):
             rel_posix = rel_posix[2:]
         if rel_posix and rel_posix != "." and not rel_posix.startswith(".."):
-            if gtq.DIFF_PROTECTED_PATH.search(rel_posix):
+            if guards.DIFF_PROTECTED_PATH.search(rel_posix):
                 return True
             wt = _WORKTREE_REL_PREFIX_RE.match(rel_posix)
-            return bool(wt and gtq.DIFF_PROTECTED_PATH.search(wt.group(1)))
-        return bool(gtq.PROTECTED_PATH.search(cand))
+            return bool(wt and guards.DIFF_PROTECTED_PATH.search(wt.group(1)))
+        return bool(guards.PROTECTED_PATH.search(cand))
 
     for root in project_roots:
         try:
@@ -866,14 +867,14 @@ def _is_protected_write_path(cand: str, project_roots: tuple[Path, ...]) -> bool
             continue
         if rel_posix == ".":
             continue
-        if gtq.DIFF_PROTECTED_PATH.search(rel_posix):
+        if guards.DIFF_PROTECTED_PATH.search(rel_posix):
             return True
         wt = _WORKTREE_REL_PREFIX_RE.match(rel_posix)
-        if wt and gtq.DIFF_PROTECTED_PATH.search(wt.group(1)):
+        if wt and guards.DIFF_PROTECTED_PATH.search(wt.group(1)):
             return True
         return False
 
-    return bool(gtq.PROTECTED_PATH.search(cand))
+    return bool(guards.PROTECTED_PATH.search(cand))
 
 
 def handle_pretool_write(data: dict[str, object]) -> dict[str, object]:
@@ -889,7 +890,7 @@ def handle_pretool_write(data: dict[str, object]) -> dict[str, object]:
 
     candidates = _path_candidates(raw_path, project)
     for cand in candidates:
-        if gtq.CRED_PATH.search(cand):
+        if guards.CRED_PATH.search(cand):
             return {
                 "decision": "deny",
                 "reason": f"groundhog-agency: cannot write credentials ({raw_path})",
