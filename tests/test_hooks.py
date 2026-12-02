@@ -1339,6 +1339,10 @@ def test_preinvocation_context_ceiling_warns_once_and_hard_halts(
     assert isinstance(steps, list) and len(steps) == 1
     sys_msg = steps[0]["systemMessage"]["systemMessage"]
     assert "/handoff" in sys_msg
+    assert "STATUS.md" in sys_msg
+    assert "agency-ops handoff" in sys_msg
+    assert "python3 -I .agents/ops.py handoff" in sys_msg
+    assert "run /handoff" not in sys_msg.lower()
 
     # Second call in same conversation does not re-warn.
     assert agy.handle_preinvocation(payload) == {"decision": "allow"}
@@ -2608,3 +2612,11 @@ def test_pretool_read_logs_limit_and_dedup_blocks_to_primary_events_jsonl(
         }
     )
     assert still_denied["decision"] == "deny"
+
+
+def test_handoff_rules_name_bare_agency_ops_handoff_and_status_md() -> None:
+    for rel in ("core/orchestrator.md", "templates/agents-block.md"):
+        text = (HARNESS / rel).read_text(encoding="utf-8")
+        assert "STATUS.md" in text, rel
+        assert "agency-ops handoff" in text, rel
+        assert "python3 -I .agents/ops.py handoff" in text, rel

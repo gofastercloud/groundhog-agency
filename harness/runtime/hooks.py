@@ -1368,7 +1368,10 @@ def _evaluate_transcript_guards(data: dict[str, object], project: Path) -> dict[
         if agency is None or _save_guard_state(agency, state_file, state):
             warnings.append(
                 f"groundhog-agency: context is {tokens:,} tokens (>= {ctx_warn:,}). "
-                "Wrap up the current step and run /handoff before hitting the ceiling."
+                "Wrap up the current step and perform an invisible /handoff before hitting the ceiling: "
+                "rewrite STATUS.md (<=40 lines) and run bare `agency-ops handoff` (fallback "
+                "`python3 -I .agents/ops.py handoff`) to spawn a fresh continuation session automatically "
+                "instead of asking the maintainer to open a new session."
             )
 
     return _system_warning_response(warnings) if warnings else None
