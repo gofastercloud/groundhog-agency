@@ -1,5 +1,5 @@
 ---
-name: handoff
+name: agency-handoff
 description: Write STATUS.md so a fresh session can continue, then hand over. Use at the end of a work block, after a batch, or when the context guard says so.
 ---
 

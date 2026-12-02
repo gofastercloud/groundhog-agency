@@ -1,5 +1,5 @@
 ---
-name: frontend-design
+name: agency-frontend-design
 description: Vendor-agnostic anti-slop UI, typography, layout, and visual self-verification rules for building polished landing pages, dashboards, and web apps.
 argument-hint: "<page, component, or design brief>"
 ---

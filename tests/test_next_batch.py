@@ -462,8 +462,8 @@ def test_next_batch_needs_human_on_blocked_and_double_fail(
 
 
 def test_skills_document_antigravity_args() -> None:
-    next_text = (SKILLS / "next" / "SKILL.md").read_text(encoding="utf-8")
-    next_all_text = (SKILLS / "next-all" / "SKILL.md").read_text(encoding="utf-8")
+    next_text = (SKILLS / "agency-next" / "SKILL.md").read_text(encoding="utf-8")
+    next_all_text = (SKILLS / "agency-next-all" / "SKILL.md").read_text(encoding="utf-8")
 
     for text in (next_text, next_all_text):
         assert "run_workflow" in text
