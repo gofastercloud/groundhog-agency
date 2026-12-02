@@ -604,7 +604,7 @@ def _sync_one(
             "--state",
             "open",
             "--json",
-            "number,title,headRefName,body,statusCheckRollup,isDraft",
+            "number,title,headRefName,body,statusCheckRollup,isDraft,url",
             "--limit",
             "20",
         ],
@@ -613,11 +613,14 @@ def _sync_one(
     open_prs = json.loads(prs_raw or "[]")
     failed_prs: list[dict[str, Any]] = []
     flagged_tickets: set[int] = set()
+    open_pr_tickets: set[int] = set()
     if isinstance(open_prs, list):
         for pr in open_prs:
             if not isinstance(pr, dict):
                 continue
             ticket = _extract_ticket_from_pr(pr)
+            if ticket is not None:
+                open_pr_tickets.add(ticket)
             if _pr_has_failed_checks(pr):
                 if ticket is not None and ticket not in flagged_tickets:
                     flagged_tickets.add(ticket)
@@ -666,20 +669,68 @@ def _sync_one(
         cwd=project,
     )
     in_progress = json.loads(in_progress_raw or "[]")
+    in_progress_tickets: set[int] = set()
     if isinstance(in_progress, list):
         for issue in in_progress:
             if not isinstance(issue, dict):
                 continue
             raw_num = issue.get("number")
-            if isinstance(raw_num, int) and raw_num not in flagged_tickets:
-                _emit_board_event(
-                    project,
-                    repo_slug=repo_slug,
-                    ticket=raw_num,
-                    event="claimed",
-                    title=str(issue.get("title") or ""),
-                    harness=harness,
-                )
+            if isinstance(raw_num, int):
+                in_progress_tickets.add(raw_num)
+                if raw_num not in flagged_tickets:
+                    _emit_board_event(
+                        project,
+                        repo_slug=repo_slug,
+                        ticket=raw_num,
+                        event="claimed",
+                        title=str(issue.get("title") or ""),
+                        harness=harness,
+                    )
+
+    reconciled_merged: set[int] = set()
+    board = _load_board()
+    if board is not None:
+        resolved_slug = (repo_slug or "").strip() or board.detect_repo_slug(project)
+        pending_tickets = (
+            board.list_active_tickets(resolved_slug) - open_pr_tickets - in_progress_tickets - flagged_tickets
+        )
+        if pending_tickets:
+            merged_cmd = [
+                gh_bin,
+                "pr",
+                "list",
+                "--label",
+                "agent-authored",
+                "--state",
+                "merged",
+                "--json",
+                "number,title,headRefName,body,url,mergedAt",
+                "--limit",
+                "30",
+            ]
+            if "/" in resolved_slug:
+                merged_cmd += ["--repo", resolved_slug]
+            try:
+                merged_raw = _run(merged_cmd, cwd=project)
+                merged_prs = json.loads(merged_raw or "[]")
+            except (RuntimeError, ValueError):
+                merged_prs = []
+            if isinstance(merged_prs, list):
+                for pr in merged_prs:
+                    if not isinstance(pr, dict):
+                        continue
+                    ticket = _extract_ticket_from_pr(pr)
+                    if ticket is not None and ticket in pending_tickets and ticket not in reconciled_merged:
+                        reconciled_merged.add(ticket)
+                        _emit_board_event(
+                            project,
+                            repo_slug=resolved_slug,
+                            ticket=ticket,
+                            event="merged",
+                            title=str(pr.get("title") or ""),
+                            harness=harness,
+                            pr_url=str(pr.get("url") or ""),
+                        )
 
     _mark_board_synced(project, repo_slug=repo_slug)
     return {
@@ -688,6 +739,7 @@ def _sync_one(
         "open_pr_count": len(open_prs) if isinstance(open_prs, list) else 0,
         "failed_prs": failed_prs,
         "in_progress": in_progress if isinstance(in_progress, list) else [],
+        "merged_tickets": sorted(reconciled_merged),
     }
 
 
