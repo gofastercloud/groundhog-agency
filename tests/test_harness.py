@@ -114,6 +114,7 @@ def test_user_only_skills_disable_model_invocation(name: str) -> None:
         "agency-full-auto",
         "agency-architect",
         "agency-frontend-design",
+        "agency-humanizer",
         "agency-research",
         "agency-retro",
         "agency-handoff",
@@ -132,6 +133,7 @@ def test_only_agency_prefixed_skill_directories_exist() -> None:
         "agency-frontend-design",
         "agency-full-auto",
         "agency-handoff",
+        "agency-humanizer",
         "agency-next",
         "agency-next-all",
         "agency-research",
@@ -201,6 +203,7 @@ def test_install_fresh_repo(tmp_path: Path) -> None:
         ".agents/skills/agency-full-auto/SKILL.md",
         ".agents/skills/agency-architect/SKILL.md",
         ".agents/skills/agency-frontend-design/SKILL.md",
+        ".agents/skills/agency-humanizer/SKILL.md",
         ".agents/skills/agency-research/SKILL.md",
         ".agents/skills/agency-retro/SKILL.md",
         ".agents/skills/agency-handoff/SKILL.md",
@@ -2271,18 +2274,20 @@ def test_self_check_runs_drift_check_without_vendors(
 
 def test_skills_single_runtime_and_token_budget() -> None:
     skill_paths = sorted((HARNESS / "core" / "skills").glob("*/SKILL.md"))
-    assert len(skill_paths) == 9
+    assert len(skill_paths) == 10
     forbidden_re = re.compile(
         r"##\s*Routing by runtime|\bclaude\b|\bcodex\b|\.claude/|\bhaiku\b|\bAskUserQuestion\b",
         re.IGNORECASE,
     )
+    vendored_reference_skills = {"agency-humanizer"}
     total_words = 0
     for path in skill_paths:
         text = path.read_text(encoding="utf-8")
         assert not forbidden_re.search(text), f"{path.relative_to(ROOT)} still has multi-vendor routing/terms"
-        total_words += len(text.split())
+        if path.parent.name not in vendored_reference_skills:
+            total_words += len(text.split())
 
-    # Baseline across harness/core/skills/*/SKILL.md was 4,545 words; require >=25% reduction.
+    # Baseline across the 9 core workflow skills was 4,545 words; require >=25% reduction.
     assert total_words <= 3408, f"skill word count {total_words} exceeds 3408 (>=25% reduction)"
 
     next_text = (HARNESS / "core" / "skills" / "agency-next" / "SKILL.md").read_text(encoding="utf-8")

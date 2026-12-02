@@ -38,11 +38,11 @@ With Groundhog installed, `agency-install` automatically uses `agent-git`/`agent
 
 ---
 
-## 2. Harness Layout & Core Workflow (All 9 `agency-*` Skills)
+## 2. Harness Layout & Core Workflow (All 10 `agency-*` Skills)
 
 `install.py` installs the repository harness into `.agents/` from three clean source layers in this repository:
 
-- **`harness/core/`** → `.agents/{orchestrator.md,roles/,skills/}` (`implementer`, `reviewer`, `scout`, `researcher` + 9 `agency-*` skills).
+- **`harness/core/`** → `.agents/{orchestrator.md,roles/,skills/}` (`implementer`, `reviewer`, `scout`, `researcher` + 10 `agency-*` skills).
 - **`harness/tools/`** → `.agents/{guards,kb,gtq,board,board_ui,ops,workspace,precheck,repomap,trim}.py` (runtime-neutral stdlib CLI and gate tools).
 - **`harness/runtime/`** → `.agents/{env,hooks,plugins}.py`, `.agents/hooks.json`, and `.agents/workflows/{next_batch,research_batch,architect_audit}.py` (host env isolation, fail-closed hooks, Turn-1 plugin scoping, and `run_workflow` scripts).
 
@@ -54,6 +54,7 @@ With Groundhog installed, `agency-install` automatically uses `agent-git`/`agent
 | `/agency-full-auto <idea>` | Opt-in one-shot mode (`disable-model-invocation: true`, pair with `/goal`): consults KB + scouts repo, writes spec + `ready-for-agent` tickets without pausing, links tickets via `agent-gh issue comment`, drains them via `/agency-next-all`, and finishes with `/agency-retro`. |
 | `/agency-architect [path]` | Surveys git-churn hotspots via `.agents/workflows/architect_audit.py` to find shallow modules, leaky abstractions, and deepening refactor candidates (never edits code directly; `disable-model-invocation: true`). |
 | `agency-frontend-design` | Anti-slop UI, typography, layout, and mandatory desktop + mobile `/browser` screenshot self-verification rules (**mandatory and auto-applied** on every UI, styling, or rendered-media ticket). |
+| `/agency-humanizer` | Rewrites AI-sounding prose to remove AI writing tells while preserving facts and voice (vendored from [blader/humanizer](https://github.com/blader/humanizer), MIT). |
 | `/agency-research <question>` | Budgeted (8–12 lookups/track) parallel primary-source research via `.agents/workflows/research_batch.py` using `researcher` and `scout`, with straggler cancellation before `/agency-spec`. |
 | `/agency-retro [scope]` | Reviews recent PRs and `.agency/verdicts.csv`, checks `agency-gtq metrics`, distils reusable patterns, library notes, and pitfalls into `~/.agency-kb/` via `agency-kb add`, and proposes `AGENTS.md` updates. |
 | `/agency-handoff` | Rewrites `STATUS.md` (≤40 lines) and spawns a fresh continuation session invisibly via `agency-ops handoff` (`ConversationService/CreateConversation`). |

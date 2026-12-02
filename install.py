@@ -99,6 +99,7 @@ AGENTS_FILES: list[tuple[str, str]] = [
     ("core/skills/agency-full-auto/SKILL.md", ".agents/skills/agency-full-auto/SKILL.md"),
     ("core/skills/agency-architect/SKILL.md", ".agents/skills/agency-architect/SKILL.md"),
     ("core/skills/agency-frontend-design/SKILL.md", ".agents/skills/agency-frontend-design/SKILL.md"),
+    ("core/skills/agency-humanizer/SKILL.md", ".agents/skills/agency-humanizer/SKILL.md"),
     ("core/skills/agency-research/SKILL.md", ".agents/skills/agency-research/SKILL.md"),
     ("core/skills/agency-retro/SKILL.md", ".agents/skills/agency-retro/SKILL.md"),
     ("core/skills/agency-handoff/SKILL.md", ".agents/skills/agency-handoff/SKILL.md"),
@@ -531,7 +532,10 @@ LEGACY_SKILL_NAMES: tuple[str, ...] = (
     "retro",
     "handoff",
 )
-USER_SKILL_NAMES: tuple[str, ...] = tuple(f"agency-{name}" for name in LEGACY_SKILL_NAMES)
+USER_SKILL_NAMES: tuple[str, ...] = (
+    *(f"agency-{name}" for name in LEGACY_SKILL_NAMES),
+    "agency-humanizer",
+)
 USER_SKILL_MARKER = ".groundhog-agency"  # marks a user-level skill copy this installer owns
 _SKILL_PREFIX_RE = re.compile(
     r"(^name:\s*)agency-("
