@@ -501,7 +501,7 @@
   color: var(--peach);
 }
 
-/* 3-Vendor Runtime Switcher */
+/* Architecture Layer Switcher (harness/tools/ vs harness/runtime/) */
 .ag-runtime-header {
   display: flex;
   align-items: center;
@@ -518,7 +518,7 @@
   color: var(--muted);
 }
 
-.ag-vendor-tabs {
+.ag-layer-tabs {
   display: inline-flex;
   border: 1px solid var(--border);
   border-radius: 5px;
@@ -527,7 +527,7 @@
   gap: 2px;
 }
 
-.ag-vendor-tab {
+.ag-layer-tab {
   background: transparent;
   color: var(--muted);
   border: 1px solid transparent;
@@ -540,24 +540,24 @@
   transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
 }
 
-.ag-vendor-tab:hover {
+.ag-layer-tab:hover {
   color: var(--text);
 }
 
-.ag-vendor-tab[aria-selected='true'] {
+.ag-layer-tab[aria-selected='true'] {
   background: var(--surface-2);
   border-color: rgba(148, 226, 213, 0.42);
   color: var(--accent);
 }
 
-.ag-vendor-note {
+.ag-layer-note {
   margin: 0 0 0.85rem;
   font-size: 0.875rem;
   color: var(--subtext1, #bac2de);
   line-height: 1.55;
 }
 
-.ag-vendor-code {
+.ag-layer-code {
   margin: 0;
   padding: 0.95rem 1rem;
   background: var(--bg);
@@ -644,6 +644,17 @@
   .ag-tour-controls {
     width: 100%;
     justify-content: space-between;
+    gap: 0.35rem;
+  }
+
+  .ag-ctrl-btn {
+    padding: 0.32rem 0.5rem;
+    font-size: 0.76rem;
+  }
+
+  .ag-layer-tabs {
+    max-width: 100%;
+    flex-wrap: wrap;
   }
 
   .ag-canvas-wrap {
