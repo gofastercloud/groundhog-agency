@@ -601,44 +601,53 @@ def cmd_sync(args: argparse.Namespace) -> int:
         if board is None:
             raise RuntimeError("board.py is unavailable; cannot read ~/.agency/repos.json")
         registered = board.load_repos()
-        results: list[dict[str, Any]] = []
-        all_ok = True
-        for entry in registered:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _sync_entry(entry: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
             raw_path = str(entry.get("path") or "")
             slug = str(entry.get("slug") or "")
             repo_path = Path(raw_path)
             if not raw_path or not repo_path.is_dir():
-                all_ok = False
-                results.append(
+                return (
+                    False,
                     {
                         "slug": slug,
                         "path": raw_path,
                         "ok": False,
                         "error": "repository path not found",
-                    }
+                    },
                 )
-                continue
             try:
                 summary = _sync_one(repo_path.resolve(), repo_slug=slug or None)
             except (RuntimeError, ValueError, OSError) as exc:
-                all_ok = False
-                results.append(
+                return (
+                    False,
                     {
                         "slug": slug or board.detect_repo_slug(repo_path),
                         "path": str(repo_path.resolve()),
                         "ok": False,
                         "error": str(exc),
-                    }
+                    },
                 )
-            else:
-                results.append(
-                    {
-                        "slug": slug or board.detect_repo_slug(repo_path),
-                        "path": str(repo_path.resolve()),
-                        "ok": True,
-                        **summary,
-                    }
-                )
+            return (
+                True,
+                {
+                    "slug": slug or board.detect_repo_slug(repo_path),
+                    "path": str(repo_path.resolve()),
+                    "ok": True,
+                    **summary,
+                },
+            )
+
+        results: list[dict[str, Any]] = []
+        all_ok = True
+        if registered:
+            workers = min(4, len(registered))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for ok, item in pool.map(_sync_entry, registered):
+                    if not ok:
+                        all_ok = False
+                    results.append(item)
         print(_compact_json({"all": True, "repo_count": len(results), "repos": results}))
         return 0 if all_ok else 1
 
@@ -1782,8 +1791,21 @@ def cmd_board(args: argparse.Namespace) -> int:
     if args.cli and args.serve:
         raise ValueError("cannot combine --cli and --serve")
     board_ui = _load_board_ui()
+    if args.status:
+        info = board_ui.daemon_status(agency_dir=args.agency_dir)
+        print(_compact_json(info))
+        return 0 if info["running"] else 1
+    if args.stop:
+        info = board_ui.stop_daemon(agency_dir=args.agency_dir)
+        print(_compact_json(info))
+        return 0
     if args.serve:
-        return int(board_ui.serve_board(port=args.port, agency_dir=args.agency_dir))
+        if args.foreground:
+            return int(board_ui.serve_board(port=args.port, agency_dir=args.agency_dir))
+        info = board_ui.start_daemon(port=args.port, agency_dir=args.agency_dir)
+        note = "already running" if info.get("already_running") else "started"
+        print(f"groundhog-agency board {note}: {info['url']} (pid {info['pid']}, log {info['log']})")
+        return 0
     state = board_ui.load_board_state(
         agency_dir=args.agency_dir,
         repo=args.repo,
@@ -1915,8 +1937,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_board.add_argument(
         "--serve",
         action="store_true",
-        help="serve local web Kanban UI strictly on 127.0.0.1",
+        help="serve local web Kanban UI strictly on 127.0.0.1 (background daemon by default)",
     )
+    p_board.add_argument(
+        "--foreground",
+        action="store_true",
+        help="run --serve attached in the foreground instead of daemonising",
+    )
+    p_board.add_argument("--stop", action="store_true", help="stop the background Kanban daemon")
+    p_board.add_argument("--status", action="store_true", help="show background Kanban daemon status")
     p_board.add_argument(
         "--port",
         type=int,
