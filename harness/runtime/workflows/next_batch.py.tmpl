@@ -662,25 +662,26 @@ async def _pick_and_spawn() -> int:
         _run_json,
         [sys.executable, "-I", ops_py, "pick", "--project", str(PROJECT), "--max", str(pick_limit)],
     )
-    if halting_reason is not None:
-        return 0
-    open_slots = min(CONCURRENCY - len(active_tasks), MAX_TOTAL - dispatched)
-    if open_slots <= 0:
-        return 0
-    selected = pick_data.get("selected") or []
-    chosen = _select_disjoint_candidates(
-        selected,
-        seen_tickets=seen_tickets,
-        active_meta=active_tasks.values(),
-        limit=open_slots,
-    )
-    for ticket, t_files in chosen:
-        num = int(ticket["number"])
-        seen_tickets.add(num)
-        dispatched += 1
-        task = asyncio.create_task(_run_ticket_worker(ticket, ship_lock))
-        active_tasks[task] = {"num": num, "expected_files": t_files}
-    return len(chosen)
+    async with ship_lock:
+        if halting_reason is not None:
+            return 0
+        open_slots = min(CONCURRENCY - len(active_tasks), MAX_TOTAL - dispatched)
+        if open_slots <= 0:
+            return 0
+        selected = pick_data.get("selected") or []
+        chosen = _select_disjoint_candidates(
+            selected,
+            seen_tickets=seen_tickets,
+            active_meta=active_tasks.values(),
+            limit=open_slots,
+        )
+        for ticket, t_files in chosen:
+            num = int(ticket["number"])
+            seen_tickets.add(num)
+            dispatched += 1
+            task = asyncio.create_task(_run_ticket_worker(ticket, ship_lock))
+            active_tasks[task] = {"num": num, "expected_files": t_files}
+        return len(chosen)
 
 
 await _pick_and_spawn()
