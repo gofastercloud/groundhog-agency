@@ -238,10 +238,10 @@ def test_next_batch_workflow_executes_tiering_retry_and_ship(
 
     agent_calls: list[dict[str, object]] = []
     cmd_calls: list[list[str]] = []
-    review_attempts = 0
+    ticket1_reviews = 0
 
     async def fake_agent(prompt: str, **kwargs: object) -> dict[str, object]:
-        nonlocal review_attempts
+        nonlocal ticket1_reviews
         agent_calls.append({"prompt": prompt, **kwargs})
         role = kwargs.get("role")
         if role == "implementer":
@@ -253,13 +253,14 @@ def test_next_batch_workflow_executes_tiering_retry_and_ship(
                 "changed": ["app.py"],
             }
         assert role == "reviewer"
-        review_attempts += 1
-        if "#1" in prompt and review_attempts == 1:
-            return {
-                "verdict": "FAIL",
-                "reason": "missing edge test",
-                "findings": [{"severity": "major", "location": "app.py:1", "problem": "p", "fix": "f"}],
-            }
+        if "#1" in prompt:
+            ticket1_reviews += 1
+            if ticket1_reviews == 1:
+                return {
+                    "verdict": "FAIL",
+                    "reason": "missing edge test",
+                    "findings": [{"severity": "major", "location": "app.py:1", "problem": "p", "fix": "f"}],
+                }
         return {"verdict": "PASS", "reason": "ok", "findings": []}
 
     async def fake_parallel(items: list[object], fn: object) -> list[object]:
@@ -315,10 +316,19 @@ def test_next_batch_workflow_executes_tiering_retry_and_ship(
     impl_calls = [c for c in agent_calls if c["role"] == "implementer"]
     assert len(impl_calls) == 3  # 2 initial + 1 escalated retry for #1
     assert all(c["workspace"] == "inherit" for c in impl_calls)
-    assert impl_calls[0]["model"] == "flash"  # Size S
-    assert impl_calls[1]["model"] == "inherit"  # Size M
-    assert impl_calls[2]["model"] == "pro"  # Escalated retry on FAIL
-    assert "1. [major] app.py:1 - p - f" in str(impl_calls[2]["prompt"])
+    t1_initial = next(
+        c for c in impl_calls if "ticket #1" in str(c["prompt"]) and "Retry #2:" not in str(c["prompt"])
+    )
+    t2_initial = next(
+        c for c in impl_calls if "ticket #2" in str(c["prompt"]) and "Retry #2:" not in str(c["prompt"])
+    )
+    t1_retry = next(
+        c for c in impl_calls if "ticket #1" in str(c["prompt"]) and "Retry #2:" in str(c["prompt"])
+    )
+    assert t1_initial["model"] == "flash"  # Size S
+    assert t2_initial["model"] == "inherit"  # Size M
+    assert t1_retry["model"] == "pro"  # Escalated retry on FAIL
+    assert "1. [major] app.py:1 - p - f" in str(t1_retry["prompt"])
 
     rev_calls = [c for c in agent_calls if c["role"] == "reviewer"]
     assert len(rev_calls) == 3

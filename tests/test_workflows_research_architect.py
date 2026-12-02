@@ -312,3 +312,13 @@ def test_research_and_architect_skills_document_runtime_routing() -> None:
     assert ".agents/workflows/architect_audit.py" in architect
     assert "ARCHITECT_SUMMARY" in architect
     assert "Claude Code" in architect and "Codex" in architect
+
+
+def test_workflow_templates_contain_zero_vendor_strings() -> None:
+    forbidden = ("agy", "antigravity", "claude", "codex")
+    for name in ("next_batch.py.tmpl", "research_batch.py.tmpl", "architect_audit.py.tmpl"):
+        tmpl = WORKFLOWS / name
+        assert tmpl.is_file(), f"missing {tmpl}"
+        lower = tmpl.read_text(encoding="utf-8").lower()
+        for term in forbidden:
+            assert term not in lower, f"{name} still contains vendor string {term!r}"
