@@ -366,3 +366,23 @@ def test_stash_preflights_errors_before_mutating(tmp_path: Path, capsys: pytest.
     )
     assert rc3 != 0
     assert (plugins_dir / "cloudflare").is_dir()
+
+
+def test_harness_skills_use_only_agency_prefixed_directories() -> None:
+    skills_dir = ROOT / "harness" / "core" / "skills"
+    dirs = sorted(p.name for p in skills_dir.iterdir() if p.is_dir())
+    expected = [
+        "agency-architect",
+        "agency-frontend-design",
+        "agency-full-auto",
+        "agency-handoff",
+        "agency-next",
+        "agency-next-all",
+        "agency-research",
+        "agency-retro",
+        "agency-spec",
+    ]
+    assert dirs == expected
+    assert all(name.startswith("agency-") for name in dirs)
+    for name in dirs:
+        assert not (skills_dir / name.removeprefix("agency-")).exists()

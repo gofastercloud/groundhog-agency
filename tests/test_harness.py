@@ -74,7 +74,7 @@ def test_reviewer_roles_use_precheck_receipt_and_lower_turn_limit() -> None:
 
 
 def test_next_and_next_all_skills_route_workflows_and_cascade_models() -> None:
-    for name in ("next", "next-all"):
+    for name in ("agency-next", "agency-next-all"):
         text = (HARNESS / "core" / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
         assert "run_workflow" in text, name
         assert ".agents/workflows/next_batch.py" in text, name
@@ -87,17 +87,17 @@ def test_next_and_next_all_skills_route_workflows_and_cascade_models() -> None:
 
 
 def test_researcher_role_and_skill_present() -> None:
-    assert "researcher" in (HARNESS / "core" / "skills" / "research" / "SKILL.md").read_text()
+    assert "researcher" in (HARNESS / "core" / "skills" / "agency-research" / "SKILL.md").read_text()
     assert (HARNESS / "core" / "roles" / "researcher.md").is_file()
 
 
 def test_backlog_skills_never_trigger_on_casual_words() -> None:
-    for name in ("next", "next-all"):
+    for name in ("agency-next", "agency-next-all"):
         desc = frontmatter(HARNESS / "core" / "skills" / name / "SKILL.md")["description"]
         assert '"go"' not in desc and "never start it on your own initiative" in desc
 
 
-@pytest.mark.parametrize("name", ["spec", "full-auto", "architect"])
+@pytest.mark.parametrize("name", ["agency-spec", "agency-full-auto", "agency-architect"])
 def test_user_only_skills_disable_model_invocation(name: str) -> None:
     fm = frontmatter(HARNESS / "core" / "skills" / name / "SKILL.md")
     assert fm["disable-model-invocation"] == "true"
@@ -106,11 +106,39 @@ def test_user_only_skills_disable_model_invocation(name: str) -> None:
 
 @pytest.mark.parametrize(
     "name",
-    ["spec", "next", "next-all", "full-auto", "architect", "frontend-design", "research", "retro", "handoff"],
+    [
+        "agency-spec",
+        "agency-next",
+        "agency-next-all",
+        "agency-full-auto",
+        "agency-architect",
+        "agency-frontend-design",
+        "agency-research",
+        "agency-retro",
+        "agency-handoff",
+    ],
 )
 def test_skill_frontmatter(name: str) -> None:
     fm = frontmatter(HARNESS / "core" / "skills" / name / "SKILL.md")
     assert fm["name"] == name and fm["description"]
+
+
+def test_only_agency_prefixed_skill_directories_exist() -> None:
+    skills_dir = HARNESS / "core" / "skills"
+    dirs = sorted(p.name for p in skills_dir.iterdir() if p.is_dir())
+    assert dirs == [
+        "agency-architect",
+        "agency-frontend-design",
+        "agency-full-auto",
+        "agency-handoff",
+        "agency-next",
+        "agency-next-all",
+        "agency-research",
+        "agency-retro",
+        "agency-spec",
+    ]
+    for name in dirs:
+        assert not (skills_dir / name.removeprefix("agency-")).exists()
 
 
 def _labels_in(text: str) -> set[str]:
@@ -132,7 +160,7 @@ def test_every_label_used_is_created_by_the_installer() -> None:
 
 
 def test_next_claims_tickets_and_uses_agent_git_tools() -> None:
-    text = (HARNESS / "core" / "skills" / "next" / "SKILL.md").read_text()
+    text = (HARNESS / "core" / "skills" / "agency-next" / "SKILL.md").read_text()
     assert "agent-gh" in text and "agent-git" in text
     assert "ready-for-agent" in text and "in-progress" in text
     assert "ready-for-agent,needs-human" not in (HARNESS / "core" / "orchestrator.md").read_text()
@@ -166,13 +194,15 @@ def test_install_fresh_repo(tmp_path: Path) -> None:
     for rel in [
         ".agents/orchestrator.md",
         ".agents/roles/implementer.md",
-        ".agents/skills/next/SKILL.md",
-        ".agents/skills/next-all/SKILL.md",
-        ".agents/skills/full-auto/SKILL.md",
-        ".agents/skills/architect/SKILL.md",
-        ".agents/skills/frontend-design/SKILL.md",
-        ".agents/skills/research/SKILL.md",
-        ".agents/skills/retro/SKILL.md",
+        ".agents/skills/agency-spec/SKILL.md",
+        ".agents/skills/agency-next/SKILL.md",
+        ".agents/skills/agency-next-all/SKILL.md",
+        ".agents/skills/agency-full-auto/SKILL.md",
+        ".agents/skills/agency-architect/SKILL.md",
+        ".agents/skills/agency-frontend-design/SKILL.md",
+        ".agents/skills/agency-research/SKILL.md",
+        ".agents/skills/agency-retro/SKILL.md",
+        ".agents/skills/agency-handoff/SKILL.md",
         ".agents/guards.py",
         ".agents/kb.py",
         ".agents/gtq.py",
@@ -576,17 +606,17 @@ def test_harness_cli_commands_are_allowlist_friendly() -> None:
 
 
 def test_roles_and_skills_enforce_bare_allowlist_clis() -> None:
-    next_skill = (HARNESS / "core" / "skills" / "next" / "SKILL.md").read_text(encoding="utf-8")
+    next_skill = (HARNESS / "core" / "skills" / "agency-next" / "SKILL.md").read_text(encoding="utf-8")
     assert "| grep" not in next_skill
     assert "agency-gtq verdict" in next_skill
 
-    retro_skill = (HARNESS / "core" / "skills" / "retro" / "SKILL.md").read_text(encoding="utf-8")
+    retro_skill = (HARNESS / "core" / "skills" / "agency-retro" / "SKILL.md").read_text(encoding="utf-8")
     assert "agency-gtq metrics" in retro_skill and "agency-kb add" in retro_skill
 
-    handoff_skill = (HARNESS / "core" / "skills" / "handoff" / "SKILL.md").read_text(encoding="utf-8")
+    handoff_skill = (HARNESS / "core" / "skills" / "agency-handoff" / "SKILL.md").read_text(encoding="utf-8")
     assert "agency-gtq report" in handoff_skill
 
-    full_auto = (HARNESS / "core" / "skills" / "full-auto" / "SKILL.md").read_text(encoding="utf-8")
+    full_auto = (HARNESS / "core" / "skills" / "agency-full-auto" / "SKILL.md").read_text(encoding="utf-8")
     assert "agency-gtq verdict" in full_auto and "agency-gtq metrics" in full_auto
     assert "agency-kb search" in full_auto
 
@@ -613,21 +643,21 @@ def test_shared_skills_do_not_hardcode_claude_hooks() -> None:
         assert ".claude/hooks/" not in text, f"{path.relative_to(ROOT)} still references .claude/hooks/"
 
     expectations: dict[str, tuple[str, ...]] = {
-        "spec": ("agency-kb", "python3 .agents/kb.py"),
-        "next": ("agency-gtq verdict", "python3 .agents/gtq.py verdict"),
-        "full-auto": (
+        "agency-spec": ("agency-kb", "python3 .agents/kb.py"),
+        "agency-next": ("agency-gtq verdict", "python3 .agents/gtq.py verdict"),
+        "agency-full-auto": (
             "agency-kb",
             "python3 .agents/kb.py",
             "agency-gtq verdict",
             "python3 .agents/gtq.py verdict",
         ),
-        "retro": (
+        "agency-retro": (
             "agency-gtq metrics",
             "python3 .agents/gtq.py metrics",
             "agency-kb",
             "python3 .agents/kb.py",
         ),
-        "handoff": (
+        "agency-handoff": (
             "agency-gtq report",
             "python3 .agents/gtq.py report",
             "agency-ops handoff",
@@ -642,16 +672,17 @@ def test_shared_skills_do_not_hardcode_claude_hooks() -> None:
 
 def test_frontend_design_skill_is_auto_applied_on_ui_work() -> None:
     orchestrator = (HARNESS / "core" / "orchestrator.md").read_text(encoding="utf-8")
-    assert ".agents/skills/frontend-design/SKILL.md" in orchestrator
+    assert ".agents/skills/agency-frontend-design/SKILL.md" in orchestrator
+    assert ".agents/skills/frontend-design/SKILL.md" not in orchestrator
     assert ".claude/skills/frontend-design/SKILL.md" not in orchestrator
     assert "brief" in orchestrator.lower()
 
     for rel in (
-        "core/skills/spec/SKILL.md",
-        "core/skills/full-auto/SKILL.md",
+        "core/skills/agency-spec/SKILL.md",
+        "core/skills/agency-full-auto/SKILL.md",
     ):
         text = (HARNESS / rel).read_text(encoding="utf-8")
-        assert "frontend-design" in text, rel
+        assert ".agents/skills/agency-frontend-design/SKILL.md" in text, rel
         assert "desktop" in text.lower() and "mobile" in text.lower(), rel
         assert "screenshot" in text.lower(), rel
 
@@ -668,11 +699,12 @@ def test_frontend_design_skill_is_auto_applied_on_ui_work() -> None:
 
     ticket_tpl = (HARNESS / "templates" / "ticket.md").read_text(encoding="utf-8")
     assert "UI / frontend-design" in ticket_tpl
+    assert ".agents/skills/agency-frontend-design/SKILL.md" in ticket_tpl
 
     agents_block = (HARNESS / "templates" / "agents-block.md").read_text(encoding="utf-8")
-    assert "frontend-design" in agents_block
+    assert ".agents/skills/agency-frontend-design/SKILL.md" in agents_block
 
-    skill = (HARNESS / "core" / "skills" / "frontend-design" / "SKILL.md").read_text(encoding="utf-8")
+    skill = (HARNESS / "core" / "skills" / "agency-frontend-design" / "SKILL.md").read_text(encoding="utf-8")
     assert "DeepMind" in skill and "demolab" in skill
     assert "auto-applied" in skill.lower() or "automatically" in skill.lower()
 
@@ -1002,7 +1034,7 @@ def test_link_user_skills_installs_prefixed_copies_where_each_tool_looks(
     # An old install's links, including legacy folders no longer used.
     for rel in (".codex/skills", ".gemini/antigravity/skills"):
         (tmp_path / rel).mkdir(parents=True)
-        (tmp_path / rel / "agency-spec").symlink_to(HARNESS / "core" / "skills" / "spec")
+        (tmp_path / rel / "agency-spec").symlink_to(HARNESS / "core" / "skills" / "agency-spec")
     keep = tmp_path / ".codex" / "skills" / "mine"
     keep.mkdir()
 
@@ -1011,15 +1043,73 @@ def test_link_user_skills_installs_prefixed_copies_where_each_tool_looks(
 
     for rel in (".gemini/config/skills", ".agents/skills"):
         for name in installer.USER_SKILL_NAMES:
-            dst = tmp_path / rel / f"agency-{name}"
+            assert name.startswith("agency-")
+            dst = tmp_path / rel / name
             assert dst.is_dir() and not dst.is_symlink(), dst
-            assert frontmatter(dst / "SKILL.md")["name"] == f"agency-{name}"
+            assert frontmatter(dst / "SKILL.md")["name"] == name
             assert (dst / installer.USER_SKILL_MARKER).is_file()
+            assert (dst / "SKILL.md").read_bytes() == (
+                HARNESS / "core" / "skills" / name / "SKILL.md"
+            ).read_bytes()
     assert not (tmp_path / ".claude").exists()
     assert not (tmp_path / ".codex/skills/agency-spec").exists()
     assert not (tmp_path / ".gemini/antigravity/skills/agency-spec").exists()
     assert keep.is_dir()
-    assert frontmatter(HARNESS / "core" / "skills" / "spec" / "SKILL.md")["name"] == "spec"
+    assert frontmatter(HARNESS / "core" / "skills" / "agency-spec" / "SKILL.md")["name"] == "agency-spec"
+
+
+def test_install_cleans_up_legacy_unprefixed_skills_safely(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    skills_dir = repo / ".agents" / "skills"
+    skills_dir.mkdir(parents=True)
+
+    # 1. Unmodified legacy unprefixed agency skill -> removed during install.
+    legacy_next = skills_dir / "next"
+    legacy_next.mkdir()
+    unprefixed_next = installer._unprefix_skill_bytes(
+        (HARNESS / "core" / "skills" / "agency-next" / "SKILL.md").read_bytes()
+    )
+    (legacy_next / "SKILL.md").write_bytes(unprefixed_next)
+
+    # 2. User-customised SKILL.md under a known name -> preserved untouched.
+    custom_spec = skills_dir / "spec"
+    custom_spec.mkdir()
+    (custom_spec / "SKILL.md").write_text("---\nname: spec\ndescription: My repo spec.\n---\nCustom.\n")
+
+    # 3. Directory with extra user file -> preserved untouched.
+    extra_retro = skills_dir / "retro"
+    extra_retro.mkdir()
+    (extra_retro / "SKILL.md").write_bytes(
+        installer._unprefix_skill_bytes(
+            (HARNESS / "core" / "skills" / "agency-retro" / "SKILL.md").read_bytes()
+        )
+    )
+    (extra_retro / "notes.md").write_text("user notes\n")
+
+    # 4. Symlinked skill folder -> preserved untouched.
+    outside = tmp_path / "outside-skill"
+    outside.mkdir()
+    (outside / "SKILL.md").write_text("external\n")
+    (skills_dir / "handoff").symlink_to(outside)
+
+    # 5. Unrelated non-agency skill -> preserved untouched.
+    mine = skills_dir / "my-tool"
+    mine.mkdir()
+    (mine / "SKILL.md").write_text("---\nname: my-tool\n---\n")
+
+    res = installer.install(repo)
+    assert not legacy_next.exists()
+    assert any(".agents/skills/next" in w for w in res.written)
+    assert (repo / ".agents" / "skills" / "agency-next" / "SKILL.md").is_file()
+    assert (custom_spec / "SKILL.md").exists()
+    assert (extra_retro / "notes.md").exists()
+    assert (skills_dir / "handoff").is_symlink()
+    assert (outside / "SKILL.md").exists()
+    assert (mine / "SKILL.md").exists()
+    assert any(".agents/skills/spec" in s for s in res.skipped)
+    assert any(".agents/skills/retro" in s for s in res.skipped)
+    assert any(".agents/skills/handoff" in s for s in res.skipped)
+    assert installer.check_drift(repo) == []
 
 
 def test_link_bin_wrappers_installs_executable_scripts_into_local_bin(
@@ -1176,7 +1266,7 @@ def test_hooks_and_installer_parse_with_python39_syntax() -> None:
 
 
 def test_invisible_auto_handoff_docs_and_skill_contract() -> None:
-    handoff_skill = (HARNESS / "core" / "skills" / "handoff" / "SKILL.md").read_text(encoding="utf-8")
+    handoff_skill = (HARNESS / "core" / "skills" / "agency-handoff" / "SKILL.md").read_text(encoding="utf-8")
     assert "agency-ops handoff" in handoff_skill
     assert "python3 -I .agents/ops.py handoff" in handoff_skill
     assert "ConversationService/CreateConversation" in handoff_skill
@@ -1384,8 +1474,8 @@ def test_medium_default_model_tiering_and_50k_rule() -> None:
 
     doc_targets = (
         HARNESS / "core" / "orchestrator.md",
-        HARNESS / "core" / "skills" / "next" / "SKILL.md",
-        HARNESS / "core" / "skills" / "next-all" / "SKILL.md",
+        HARNESS / "core" / "skills" / "agency-next" / "SKILL.md",
+        HARNESS / "core" / "skills" / "agency-next-all" / "SKILL.md",
         ROOT / "USAGE.md",
     )
     for path in doc_targets:
@@ -1394,9 +1484,14 @@ def test_medium_default_model_tiering_and_50k_rule() -> None:
         assert "medium" in lower, f"{path.relative_to(ROOT)} missing medium default"
         assert "inherit" in lower, f"{path.relative_to(ROOT)} missing inherit"
         assert "flash" in lower, f"{path.relative_to(ROOT)} missing flash"
-        assert "/spec" in text and "/architect" in text, (
-            f"{path.relative_to(ROOT)} missing /spec and /architect"
-        )
+        if path != ROOT / "USAGE.md":
+            assert "/agency-spec" in text and "/agency-architect" in text, (
+                f"{path.relative_to(ROOT)} missing /agency-spec and /agency-architect"
+            )
+        else:
+            assert ("/agency-spec" in text or "/spec" in text) and (
+                "/agency-architect" in text or "/architect" in text
+            ), f"{path.relative_to(ROOT)} missing /spec and /architect"
         assert "50k" in lower and "mid-thread" in lower, (
             f"{path.relative_to(ROOT)} missing 50k mid-thread rule"
         )
@@ -2182,14 +2277,33 @@ def test_skills_single_runtime_and_token_budget() -> None:
     # Baseline across harness/core/skills/*/SKILL.md was 4,545 words; require >=25% reduction.
     assert total_words <= 3408, f"skill word count {total_words} exceeds 3408 (>=25% reduction)"
 
-    next_text = (HARNESS / "core" / "skills" / "next" / "SKILL.md").read_text(encoding="utf-8")
+    next_text = (HARNESS / "core" / "skills" / "agency-next" / "SKILL.md").read_text(encoding="utf-8")
     assert "concurrency" in next_text and "2" in next_text
-    for name in ("next-all", "full-auto"):
+    for name in ("agency-next-all", "agency-full-auto"):
         text = (HARNESS / "core" / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
         assert "concurrency" in text and "4" in text and "6" in text, name
 
-    spec_text = (HARNESS / "core" / "skills" / "spec" / "SKILL.md").read_text(encoding="utf-8")
+    spec_text = (HARNESS / "core" / "skills" / "agency-spec" / "SKILL.md").read_text(encoding="utf-8")
     assert "ask_question" in spec_text
+
+
+def test_internal_cross_references_use_agency_prefixed_skills() -> None:
+    unprefixed_slash_re = re.compile(
+        r"(?<![A-Za-z0-9_/-])/(?:spec|next-all|next|full-auto|architect|frontend-design|research|retro|handoff)\b"
+    )
+    targets = [
+        *sorted((HARNESS / "core" / "skills").glob("*/SKILL.md")),
+        HARNESS / "core" / "orchestrator.md",
+        HARNESS / "templates" / "agents-block.md",
+        HARNESS / "templates" / "ticket.md",
+        HARNESS / "runtime" / "plugins.py",
+    ]
+    for path in targets:
+        text = path.read_text(encoding="utf-8")
+        assert ".agents/skills/frontend-design/SKILL.md" not in text, path
+        assert "skills/frontend-design/" not in text, path
+        match = unprefixed_slash_re.search(text)
+        assert match is None, f"{path.relative_to(ROOT)} has unprefixed skill ref {match.group(0)!r}"
 
 
 def test_roles_orchestrator_and_templates_vendor_clean_and_preserve_invariants() -> None:

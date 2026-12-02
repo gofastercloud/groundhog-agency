@@ -1,6 +1,6 @@
 ---
-name: research
-description: Conduct budgeted, parallel multi-agent research with primary-source verification and straggler cancellation, producing a concise cited brief before /spec or architecture decisions.
+name: agency-research
+description: Conduct budgeted, parallel multi-agent research with primary-source verification and straggler cancellation, producing a concise cited brief before /agency-spec or architecture decisions.
 argument-hint: "<research question or comparison>"
 ---
 
@@ -19,4 +19,4 @@ From `RESEARCH_SUMMARY`, report:
 2. **Key findings & trade-offs** with inline clickable citations and exact numbers/versions;
 3. **Unresolved / conflicting gaps** (state unverified items explicitly).
 
-Offer to save durable library notes or pitfalls via `agency-kb add` (or `/retro`).
+Offer to save durable library notes or pitfalls via `agency-kb add` (or `/agency-retro`).

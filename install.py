@@ -93,15 +93,15 @@ AGENTS_FILES: list[tuple[str, str]] = [
     ("core/roles/reviewer.md", ".agents/roles/reviewer.md"),
     ("core/roles/scout.md", ".agents/roles/scout.md"),
     ("core/roles/researcher.md", ".agents/roles/researcher.md"),
-    ("core/skills/spec/SKILL.md", ".agents/skills/spec/SKILL.md"),
-    ("core/skills/next/SKILL.md", ".agents/skills/next/SKILL.md"),
-    ("core/skills/next-all/SKILL.md", ".agents/skills/next-all/SKILL.md"),
-    ("core/skills/full-auto/SKILL.md", ".agents/skills/full-auto/SKILL.md"),
-    ("core/skills/architect/SKILL.md", ".agents/skills/architect/SKILL.md"),
-    ("core/skills/frontend-design/SKILL.md", ".agents/skills/frontend-design/SKILL.md"),
-    ("core/skills/research/SKILL.md", ".agents/skills/research/SKILL.md"),
-    ("core/skills/retro/SKILL.md", ".agents/skills/retro/SKILL.md"),
-    ("core/skills/handoff/SKILL.md", ".agents/skills/handoff/SKILL.md"),
+    ("core/skills/agency-spec/SKILL.md", ".agents/skills/agency-spec/SKILL.md"),
+    ("core/skills/agency-next/SKILL.md", ".agents/skills/agency-next/SKILL.md"),
+    ("core/skills/agency-next-all/SKILL.md", ".agents/skills/agency-next-all/SKILL.md"),
+    ("core/skills/agency-full-auto/SKILL.md", ".agents/skills/agency-full-auto/SKILL.md"),
+    ("core/skills/agency-architect/SKILL.md", ".agents/skills/agency-architect/SKILL.md"),
+    ("core/skills/agency-frontend-design/SKILL.md", ".agents/skills/agency-frontend-design/SKILL.md"),
+    ("core/skills/agency-research/SKILL.md", ".agents/skills/agency-research/SKILL.md"),
+    ("core/skills/agency-retro/SKILL.md", ".agents/skills/agency-retro/SKILL.md"),
+    ("core/skills/agency-handoff/SKILL.md", ".agents/skills/agency-handoff/SKILL.md"),
     ("tools/guards.py", ".agents/guards.py"),
     ("tools/kb.py", ".agents/kb.py"),
     ("tools/gtq.py", ".agents/gtq.py"),
@@ -520,7 +520,7 @@ def _check_skill_dir(home: Path, base: Path) -> None:
         raise UnsafePath(f"{base} resolves outside {home}")
 
 
-USER_SKILL_NAMES = (
+LEGACY_SKILL_NAMES: tuple[str, ...] = (
     "spec",
     "next",
     "next-all",
@@ -531,7 +531,16 @@ USER_SKILL_NAMES = (
     "retro",
     "handoff",
 )
+USER_SKILL_NAMES: tuple[str, ...] = tuple(f"agency-{name}" for name in LEGACY_SKILL_NAMES)
 USER_SKILL_MARKER = ".groundhog-agency"  # marks a user-level skill copy this installer owns
+_SKILL_PREFIX_RE = re.compile(
+    r"(^name:\s*)agency-("
+    + "|".join(re.escape(n) for n in LEGACY_SKILL_NAMES)
+    + r")\b|(/|skills/)agency-("
+    + "|".join(re.escape(n) for n in LEGACY_SKILL_NAMES)
+    + r")\b",
+    re.M,
+)
 
 
 def _user_skill_dirs(home: Path) -> tuple[Path, ...]:
@@ -553,19 +562,46 @@ def _is_our_link(path: Path) -> bool:
         return False
 
 
-def _user_skill_text(src: Path, name: str) -> bytes:
-    """SKILL.md with its `name:` set to the prefixed folder name, so the personal copy is
-    /agency-<name> and never shadows a repo's own /<name> skill."""
-    text = src.read_text(encoding="utf-8")
-    return re.sub(r"^name:.*$", f"name: agency-{name}", text, count=1, flags=re.M).encode("utf-8")
+def _unprefix_skill_bytes(data: bytes) -> bytes:
+    """Return legacy unprefixed SKILL.md bytes corresponding to an `agency-*` skill."""
+    text = data.decode("utf-8")
+
+    def _repl(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            return f"{match.group(1)}{match.group(2)}"
+        return f"{match.group(3)}{match.group(4)}"
+
+    return _SKILL_PREFIX_RE.sub(_repl, text).encode("utf-8")
+
+
+def _is_unmodified_legacy_skill_dir(target: Path, legacy_dir: Path, name: str) -> tuple[bool, str | None]:
+    """Return (removable, skip_reason) for a legacy `.agents/skills/<name>` directory."""
+    if legacy_dir.is_symlink():
+        return False, f".agents/skills/{name} (symlink; left untouched)"
+    if not legacy_dir.exists():
+        return False, None
+    if not legacy_dir.is_dir():
+        return False, f".agents/skills/{name} (not a directory; left untouched)"
+    _check_dest(target, legacy_dir)
+    entries = list(legacy_dir.iterdir())
+    skill_md = legacy_dir / "SKILL.md"
+    if len(entries) != 1 or entries[0] != skill_md:
+        return False, f".agents/skills/{name} (customised; left untouched)"
+    if skill_md.is_symlink() or not skill_md.is_file() or skill_md.stat().st_nlink > 1:
+        return False, f".agents/skills/{name} (symlink or hardlink; left untouched)"
+    src_skill = HARNESS / "core" / "skills" / f"agency-{name}" / "SKILL.md"
+    src_bytes = src_skill.read_bytes()
+    if skill_md.read_bytes() not in (src_bytes, _unprefix_skill_bytes(src_bytes)):
+        return False, f".agents/skills/{name} (customised; left untouched)"
+    return True, None
 
 
 def link_user_skills(*, dry: bool = False) -> list[str]:
     """Install personal copies of the agency skills into user skill directories.
 
-    Each skill lands as `agency-<name>/` with `name: agency-<name>`, so it never clashes with
-    or overrides the repo-level copy a target repository pins. Copies rather
-    than symlinks, so a `git pull` of this clone doesn't silently change active skills: re-run
+    Each skill lands as `agency-<name>/` matching the harness `agency-<name>` skill
+    folder and `name:` frontmatter directly. Copies rather than symlinks, so a
+    `git pull` of this clone doesn't silently change active skills: re-run
     `--link-skills` to update. Replaces only folders this installer made (or its old symlinks).
     """
     home = Path.home()
@@ -574,7 +610,7 @@ def link_user_skills(*, dry: bool = False) -> list[str]:
         _check_skill_dir(home, base)
     for base in targets:
         for name in USER_SKILL_NAMES:
-            dst = base / f"agency-{name}"
+            dst = base / name
             if dst.is_symlink() and not _is_our_link(dst):
                 raise UnsafePath(f"{dst} is a symlink this installer did not make")
             if dst.is_dir() and not dst.is_symlink() and not (dst / USER_SKILL_MARKER).is_file():
@@ -584,7 +620,7 @@ def link_user_skills(*, dry: bool = False) -> list[str]:
     done: list[str] = []
     for base in _legacy_user_skill_dirs(home):
         for name in USER_SKILL_NAMES:
-            old = base / f"agency-{name}"
+            old = base / name
             if _is_our_link(old):
                 if not dry:
                     old.unlink()
@@ -594,21 +630,16 @@ def link_user_skills(*, dry: bool = False) -> list[str]:
             base.mkdir(parents=True, exist_ok=True)
         for name in USER_SKILL_NAMES:
             src = HARNESS / "core" / "skills" / name
-            dst = base / f"agency-{name}"
+            dst = base / name
             if not dry:
-                tmp = Path(tempfile.mkdtemp(dir=base, prefix=f".agency-{name}."))
+                tmp = Path(tempfile.mkdtemp(dir=base, prefix=f".{name}."))
                 try:
                     for f in src.rglob("*"):
                         if f.is_symlink() or not f.is_file():
                             continue
                         out = tmp / f.relative_to(src)
                         out.parent.mkdir(parents=True, exist_ok=True)
-                        data = (
-                            _user_skill_text(f, name)
-                            if f.relative_to(src) == Path("SKILL.md")
-                            else f.read_bytes()
-                        )
-                        out.write_bytes(data)
+                        out.write_bytes(f.read_bytes())
                     (tmp / USER_SKILL_MARKER).write_text("installed by groundhog-agency --link-skills\n")
                     if dst.is_symlink():
                         dst.unlink()
@@ -953,6 +984,17 @@ def install(
                 res.paths.append(rel)
             else:
                 res.skipped.append(f"{rel} (obsolete; --force to remove)")
+    for name in LEGACY_SKILL_NAMES:
+        legacy_dir = target / ".agents" / "skills" / name
+        removable, reason = _is_unmodified_legacy_skill_dir(target, legacy_dir, name)
+        rel = f".agents/skills/{name}"
+        if removable:
+            if not dry:
+                shutil.rmtree(legacy_dir)
+            res.written.append(f"{rel} (removed legacy unprefixed)")
+            res.paths.append(f"{rel}/SKILL.md")
+        elif reason is not None:
+            res.skipped.append(reason)
     for src_rel, dst_rel in CREATE_IF_MISSING:
         _copy(HARNESS / src_rel, target / dst_rel, dst_rel, False, dry, res, target)
 
@@ -1028,6 +1070,12 @@ def check_drift(target: Path) -> list[str]:
         _check_dest(target, dst)
         if dst.exists():
             drifts.append(f"{rel} (obsolete; --force to remove)")
+
+    for name in LEGACY_SKILL_NAMES:
+        legacy_dir = target / ".agents" / "skills" / name
+        removable, _ = _is_unmodified_legacy_skill_dir(target, legacy_dir, name)
+        if removable:
+            drifts.append(f".agents/skills/{name} (legacy unprefixed; re-run install to remove)")
 
     dst = target / "AGENTS.md"
     _check_dest(target, dst)
@@ -1457,7 +1505,7 @@ Next steps (run these yourself; the installer makes no network calls):
   groundhog agent-git status
   # Protect the default branch (PR required, signed commits, no force-push, no deletion):
   gh api -X POST 'repos/{{owner}}/{{repo}}/rulesets' --input '{ruleset}'
-Then start your agent in the repo and run: /spec <your idea>"""
+Then start your agent in the repo and run: /agency-spec <your idea>"""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1683,7 +1731,7 @@ def main(argv: list[str] | None = None) -> int:
     if not labels_done and not ruleset_done:
         print(NEXT_STEPS.format(ruleset=HARNESS / "templates" / "ruleset.json"))
     else:
-        print("Ready! Start your agent in the repo and run: /spec <your idea>")
+        print("Ready! Start your agent in the repo and run: /agency-spec <your idea>")
     return 0
 
 
