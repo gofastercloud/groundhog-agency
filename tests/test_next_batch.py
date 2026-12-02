@@ -1,4 +1,4 @@
-"""Tests for Antigravity next_batch workflow Args precedence and parallel review."""
+"""Tests for streaming DAG next_batch workflow, concurrency, and runtime-neutral telemetry."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import asyncio
 import json
 import shutil
 import subprocess
+import threading
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -34,11 +36,24 @@ def _run_workflow(
     *,
     env: dict[str, str],
     args: dict[str, Any] | None = None,
-    tickets_by_pick: list[list[dict[str, Any]]],
+    tickets_by_pick: list[list[dict[str, Any]]] | None = None,
+    pick_fn: Callable[[list[str]], list[dict[str, Any]]] | None = None,
     agent_fn: Callable[..., Awaitable[dict[str, Any]]],
     precheck_fn: Callable[[int, str, list[str]], dict[str, Any]] | None = None,
+    ship_fn: Callable[[int, str, list[str]], dict[str, Any]] | None = None,
+    claim_fn: Callable[[int, list[str]], dict[str, Any]] | None = None,
+    cmd_env_calls: list[tuple[list[str], dict[str, str] | None]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[list[str]], list[str]]:
-    for key in ("AGENCY_PROJECT_DIR", "AGENCY_RUN_ALL", "AGENCY_BATCH_MAX", "AGENCY_TOTAL_MAX"):
+    for key in (
+        "AGENCY_PROJECT_DIR",
+        "AGENCY_RUN_ALL",
+        "AGENCY_CONCURRENCY",
+        "AGENCY_BATCH_MAX",
+        "AGENCY_TOTAL_MAX",
+        "AGENCY_HARNESS",
+        "AGENCY_TURNS",
+        "AGENCY_CONVERSATION_ID",
+    ):
         monkeypatch.delenv(key, raising=False)
     for key, val in env.items():
         monkeypatch.setenv(key, val)
@@ -46,22 +61,34 @@ def _run_workflow(
     monkeypatch.setattr(shutil, "which", lambda name: name if name == "agent-gh" else None)
 
     cmd_calls: list[list[str]] = []
+    cmd_lock = threading.Lock()
     parallel_calls: list[dict[str, Any]] = []
     phases: list[str] = []
     pick_idx = 0
+    pick_batches = tickets_by_pick or []
 
-    def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         nonlocal pick_idx
-        cmd_calls.append(cmd)
+        raw_env = kwargs.get("env")
+        with cmd_lock:
+            cmd_calls.append(cmd)
+            if cmd_env_calls is not None:
+                cmd_env_calls.append((list(cmd), dict(raw_env) if isinstance(raw_env, dict) else None))
         joined = " ".join(cmd)
         if "ops.py" in joined and "sync" in cmd:
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"pulled": True, "failed_prs": []}), "")
         if "ops.py" in joined and "pick" in cmd:
-            batch = tickets_by_pick[pick_idx] if pick_idx < len(tickets_by_pick) else []
-            pick_idx += 1
+            if pick_fn is not None:
+                batch = pick_fn(cmd)
+            else:
+                with cmd_lock:
+                    batch = pick_batches[pick_idx] if pick_idx < len(pick_batches) else []
+                    pick_idx += 1
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"selected": batch}), "")
         if "ops.py" in joined and "claim" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, json.dumps({"claimed": int(cmd[4])}), "")
+            ticket_num = int(cmd[4])
+            payload = claim_fn(ticket_num, cmd) if claim_fn is not None else {"claimed": ticket_num}
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
         if "ops.py" in joined and "ws" in cmd and "create" in cmd:
             ticket_num = int(cmd[cmd.index("create") + 1])
             proj = Path(cmd[cmd.index("--project") + 1])
@@ -88,19 +115,17 @@ def _run_workflow(
         if "ops.py" in joined and "ship" in cmd:
             ticket_num = int(cmd[4])
             ws_dir = cmd[cmd.index("--ws") + 1]
-            return subprocess.CompletedProcess(
-                cmd,
-                0,
-                json.dumps(
-                    {
-                        "ticket": ticket_num,
-                        "branch": f"agent/implementer/t-{ticket_num}-ok",
-                        "ws": ws_dir,
-                        "pr_url": f"https://example.invalid/{ticket_num}",
-                    }
-                ),
-                "",
+            payload = (
+                ship_fn(ticket_num, ws_dir, cmd)
+                if ship_fn is not None
+                else {
+                    "ticket": ticket_num,
+                    "branch": f"agent/implementer/t-{ticket_num}-ok",
+                    "ws": ws_dir,
+                    "pr_url": f"https://example.invalid/{ticket_num}",
+                }
             )
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     async def fake_parallel(items: list[Any], fn: Callable[[Any], Awaitable[Any]]) -> list[Any]:
@@ -206,11 +231,11 @@ def test_next_batch_args_run_all_and_env_fallback(tmp_path: Path, monkeypatch: p
                     }
         return {"verdict": "PASS", "reason": "ok", "findings": []}
 
-    # args enables run_all and clamps batch_max=5 -> 3 while env sets run_all=0
+    # args enables run_all and clamps batch_max=9 -> 6 while env sets run_all=0
     ns, _parallel_calls, _cmd_calls, _phases = _run_workflow(
         monkeypatch,
         env={"AGENCY_PROJECT_DIR": str(repo), "AGENCY_RUN_ALL": "0", "AGENCY_BATCH_MAX": "1"},
-        args={"run_all": True, "batch_max": 5, "total_max": 3},
+        args={"run_all": True, "batch_max": 9, "total_max": 3},
         tickets_by_pick=[
             [{"number": 1, "title": "One", "size": "S"}, {"number": 2, "title": "Two", "size": "M"}],
             [{"number": 3, "title": "Three", "size": "S"}],
@@ -218,7 +243,8 @@ def test_next_batch_args_run_all_and_env_fallback(tmp_path: Path, monkeypatch: p
         agent_fn=fake_agent,
     )
     assert ns["RUN_ALL"] is True
-    assert ns["MAX_PER_BATCH"] == 3
+    assert ns["CONCURRENCY"] == 6
+    assert ns["MAX_PER_BATCH"] == 6
     assert ns["MAX_TOTAL"] == 3
     assert ns["WORKFLOW_SUMMARY"]["processed"] == 3
     assert ns["WORKFLOW_SUMMARY"]["stop_reason"] == "ticket-cap-reached"
@@ -233,6 +259,7 @@ def test_next_batch_args_run_all_and_env_fallback(tmp_path: Path, monkeypatch: p
     )
     assert ns_env["PROJECT"] == repo.resolve()
     assert ns_env["RUN_ALL"] is False
+    assert ns_env["CONCURRENCY"] == 1
     assert ns_env["MAX_PER_BATCH"] == 1
     assert ns_env["WORKFLOW_SUMMARY"]["processed"] == 1
 
@@ -269,7 +296,7 @@ def test_next_batch_runs_precheck_review_concurrently_then_serial_ship(
         event_order.append(f"rev_end:{num}")
         return {"verdict": "PASS", "reason": f"ok-{num}", "findings": []}
 
-    ns, parallel_calls, cmd_calls, _phases = _run_workflow(
+    ns, _parallel_calls, cmd_calls, _phases = _run_workflow(
         monkeypatch,
         env={"AGENCY_PROJECT_DIR": str(repo), "AGENCY_RUN_ALL": "0"},
         args={"project": str(repo), "run_all": False, "batch_max": 2},
@@ -282,16 +309,14 @@ def test_next_batch_runs_precheck_review_concurrently_then_serial_ship(
         agent_fn=fake_agent,
     )
 
-    assert [c["phase"] for c in parallel_calls] == ["Implement", "Precheck & Review"]
-    assert all(c["count"] == 2 for c in parallel_calls)
-
+    assert both_reviewers_active.is_set()
     ship_cmds = [c for c in cmd_calls if "ops.py" in " ".join(c) and "ship" in c]
-    assert [int(c[4]) for c in ship_cmds] == [1, 2]
+    assert {int(c[4]) for c in ship_cmds} == {1, 2}
 
     summary = ns["WORKFLOW_SUMMARY"]
     assert set(summary.keys()) == {"processed", "shipped", "needs_human", "stop_reason"}
     assert summary["processed"] == 2
-    assert [item["ticket"] for item in summary["shipped"]] == [1, 2]
+    assert {item["ticket"] for item in summary["shipped"]} == {1, 2}
     assert summary["needs_human"] == []
     assert summary["stop_reason"] == "batch-complete"
 
@@ -334,7 +359,7 @@ def test_next_batch_retry_escalation_on_precheck_and_reviewer_fail(
             }
         return {"verdict": "PASS", "reason": "ok", "findings": []}
 
-    ns, parallel_calls, cmd_calls, _phases = _run_workflow(
+    ns, _parallel_calls, cmd_calls, _phases = _run_workflow(
         monkeypatch,
         env={"AGENCY_PROJECT_DIR": str(repo)},
         args={"project": str(repo), "run_all": False, "batch_max": 2},
@@ -348,7 +373,6 @@ def test_next_batch_retry_escalation_on_precheck_and_reviewer_fail(
         precheck_fn=fake_precheck,
     )
 
-    assert [c["phase"] for c in parallel_calls] == ["Implement", "Precheck & Review"]
     assert ns["WORKFLOW_SUMMARY"]["processed"] == 2
     assert ns["WORKFLOW_SUMMARY"]["stop_reason"] == "batch-complete"
 
@@ -579,77 +603,40 @@ def test_next_batch_keeps_authoritative_ws_dir_against_spoofed_implementer_outpu
         assert spoof_2 not in str(call["prompt"])
 
 
+def _telemetry_agent(repo: Path, ticket_num: int = 71) -> Callable[..., Awaitable[dict[str, Any]]]:
+    async def fake_agent(_prompt: str, **kwargs: object) -> dict[str, Any]:
+        if kwargs.get("role") == "implementer":
+            return {
+                "ticket": ticket_num,
+                "workspace": str(repo.resolve() / ".ws" / f"t-{ticket_num}"),
+                "verify": "pass",
+                "changed": ["a.py"],
+            }
+        return {"verdict": "PASS", "reason": "ok", "findings": []}
+
+    return fake_agent
+
+
 def test_next_batch_sets_agy_harness_and_forwards_turn_counts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = tmp_path / "repo"
     _setup_fake_tools(repo)
     (repo / ".agency").mkdir(parents=True)
-    (repo / ".agency" / "agy-turns-ticket-71.json").write_text(
+    (repo / ".agency" / "turns-ticket-71.json").write_text(
         json.dumps({"turns": 8, "label": "t-71", "updatedAt": 100.0}),
         encoding="utf-8",
     )
 
-    monkeypatch.delenv("AGENCY_HARNESS", raising=False)
-    monkeypatch.delenv("AGENCY_TURNS", raising=False)
-    monkeypatch.setattr(shutil, "which", lambda name: name if name == "agent-gh" else None)
-
     recorded_calls: list[tuple[list[str], dict[str, str] | None]] = []
-
-    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        raw_env = kwargs.get("env")
-        recorded_calls.append((list(cmd), dict(raw_env) if isinstance(raw_env, dict) else None))
-        joined = " ".join(cmd)
-        if "ops.py" in joined and "sync" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, json.dumps({"pulled": True, "failed_prs": []}), "")
-        if "ops.py" in joined and "pick" in cmd:
-            return subprocess.CompletedProcess(
-                cmd, 0, json.dumps({"selected": [{"number": 71, "title": "Telemetry", "size": "M"}]}), ""
-            )
-        if "ops.py" in joined and "claim" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, json.dumps({"claimed": 71}), "")
-        if "ops.py" in joined and "ws" in cmd and "create" in cmd:
-            return subprocess.CompletedProcess(
-                cmd, 0, json.dumps({"ticket": 71, "ws_dir": str(repo.resolve() / ".ws" / "t-71")}), ""
-            )
-        if "repomap.py" in joined and "pack" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, "# #71: Telemetry", "")
-        if "precheck.py" in joined:
-            return subprocess.CompletedProcess(
-                cmd, 0, json.dumps({"passed": True, "verify_ok": True, "diff": "+x"}), ""
-            )
-        if "ops.py" in joined and "ship" in cmd:
-            return subprocess.CompletedProcess(
-                cmd,
-                0,
-                json.dumps(
-                    {"ticket": 71, "branch": "agent/implementer/t-71-telemetry", "pr_url": "https://x/71"}
-                ),
-                "",
-            )
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    async def fake_agent(prompt: str, **kwargs: object) -> dict[str, Any]:
-        if kwargs.get("role") == "implementer":
-            return {
-                "ticket": 71,
-                "workspace": str(repo.resolve() / ".ws" / "t-71"),
-                "verify": "pass",
-                "changed": ["a.py"],
-            }
-        return {"verdict": "PASS", "reason": "ok", "findings": []}
-
-    async def fake_parallel(items: list[Any], fn: Callable[[Any], Awaitable[Any]]) -> list[Any]:
-        return list(await asyncio.gather(*(fn(item) for item in items)))
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    ns: dict[str, Any] = {
-        "agent": fake_agent,
-        "parallel": fake_parallel,
-        "phase": lambda _name: None,
-        "args": {"project": str(repo), "run_all": False, "batch_max": 1},
-    }
-    asyncio.run(eval(_compile_workflow(), ns))
+    _run_workflow(
+        monkeypatch,
+        env={},
+        args={"project": str(repo), "run_all": False, "batch_max": 1, "harness": "agy"},
+        tickets_by_pick=[[{"number": 71, "title": "Telemetry", "size": "M"}]],
+        agent_fn=_telemetry_agent(repo, 71),
+        cmd_env_calls=recorded_calls,
+    )
 
     ops_sync = [c for c in recorded_calls if "ops.py" in " ".join(c[0]) and "sync" in c[0]]
     ops_claim = [c for c in recorded_calls if "ops.py" in " ".join(c[0]) and "claim" in c[0]]
@@ -673,3 +660,529 @@ def test_next_batch_sets_agy_harness_and_forwards_turn_counts(
     assert ops_ship[0][1] is not None and ops_ship[0][1].get("AGENCY_HARNESS") == "agy"
     assert "--harness" in ops_ship[0][0] and ops_ship[0][0][ops_ship[0][0].index("--harness") + 1] == "agy"
     assert "--turns" in ops_ship[0][0] and ops_ship[0][0][ops_ship[0][0].index("--turns") + 1] == "8"
+
+
+def test_next_batch_forwards_runtime_neutral_telemetry_and_turn_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _setup_fake_tools(repo)
+    (repo / ".agency").mkdir(parents=True)
+    turns_ticket = repo / ".agency" / "turns-ticket-71.json"
+    turns_ticket.write_text(
+        json.dumps({"turns": 8, "label": "t-71", "updatedAt": 100.0}),
+        encoding="utf-8",
+    )
+
+    recorded_calls: list[tuple[list[str], dict[str, str] | None]] = []
+    _run_workflow(
+        monkeypatch,
+        env={},
+        args={"project": str(repo), "run_all": False, "concurrency": 1},
+        tickets_by_pick=[[{"number": 71, "title": "Telemetry", "size": "M"}]],
+        agent_fn=_telemetry_agent(repo, 71),
+        cmd_env_calls=recorded_calls,
+    )
+
+    ops_sync = [c for c in recorded_calls if "ops.py" in " ".join(c[0]) and "sync" in c[0]]
+    ops_claim = [c for c in recorded_calls if "ops.py" in " ".join(c[0]) and "claim" in c[0]]
+    ops_ship = [c for c in recorded_calls if "ops.py" in " ".join(c[0]) and "ship" in c[0]]
+    gtq_verdict = [c for c in recorded_calls if "gtq.py" in " ".join(c[0]) and "verdict" in c[0]]
+
+    assert len(ops_sync) == 1
+    assert "--harness" not in ops_sync[0][0]
+    assert ops_sync[0][1] is not None and "AGENCY_HARNESS" not in ops_sync[0][1]
+
+    assert len(ops_claim) == 1
+    assert "--harness" not in ops_claim[0][0]
+
+    assert len(gtq_verdict) == 1
+    assert gtq_verdict[0][1] is not None
+    assert gtq_verdict[0][1].get("AGENCY_TURNS") == "8"
+
+    assert len(ops_ship) == 1
+    assert "--harness" not in ops_ship[0][0]
+    assert "--turns" in ops_ship[0][0] and ops_ship[0][0][ops_ship[0][0].index("--turns") + 1] == "8"
+
+    # Verify turns-conv-*.json and custom harness are forwarded via AGENCY_HARNESS and AGENCY_CONVERSATION_ID
+    turns_ticket.unlink()
+    (repo / ".agency" / "turns-conv-conv-99.json").write_text(
+        json.dumps({"turns": 5, "label": "other", "updatedAt": 200.0}),
+        encoding="utf-8",
+    )
+    recorded_calls.clear()
+    _run_workflow(
+        monkeypatch,
+        env={"AGENCY_HARNESS": "custom-runtime", "AGENCY_CONVERSATION_ID": "conv-99"},
+        args={"project": str(repo), "run_all": False, "concurrency": 1},
+        tickets_by_pick=[[{"number": 71, "title": "Telemetry", "size": "M"}]],
+        agent_fn=_telemetry_agent(repo, 71),
+        cmd_env_calls=recorded_calls,
+    )
+    ops_ship_2 = [c for c in recorded_calls if "ops.py" in " ".join(c[0]) and "ship" in c[0]]
+    assert len(ops_ship_2) == 1
+    assert ops_ship_2[0][1] is not None and ops_ship_2[0][1].get("AGENCY_HARNESS") == "custom-runtime"
+    assert "--harness" in ops_ship_2[0][0]
+    assert ops_ship_2[0][0][ops_ship_2[0][0].index("--harness") + 1] == "custom-runtime"
+    assert "--turns" in ops_ship_2[0][0] and ops_ship_2[0][0][ops_ship_2[0][0].index("--turns") + 1] == "5"
+
+
+def test_next_batch_streaming_pipelining_fast_ships_before_slow_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _setup_fake_tools(repo)
+
+    fast_shipped = asyncio.Event()
+    events: list[str] = []
+    loop_ref: list[asyncio.AbstractEventLoop] = []
+
+    def ship_fn(ticket_num: int, ws_dir: str, _cmd: list[str]) -> dict[str, Any]:
+        events.append(f"ship:{ticket_num}")
+        if ticket_num == 2 and loop_ref:
+            loop_ref[0].call_soon_threadsafe(fast_shipped.set)
+        return {
+            "ticket": ticket_num,
+            "branch": f"agent/implementer/t-{ticket_num}-ok",
+            "ws": ws_dir,
+            "pr_url": f"https://example.invalid/{ticket_num}",
+        }
+
+    async def fake_agent(prompt: str, **kwargs: object) -> dict[str, Any]:
+        if not loop_ref:
+            loop_ref.append(asyncio.get_running_loop())
+        role = str(kwargs.get("role"))
+        num = 1 if "#1" in prompt else 2
+        if role == "implementer":
+            events.append(f"impl_start:{num}")
+            if num == 1:
+                # Slow ticket waits until fast ticket #2 has ALREADY shipped!
+                await asyncio.wait_for(fast_shipped.wait(), timeout=2.0)
+            events.append(f"impl_done:{num}")
+            return {
+                "ticket": num,
+                "workspace": str(repo.resolve() / ".ws" / f"t-{num}"),
+                "verify": "pass",
+                "changed": [f"f{num}.py"],
+            }
+        return {"verdict": "PASS", "reason": "ok", "findings": []}
+
+    ns, _p, _c, _ph = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo)},
+        args={"project": str(repo), "run_all": False, "concurrency": 2},
+        tickets_by_pick=[
+            [
+                {"number": 1, "title": "Slow", "size": "M", "expected_files": ["f1.py"]},
+                {"number": 2, "title": "Fast", "size": "S", "expected_files": ["f2.py"]},
+            ]
+        ],
+        agent_fn=fake_agent,
+        ship_fn=ship_fn,
+    )
+
+    assert ns["WORKFLOW_SUMMARY"]["processed"] == 2
+    assert ns["WORKFLOW_SUMMARY"]["stop_reason"] == "batch-complete"
+    assert events.index("ship:2") < events.index("impl_done:1")
+    assert events.index("ship:2") < events.index("ship:1")
+
+
+def test_next_batch_dynamic_unblocking_launches_downstream_while_sibling_in_flight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _setup_fake_tools(repo)
+
+    shipped_set: set[int] = set()
+    downstream_started = asyncio.Event()
+    events: list[str] = []
+
+    def pick_fn(_cmd: list[str]) -> list[dict[str, Any]]:
+        candidates: list[dict[str, Any]] = []
+        if 1 not in shipped_set:
+            candidates.append({"number": 1, "title": "Blocker", "size": "S", "expected_files": ["a.py"]})
+        if 2 not in shipped_set:
+            candidates.append({"number": 2, "title": "SlowSibling", "size": "M", "expected_files": ["b.py"]})
+        # Ticket #3 becomes unblocked as soon as #1 ships
+        if 1 in shipped_set and 3 not in shipped_set:
+            candidates.append({"number": 3, "title": "Downstream", "size": "S", "expected_files": ["a.py"]})
+        return candidates
+
+    def ship_fn(ticket_num: int, ws_dir: str, _cmd: list[str]) -> dict[str, Any]:
+        shipped_set.add(ticket_num)
+        events.append(f"ship:{ticket_num}")
+        return {
+            "ticket": ticket_num,
+            "branch": f"agent/implementer/t-{ticket_num}-ok",
+            "ws": ws_dir,
+            "pr_url": f"https://example.invalid/{ticket_num}",
+        }
+
+    async def fake_agent(prompt: str, **kwargs: object) -> dict[str, Any]:
+        role = str(kwargs.get("role"))
+        num = next(n for n in (1, 2, 3) if f"#{n}" in prompt)
+        if role == "implementer":
+            events.append(f"impl_start:{num}")
+            if num == 3:
+                # Downstream #3 launched while #2 is still in-flight! Unblock #2 now.
+                downstream_started.set()
+            elif num == 2:
+                await asyncio.wait_for(downstream_started.wait(), timeout=2.0)
+            events.append(f"impl_done:{num}")
+            return {
+                "ticket": num,
+                "workspace": str(repo.resolve() / ".ws" / f"t-{num}"),
+                "verify": "pass",
+                "changed": [f"f{num}.py"],
+            }
+        return {"verdict": "PASS", "reason": "ok", "findings": []}
+
+    ns, _p, _c, _ph = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo)},
+        args={"project": str(repo), "run_all": True, "concurrency": 4, "total_max": 10},
+        pick_fn=pick_fn,
+        agent_fn=fake_agent,
+        ship_fn=ship_fn,
+    )
+
+    assert ns["WORKFLOW_SUMMARY"]["processed"] == 3
+    assert ns["WORKFLOW_SUMMARY"]["stop_reason"] == "backlog-drained"
+    assert events.index("ship:1") < events.index("impl_start:3") < events.index("impl_done:2")
+
+
+def test_next_batch_file_overlap_gating_defers_overlapping_ticket_until_active_ships(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _setup_fake_tools(repo)
+
+    shipped_set: set[int] = set()
+    disjoint_4_started = asyncio.Event()
+    events: list[str] = []
+
+    def pick_fn(_cmd: list[str]) -> list[dict[str, Any]]:
+        candidates: list[dict[str, Any]] = []
+        if 1 not in shipped_set:
+            candidates.append({"number": 1, "title": "Fast", "size": "S", "expected_files": ["a.py"]})
+        if 2 not in shipped_set:
+            candidates.append(
+                {"number": 2, "title": "HoldsShared", "size": "M", "expected_files": ["shared.py"]}
+            )
+        if 1 in shipped_set:
+            if 3 not in shipped_set:
+                candidates.append(
+                    {"number": 3, "title": "OverlapsShared", "size": "S", "expected_files": ["shared.py"]}
+                )
+            if 4 not in shipped_set:
+                candidates.append({"number": 4, "title": "Disjoint", "size": "S", "expected_files": ["c.py"]})
+        return candidates
+
+    def ship_fn(ticket_num: int, ws_dir: str, _cmd: list[str]) -> dict[str, Any]:
+        shipped_set.add(ticket_num)
+        events.append(f"ship:{ticket_num}")
+        return {
+            "ticket": ticket_num,
+            "branch": f"agent/implementer/t-{ticket_num}-ok",
+            "ws": ws_dir,
+            "pr_url": f"https://example.invalid/{ticket_num}",
+        }
+
+    async def fake_agent(prompt: str, **kwargs: object) -> dict[str, Any]:
+        role = str(kwargs.get("role"))
+        num = next(n for n in (1, 2, 3, 4) if f"#{n}" in prompt)
+        if role == "implementer":
+            events.append(f"impl_start:{num}")
+            if num == 4:
+                # Disjoint #4 MUST launch while #2 is still in-flight
+                disjoint_4_started.set()
+            elif num == 2:
+                await asyncio.wait_for(disjoint_4_started.wait(), timeout=2.0)
+            events.append(f"impl_done:{num}")
+            return {
+                "ticket": num,
+                "workspace": str(repo.resolve() / ".ws" / f"t-{num}"),
+                "verify": "pass",
+                "changed": [f"f{num}.py"],
+            }
+        return {"verdict": "PASS", "reason": "ok", "findings": []}
+
+    ns, _p, _c, _ph = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo)},
+        args={"project": str(repo), "run_all": True, "concurrency": 4, "total_max": 10},
+        pick_fn=pick_fn,
+        agent_fn=fake_agent,
+        ship_fn=ship_fn,
+    )
+
+    assert ns["WORKFLOW_SUMMARY"]["processed"] == 4
+    assert ns["WORKFLOW_SUMMARY"]["stop_reason"] == "backlog-drained"
+    # Disjoint #4 started while #2 was still in-flight
+    assert events.index("impl_start:4") < events.index("impl_done:2")
+    # Overlapping #3 did NOT start until AFTER #2 shipped
+    assert events.index("ship:2") < events.index("impl_start:3")
+
+
+def test_next_batch_serialises_ship_with_ship_lock_and_runs_setup_concurrently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _setup_fake_tools(repo)
+
+    ship_active = 0
+    max_ship_active = 0
+    ship_counter_lock = threading.Lock()
+
+    claim_active = 0
+    max_claim_active = 0
+    claim_barrier = threading.Barrier(2, timeout=2.0)
+    claim_counter_lock = threading.Lock()
+
+    def claim_fn(ticket_num: int, _cmd: list[str]) -> dict[str, Any]:
+        nonlocal claim_active, max_claim_active
+        with claim_counter_lock:
+            claim_active += 1
+            max_claim_active = max(max_claim_active, claim_active)
+        try:
+            claim_barrier.wait()
+        finally:
+            with claim_counter_lock:
+                claim_active -= 1
+        return {"claimed": ticket_num}
+
+    def ship_fn(ticket_num: int, ws_dir: str, _cmd: list[str]) -> dict[str, Any]:
+        nonlocal ship_active, max_ship_active
+        with ship_counter_lock:
+            ship_active += 1
+            max_ship_active = max(max_ship_active, ship_active)
+        time.sleep(0.05)
+        with ship_counter_lock:
+            ship_active -= 1
+        return {
+            "ticket": ticket_num,
+            "branch": f"agent/implementer/t-{ticket_num}-ok",
+            "ws": ws_dir,
+            "pr_url": f"https://example.invalid/{ticket_num}",
+        }
+
+    both_ready_to_ship = asyncio.Event()
+    ready_reviewers = 0
+
+    async def fake_agent(prompt: str, **kwargs: object) -> dict[str, Any]:
+        nonlocal ready_reviewers
+        role = str(kwargs.get("role"))
+        num = 1 if "#1" in prompt else 2
+        if role == "implementer":
+            return {
+                "ticket": num,
+                "workspace": str(repo.resolve() / ".ws" / f"t-{num}"),
+                "verify": "pass",
+                "changed": [f"f{num}.py"],
+            }
+        ready_reviewers += 1
+        if ready_reviewers == 2:
+            both_ready_to_ship.set()
+        await asyncio.wait_for(both_ready_to_ship.wait(), timeout=2.0)
+        return {"verdict": "PASS", "reason": "ok", "findings": []}
+
+    ns, _p, _c, _ph = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo)},
+        args={"project": str(repo), "run_all": False, "concurrency": 2},
+        tickets_by_pick=[
+            [
+                {"number": 1, "title": "One", "size": "S", "expected_files": ["f1.py"]},
+                {"number": 2, "title": "Two", "size": "S", "expected_files": ["f2.py"]},
+            ]
+        ],
+        agent_fn=fake_agent,
+        claim_fn=claim_fn,
+        ship_fn=ship_fn,
+    )
+
+    assert ns["WORKFLOW_SUMMARY"]["processed"] == 2
+    assert max_claim_active == 2
+    assert max_ship_active == 1
+
+
+def test_next_batch_concurrency_cap_defaults_and_batch_max_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _setup_fake_tools(repo)
+
+    async def fake_agent(_prompt: str, **_kwargs: object) -> dict[str, Any]:
+        return {"verdict": "PASS", "reason": "ok", "findings": []}
+
+    # Default run_all=False -> concurrency=2, total_max=2
+    ns_default, _, _, _ = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo)},
+        args={"project": str(repo), "run_all": False},
+        tickets_by_pick=[[]],
+        agent_fn=fake_agent,
+    )
+    assert ns_default["CONCURRENCY"] == 2
+    assert ns_default["MAX_TOTAL"] == 2
+
+    # Default run_all=True -> concurrency=4, total_max=10
+    ns_run_all, _, _, _ = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo)},
+        args={"project": str(repo), "run_all": True},
+        tickets_by_pick=[[]],
+        agent_fn=fake_agent,
+    )
+    assert ns_run_all["CONCURRENCY"] == 4
+    assert ns_run_all["MAX_TOTAL"] == 10
+
+    # Clamp 1..6 (0 -> 1, 99 -> 6) and concurrency takes precedence over batch_max
+    ns_low, _, _, _ = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo)},
+        args={"project": str(repo), "concurrency": 0, "batch_max": 5},
+        tickets_by_pick=[[]],
+        agent_fn=fake_agent,
+    )
+    assert ns_low["CONCURRENCY"] == 1
+
+    ns_high, _, _, _ = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo)},
+        args={"project": str(repo), "run_all": True, "concurrency": 99},
+        tickets_by_pick=[[]],
+        agent_fn=fake_agent,
+    )
+    assert ns_high["CONCURRENCY"] == 6
+
+    # Backwards-compatible batch_max and AGENCY_BATCH_MAX aliases
+    ns_alias, _, _, _ = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo), "AGENCY_BATCH_MAX": "5"},
+        args={"project": str(repo)},
+        tickets_by_pick=[[]],
+        agent_fn=fake_agent,
+    )
+    assert ns_alias["CONCURRENCY"] == 5
+    assert ns_alias["MAX_TOTAL"] == 5
+
+
+def test_next_batch_graceful_drain_on_needs_human_and_draft_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _setup_fake_tools(repo)
+
+    # 1) On needs-human: #1 fails fast while #2 is in-flight; #2 drains & ships, #3 never launches
+    ticket_1_failed = asyncio.Event()
+    launched_tickets: list[int] = []
+
+    async def fake_agent_drain(prompt: str, **kwargs: object) -> dict[str, Any]:
+        role = str(kwargs.get("role"))
+        num = next(n for n in (1, 2, 3) if f"#{n}" in prompt)
+        if role == "implementer":
+            launched_tickets.append(num)
+            if num == 1:
+                ticket_1_failed.set()
+                return {
+                    "ticket": 1,
+                    "workspace": str(repo.resolve() / ".ws" / "t-1"),
+                    "verify": "fail",
+                    "changed": [],
+                    "blocked": "missing credential",
+                }
+            await asyncio.wait_for(ticket_1_failed.wait(), timeout=2.0)
+            await asyncio.sleep(0.02)
+            return {
+                "ticket": num,
+                "workspace": str(repo.resolve() / ".ws" / f"t-{num}"),
+                "verify": "pass",
+                "changed": [f"f{num}.py"],
+            }
+        return {"verdict": "PASS", "reason": "ok", "findings": []}
+
+    ns_drain, _, _, _ = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo)},
+        args={"project": str(repo), "run_all": True, "concurrency": 2, "total_max": 5},
+        tickets_by_pick=[
+            [
+                {"number": 1, "title": "FailFast", "size": "S", "expected_files": ["a.py"]},
+                {"number": 2, "title": "InFlight", "size": "M", "expected_files": ["b.py"]},
+            ],
+            [{"number": 3, "title": "NeverLaunch", "size": "S", "expected_files": ["c.py"]}],
+        ],
+        agent_fn=fake_agent_drain,
+    )
+    summary = ns_drain["WORKFLOW_SUMMARY"]
+    assert summary["stop_reason"] == "needs-human"
+    assert summary["processed"] == 1
+    assert [s["ticket"] for s in summary["shipped"]] == [2]
+    assert summary["needs_human"] == [{"ticket": 1, "reason": "missing credential"}]
+    assert 3 not in launched_tickets
+
+    # 2) On MAX_HUMAN_REVIEW_DRAFTS (3): #4 drains cleanly once 3 drafts ship, and #5 never launches
+    launched_drafts: list[int] = []
+    three_drafts_shipped = asyncio.Event()
+    draft_ship_count = 0
+    loop_ref: list[asyncio.AbstractEventLoop] = []
+    initial_picked = False
+
+    def draft_pick_fn(_cmd: list[str]) -> list[dict[str, Any]]:
+        nonlocal initial_picked
+        if not initial_picked:
+            initial_picked = True
+            return [
+                {"number": 1, "title": "D1", "size": "S", "expected_files": ["f1.py"]},
+                {"number": 2, "title": "D2", "size": "S", "expected_files": ["f2.py"]},
+                {"number": 3, "title": "D3", "size": "S", "expected_files": ["f3.py"]},
+                {"number": 4, "title": "D4InFlight", "size": "M", "expected_files": ["f4.py"]},
+            ]
+        # Only expose #5 once 3 drafts have shipped (cap reached)
+        if draft_ship_count >= 3:
+            return [{"number": 5, "title": "NeverLaunch", "size": "S", "expected_files": ["f5.py"]}]
+        return []
+
+    def draft_ship_fn(ticket_num: int, ws_dir: str, _cmd: list[str]) -> dict[str, Any]:
+        nonlocal draft_ship_count
+        draft_ship_count += 1
+        if draft_ship_count >= 3 and loop_ref:
+            loop_ref[0].call_soon_threadsafe(three_drafts_shipped.set)
+        return {
+            "ticket": ticket_num,
+            "branch": f"agent/implementer/t-{ticket_num}-ok",
+            "ws": ws_dir,
+            "pr_url": f"https://example.invalid/{ticket_num}",
+            "draft": True,
+        }
+
+    async def fake_agent_draft(prompt: str, **kwargs: object) -> dict[str, Any]:
+        if not loop_ref:
+            loop_ref.append(asyncio.get_running_loop())
+        role = str(kwargs.get("role"))
+        num = next(n for n in (1, 2, 3, 4, 5) if f"#{n}" in prompt)
+        if role == "implementer":
+            launched_drafts.append(num)
+            if num == 4:
+                await asyncio.wait_for(three_drafts_shipped.wait(), timeout=2.0)
+            return {
+                "ticket": num,
+                "workspace": str(repo.resolve() / ".ws" / f"t-{num}"),
+                "verify": "pass",
+                "changed": [f"f{num}.py"],
+            }
+        return {"verdict": "PASS", "reason": "ok", "findings": []}
+
+    ns_draft, _, _, _ = _run_workflow(
+        monkeypatch,
+        env={"AGENCY_PROJECT_DIR": str(repo)},
+        args={"project": str(repo), "run_all": True, "concurrency": 4, "total_max": 10},
+        pick_fn=draft_pick_fn,
+        agent_fn=fake_agent_draft,
+        ship_fn=draft_ship_fn,
+    )
+    draft_summary = ns_draft["WORKFLOW_SUMMARY"]
+    assert draft_summary["stop_reason"] == "human-review-draft-cap"
+    assert draft_summary["processed"] == 4
+    assert 5 not in launched_drafts
