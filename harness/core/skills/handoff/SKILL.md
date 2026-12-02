@@ -3,7 +3,7 @@ name: handoff
 description: Write STATUS.md so a fresh session can continue, then hand over. Use at the end of a work block, after a batch, or when the context guard says so.
 ---
 
-Rewrite `STATUS.md` (at most 40 lines; replace stale content, don't append; use repo-relative paths or `~/` — never write absolute home-directory paths) with exactly these sections:
+Rewrite `STATUS.md` (≤40 lines; replace stale content; use repo-relative paths or `~/`, never absolute home-directory paths) with these sections:
 
 ```
 # Status (<date> <time>)
@@ -15,8 +15,8 @@ Rewrite `STATUS.md` (at most 40 lines; replace stale content, don't append; use 
 ```
 
 Then:
-1. Make sure every decision that matters is in an issue, PR, or ADR, not only in this conversation.
-2. Prefer bare `agency-gtq report --days 1 --by agent_type` (falling back to `python3 .agents/gtq.py report --days 1 --by agent_type` only when `agency-gtq` is absent) and add the total to the Goal line as `(spend today: $X)`. Always invoke allowlisted commands (`agency-gtq`, `agency-ops`, `agency-kb`, `agent-git`, `agent-gh`, `agency-install`) as bare standalone commands — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full binary paths (`/abs/path/.local/bin/...` or `~/.local/bin/...`).
-3. Spawn a fresh continuation session automatically on Antigravity: run bare `agency-ops handoff` (falling back to `python3 -I .agents/ops.py handoff` only when `agency-ops` is absent) to spawn a fresh session invisibly via `ConversationService/CreateConversation`.
-   - When `spawned: true`, end your turn immediately without surfacing an error or asking the user to start a new session.
-   - Only when `agency-ops handoff` reports `spawned: false` (`runtime: "non-antigravity"`), tell the maintainer: "STATUS.md is current. Start a fresh session (`/clear` in Claude Code) to continue." Don't keep working after the handoff.
+1. Ensure every key decision lives in an issue, PR, or ADR.
+2. Run bare `agency-gtq report --days 1 --by agent_type` (`python3 .agents/gtq.py report --days 1 --by agent_type` fallback) and append `(spend today: $X)` to the Goal line. Invoke allowlisted CLIs (`agency-gtq`, `agency-ops`, `agency-kb`, `agent-git`, `agent-gh`, `agency-install`) as bare standalone commands — never pipe, chain, substitute, prefix `VAR=`, or use full paths.
+3. Run bare `agency-ops handoff` (`python3 -I .agents/ops.py handoff` fallback) to spawn a fresh continuation session via `ConversationService/CreateConversation`.
+   - When `spawned: true`, end your turn immediately without asking the maintainer to open a new session.
+   - Only when `spawned: false`, report: "STATUS.md is current. Start a fresh session to continue." Stop working after handoff.

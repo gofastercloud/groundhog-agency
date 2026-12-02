@@ -79,9 +79,10 @@ def test_next_and_next_all_skills_route_workflows_and_cascade_models() -> None:
         assert "run_workflow" in text, name
         assert ".agents/workflows/next_batch.py" in text, name
         assert "agency-ops" in text, name
+        assert "concurrency" in text, name
         for step in ("pick", "pack", "precheck", "ship"):
             assert step in text, f"{name}/SKILL.md missing {step!r}"
-        for token in ("flash", "haiku", "low", "retry"):
+        for token in ("flash", "inherit", "pro", "retry"):
             assert token in text, f"{name}/SKILL.md missing {token!r}"
 
 
@@ -132,9 +133,8 @@ def test_every_label_used_is_created_by_the_installer() -> None:
 
 def test_next_claims_tickets_and_uses_agent_git_tools() -> None:
     text = (HARNESS / "core" / "skills" / "next" / "SKILL.md").read_text()
-    assert "--author <owner>" in text
     assert "agent-gh" in text and "agent-git" in text
-    assert "--remove-label ready-for-agent --add-label in-progress" in text
+    assert "ready-for-agent" in text and "in-progress" in text
     assert "ready-for-agent,needs-human" not in (HARNESS / "core" / "orchestrator.md").read_text()
 
 
@@ -567,7 +567,6 @@ def test_harness_cli_commands_are_allowlist_friendly() -> None:
 
 def test_roles_and_skills_enforce_bare_allowlist_clis() -> None:
     next_skill = (HARNESS / "core" / "skills" / "next" / "SKILL.md").read_text(encoding="utf-8")
-    assert "agent-gh issue view <N> --json body -q .body" in next_skill
     assert "| grep" not in next_skill
     assert "agency-gtq verdict" in next_skill
 
@@ -634,7 +633,7 @@ def test_shared_skills_do_not_hardcode_claude_hooks() -> None:
 def test_frontend_design_skill_is_auto_applied_on_ui_work() -> None:
     orchestrator = (HARNESS / "core" / "orchestrator.md").read_text(encoding="utf-8")
     assert ".agents/skills/frontend-design/SKILL.md" in orchestrator
-    assert ".claude/skills/frontend-design/SKILL.md" in orchestrator
+    assert ".claude/skills/frontend-design/SKILL.md" not in orchestrator
     assert "brief" in orchestrator.lower()
 
     for rel in (
@@ -1069,11 +1068,10 @@ def test_invisible_auto_handoff_docs_and_skill_contract() -> None:
     assert "python3 -I .agents/ops.py handoff" in handoff_skill
     assert "ConversationService/CreateConversation" in handoff_skill
     assert "spawned: false" in handoff_skill
-    assert "non-antigravity" in handoff_skill
 
     orchestrator = (HARNESS / "core" / "orchestrator.md").read_text(encoding="utf-8")
     assert "agency-ops handoff" in orchestrator
-    assert "Antigravity" in orchestrator and "context ceiling" in orchestrator.lower()
+    assert "context ceiling" in orchestrator.lower()
 
     usage = (ROOT / "USAGE.md").read_text(encoding="utf-8")
     assert "agency-ops handoff" in usage
@@ -1282,9 +1280,7 @@ def test_medium_default_model_tiering_and_50k_rule() -> None:
         lower = text.lower()
         assert "medium" in lower, f"{path.relative_to(ROOT)} missing medium default"
         assert "inherit" in lower, f"{path.relative_to(ROOT)} missing inherit"
-        assert "flash" in lower and ("haiku" in lower or "low" in lower), (
-            f"{path.relative_to(ROOT)} missing flash/low"
-        )
+        assert "flash" in lower, f"{path.relative_to(ROOT)} missing flash"
         assert "/spec" in text and "/architect" in text, (
             f"{path.relative_to(ROOT)} missing /spec and /architect"
         )
@@ -2055,3 +2051,61 @@ def test_self_check_runs_drift_check_without_vendors(
     assert rc == 0
     assert seen == [installer.HERE]
     assert "ok: no drift" in out
+
+
+def test_skills_single_runtime_and_token_budget() -> None:
+    skill_paths = sorted((HARNESS / "core" / "skills").glob("*/SKILL.md"))
+    assert len(skill_paths) == 9
+    forbidden_re = re.compile(
+        r"##\s*Routing by runtime|\bclaude\b|\bcodex\b|\.claude/|\bhaiku\b|\bAskUserQuestion\b",
+        re.IGNORECASE,
+    )
+    total_words = 0
+    for path in skill_paths:
+        text = path.read_text(encoding="utf-8")
+        assert not forbidden_re.search(text), f"{path.relative_to(ROOT)} still has multi-vendor routing/terms"
+        total_words += len(text.split())
+
+    # Baseline across harness/core/skills/*/SKILL.md was 4,545 words; require >=25% reduction.
+    assert total_words <= 3408, f"skill word count {total_words} exceeds 3408 (>=25% reduction)"
+
+    next_text = (HARNESS / "core" / "skills" / "next" / "SKILL.md").read_text(encoding="utf-8")
+    assert "concurrency" in next_text and "2" in next_text
+    for name in ("next-all", "full-auto"):
+        text = (HARNESS / "core" / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+        assert "concurrency" in text and "4" in text and "6" in text, name
+
+    spec_text = (HARNESS / "core" / "skills" / "spec" / "SKILL.md").read_text(encoding="utf-8")
+    assert "ask_question" in spec_text
+
+
+def test_roles_orchestrator_and_templates_vendor_clean_and_preserve_invariants() -> None:
+    targets = [
+        HARNESS / "core" / "orchestrator.md",
+        HARNESS / "core" / "roles" / "implementer.md",
+        HARNESS / "core" / "roles" / "reviewer.md",
+        HARNESS / "core" / "roles" / "scout.md",
+        HARNESS / "core" / "roles" / "researcher.md",
+        HARNESS / "templates" / "agents-block.md",
+        HARNESS / "templates" / "ticket.md",
+    ]
+    vendor_re = re.compile(r"agy|antigravity|claude|codex|\.claude/", re.IGNORECASE)
+    for path in targets:
+        text = path.read_text(encoding="utf-8")
+        match = vendor_re.search(text)
+        assert match is None, f"{path.relative_to(ROOT)} contains vendor ref {match.group(0)!r}"
+
+    for path in (
+        HARNESS / "core" / "orchestrator.md",
+        HARNESS / "core" / "roles" / "implementer.md",
+        HARNESS / "core" / "roles" / "reviewer.md",
+        HARNESS / "templates" / "agents-block.md",
+    ):
+        text = path.read_text(encoding="utf-8")
+        assert ".ws/t-<N>" in text, path
+        assert "vcs-blind" in text.lower(), path
+        assert "250" in text, path
+        assert "frontend-design" in text, path
+
+    scout_text = (HARNESS / "core" / "roles" / "scout.md").read_text(encoding="utf-8")
+    assert "250" in scout_text

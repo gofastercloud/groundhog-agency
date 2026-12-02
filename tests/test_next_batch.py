@@ -445,8 +445,9 @@ def test_skills_document_antigravity_args() -> None:
         assert "run_workflow" in text
         assert "Args" in text
         assert "run_all" in text
+        assert "concurrency" in text
         assert "batch_max" in text
-        assert "Claude Code / Codex" in text
+        assert "Claude Code" not in text and "Codex" not in text
     assert "total_max" in next_all_text
 
 

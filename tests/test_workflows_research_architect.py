@@ -300,15 +300,15 @@ def test_architect_audit_workflow_handles_empty_git_log(
 
 def test_research_and_architect_skills_document_runtime_routing() -> None:
     research = (HARNESS / "core" / "skills" / "research" / "SKILL.md").read_text(encoding="utf-8")
-    assert "## Routing by runtime" in research
-    assert "Antigravity" in research and "run_workflow" in research and "Args" in research
+    assert "## Routing by runtime" not in research
+    assert "run_workflow" in research and "Args" in research
     assert ".agents/workflows/research_batch.py" in research
     assert "RESEARCH_SUMMARY" in research
-    assert "Claude Code" in research and "Codex" in research
+    assert "Claude Code" not in research and "Codex" not in research
 
     architect = (HARNESS / "core" / "skills" / "architect" / "SKILL.md").read_text(encoding="utf-8")
-    assert "## Routing by runtime" in architect
-    assert "Antigravity" in architect and "run_workflow" in architect and "Args" in architect
+    assert "## Routing by runtime" not in architect
+    assert "run_workflow" in architect and "Args" in architect
     assert ".agents/workflows/architect_audit.py" in architect
     assert "ARCHITECT_SUMMARY" in architect
-    assert "Claude Code" in architect and "Codex" in architect
+    assert "Claude Code" not in architect and "Codex" not in architect
