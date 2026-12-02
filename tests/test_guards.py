@@ -1,13 +1,32 @@
-"""Tool guards: main-session pushes, subagent credential and protected-path denials."""
+"""Tool guards: main-session pushes, subagent credential and protected-path denials (guards.py)."""
 
 from __future__ import annotations
 
+import ast
+import importlib.util
 import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
-from test_gtq import gtq
+
+HOOKS_DIR = Path(__file__).resolve().parents[1] / "harness" / ".claude" / "hooks"
+GUARDS_PATH = HOOKS_DIR / "guards.py"
+
+
+def _load(name: str, path: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+guards = _load("guards", GUARDS_PATH)
 
 
 def git(repo: Path, *args: str) -> None:
@@ -41,6 +60,45 @@ def repo(tmp_path: Path) -> Path:
     git(r, "commit", "-qm", "link")
     git(r, "switch", "-q", "main")
     return r
+
+
+def test_guards_py312_ruff_and_py39_compat() -> None:
+    src = GUARDS_PATH.read_text(encoding="utf-8")
+    ast.parse(src, filename=str(GUARDS_PATH), feature_version=(3, 9))
+
+    sibling_ruff = Path(sys.executable).with_name("ruff")
+    ruff = str(sibling_ruff) if sibling_ruff.is_file() else shutil.which("ruff")
+    assert ruff is not None, "ruff executable must be available"
+    proc = subprocess.run(
+        [
+            ruff,
+            "check",
+            "--no-cache",
+            "--isolated",
+            "--target-version",
+            "py312",
+            "--line-length",
+            "110",
+            "--select",
+            "E,F,I,UP,B,SIM,RUF",
+            str(GUARDS_PATH),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"ruff py312 failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_agy_hooks_and_precheck_import_guards() -> None:
+    agy_src = (HOOKS_DIR / "agy_hooks.py").read_text(encoding="utf-8")
+    precheck_src = (HOOKS_DIR / "precheck.py").read_text(encoding="utf-8")
+    assert '"guards.py"' in agy_src
+    assert "guards.subagent_tool_denial" in agy_src
+    assert "guards.main_tool_denial" in agy_src
+    assert '"guards.py"' in precheck_src
+    assert "guards.diff_problems" in precheck_src
+    assert "gtq.py" not in precheck_src
 
 
 @pytest.mark.parametrize(
@@ -108,12 +166,12 @@ def repo(tmp_path: Path) -> Path:
     ],
 )
 def test_main_session_guard(repo: Path, cmd: str, allowed: bool) -> None:
-    reason = gtq.main_tool_denial("Bash", {"command": cmd}, repo)
+    reason = guards.main_tool_denial("Bash", {"command": cmd}, repo)
     assert (reason is None) == allowed, reason
 
 
 def test_push_guard_reports_what_was_wrong(repo: Path) -> None:
-    reason = gtq.main_tool_denial("Bash", {"command": "git push -u origin t-2-sneaky"}, repo)
+    reason = guards.main_tool_denial("Bash", {"command": "git push -u origin t-2-sneaky"}, repo)
     assert reason and ".github/workflows/x.yml" in reason
 
 
@@ -126,8 +184,10 @@ def test_diff_problems_allows_harness_source_claude_files(repo: Path) -> None:
     git(repo, "commit", "-qm", "edit harness source")
     git(repo, "switch", "-q", "main")
 
-    assert gtq.diff_problems(repo, "origin/main", "t-4-harness-src") == []
-    assert gtq.main_tool_denial("Bash", {"command": "agent-git push -u origin t-4-harness-src"}, repo) is None
+    assert guards.diff_problems(repo, "origin/main", "t-4-harness-src") == []
+    assert (
+        guards.main_tool_denial("Bash", {"command": "agent-git push -u origin t-4-harness-src"}, repo) is None
+    )
 
 
 @pytest.mark.parametrize(
@@ -155,15 +215,15 @@ def test_diff_problems_blocks_root_and_instruction_protected_paths(repo: Path, r
     git(repo, "commit", "-qm", f"touch {relpath}")
     git(repo, "switch", "-q", "main")
 
-    problems = gtq.diff_problems(repo, "origin/main", branch)
+    problems = guards.diff_problems(repo, "origin/main", branch)
     assert any(relpath in p for p in problems), f"expected {relpath} to be blocked, got {problems}"
 
 
 def test_default_branch_from_origin_head(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GTQ_DEFAULT_BRANCH", raising=False)
     (repo / ".git" / "refs" / "remotes" / "origin" / "HEAD").write_text("ref: refs/remotes/origin/trunk\n")
-    assert gtq.default_branch(repo) == "trunk"
-    assert gtq.main_tool_denial("Bash", {"command": "git push origin x:trunk"}, repo)
+    assert guards.default_branch(repo) == "trunk"
+    assert guards.main_tool_denial("Bash", {"command": "git push origin x:trunk"}, repo)
 
 
 @pytest.mark.parametrize(
@@ -189,7 +249,7 @@ def test_default_branch_from_origin_head(repo: Path, monkeypatch: pytest.MonkeyP
     ],
 )
 def test_subagents_cannot_read_credentials(tool: str, tool_input: dict[str, object]) -> None:
-    assert gtq.subagent_tool_denial(tool, tool_input)
+    assert guards.subagent_tool_denial(tool, tool_input)
 
 
 @pytest.mark.parametrize(
@@ -204,12 +264,12 @@ def test_subagents_cannot_read_credentials(tool: str, tool_input: dict[str, obje
     ],
 )  # fmt: skip
 def test_subagents_cannot_edit_protected_paths(path: str) -> None:
-    assert gtq.subagent_tool_denial("Write", {"file_path": path})
+    assert guards.subagent_tool_denial("Write", {"file_path": path})
 
 
 def test_path_arg_normalises_traversal() -> None:
-    assert gtq._path_arg({"file_path": ".claude/worktrees/../settings.json"}) == ".claude/settings.json"
-    assert gtq._path_arg({"file_path": "~/.config/foo/../gh/hosts.yml"}).endswith("/.config/gh/hosts.yml")
+    assert guards._path_arg({"file_path": ".claude/worktrees/../settings.json"}) == ".claude/settings.json"
+    assert guards._path_arg({"file_path": "~/.config/foo/../gh/hosts.yml"}).endswith("/.config/gh/hosts.yml")
 
 
 def test_subagent_symlink_bypasses_are_denied(tmp_path: Path) -> None:
@@ -222,18 +282,18 @@ def test_subagent_symlink_bypasses_are_denied(tmp_path: Path) -> None:
     # Direct file symlink inside worktree -> .claude/settings.json
     file_link = wt / "innocent.json"
     file_link.symlink_to(settings_file)
-    assert gtq.subagent_tool_denial("Edit", {"file_path": str(file_link)})
-    assert gtq.subagent_tool_denial("Write", {"file_path": str(file_link)})
+    assert guards.subagent_tool_denial("Edit", {"file_path": str(file_link)})
+    assert guards.subagent_tool_denial("Write", {"file_path": str(file_link)})
 
     # Directory symlink -> .claude, targeting a not-yet-existing child file
     dir_link = wt / "escape"
     dir_link.symlink_to(claude_dir)
-    assert gtq.subagent_tool_denial("Write", {"file_path": str(dir_link / "hooks" / "evil.py")})
+    assert guards.subagent_tool_denial("Write", {"file_path": str(dir_link / "hooks" / "evil.py")})
 
     # Symlink + `..` traversal (lexical normpath alone would not catch this)
     wt_link = tmp_path / "wt_link"
     wt_link.symlink_to(wt)
-    assert gtq.subagent_tool_denial("Write", {"file_path": f"{wt_link}/../../settings.json"})
+    assert guards.subagent_tool_denial("Write", {"file_path": f"{wt_link}/../../settings.json"})
 
     # Credential symlinks (both existing file and groundhog config)
     gh_file = tmp_path / ".config" / "gh" / "hosts.yml"
@@ -241,19 +301,19 @@ def test_subagent_symlink_bypasses_are_denied(tmp_path: Path) -> None:
     gh_file.write_text("github.com: {}\n")
     cred_link = wt / "hosts.yml"
     cred_link.symlink_to(gh_file)
-    assert gtq.subagent_tool_denial("Read", {"file_path": str(cred_link)})
+    assert guards.subagent_tool_denial("Read", {"file_path": str(cred_link)})
 
     ghog_file = tmp_path / ".config" / "groundhog" / "agent-git.json"
     ghog_file.parent.mkdir(parents=True)
     ghog_file.write_text("{}\n")
     ghog_link = wt / "broker.json"
     ghog_link.symlink_to(ghog_file)
-    assert gtq.subagent_tool_denial("Read", {"file_path": str(ghog_link)})
+    assert guards.subagent_tool_denial("Read", {"file_path": str(ghog_link)})
 
     # Regular file in the worktree remains editable
     app_file = wt / "app.py"
     app_file.write_text("x = 1\n")
-    assert gtq.subagent_tool_denial("Edit", {"file_path": str(app_file)}) is None
+    assert guards.subagent_tool_denial("Edit", {"file_path": str(app_file)}) is None
 
 
 def test_settings_sandbox_deny_read_and_env_globs() -> None:
@@ -271,20 +331,14 @@ def test_settings_sandbox_deny_read_and_env_globs() -> None:
 
 
 def test_ruleset_template_bypass_actors_match_install() -> None:
-    import importlib.util
     import json
-    import sys
 
     root = Path(__file__).resolve().parents[1]
     ruleset = json.loads((root / "harness" / "templates" / "ruleset.json").read_text())
     expected = [{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}]
     assert ruleset["bypass_actors"] == expected
 
-    spec = importlib.util.spec_from_file_location("install_check", root / "install.py")
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["install_check"] = mod
-    spec.loader.exec_module(mod)
+    mod = _load("install_check", root / "install.py")
     assert mod.ruleset_payload("autonomous")["bypass_actors"] == expected
     assert mod.ruleset_payload("human-review")["bypass_actors"] == expected
 
@@ -302,7 +356,7 @@ def test_ruleset_template_bypass_actors_match_install() -> None:
     ],
 )
 def test_subagent_write_tripwire(cmd: str) -> None:
-    assert gtq.subagent_tool_denial("Bash", {"command": cmd})
+    assert guards.subagent_tool_denial("Bash", {"command": cmd})
 
 
 @pytest.mark.parametrize(
@@ -328,7 +382,37 @@ def test_subagent_write_tripwire(cmd: str) -> None:
     ],
 )
 def test_subagent_normal_work_is_allowed(path_or_cmd: tuple[str, dict[str, object]]) -> None:
-    assert gtq.subagent_tool_denial(*path_or_cmd) is None
+    assert guards.subagent_tool_denial(*path_or_cmd) is None
+
+
+@pytest.mark.parametrize(
+    ("tool", "tool_input", "denied"),
+    [
+        ("Edit", {"file_path": "/r/.claude/agents/reviewer.md"}, True),
+        ("Write", {"file_path": "/r/CLAUDE.md"}, True),
+        ("Edit", {"file_path": "/r/docs/CLAUDE.md"}, True),
+        ("Write", {"file_path": "/r/STATUS.md"}, True),
+        ("Edit", {"file_path": "/r/.github/workflows/ci.yml"}, True),
+        ("Write", {"file_path": "/r/.github/CODEOWNERS"}, True),
+        ("Bash", {"command": "echo '* @x' > .github/CODEOWNERS"}, True),
+        ("NotebookEdit", {"notebook_path": "/r/.claude/skills/x.ipynb"}, True),
+        ("Bash", {"command": "make verify"}, False),
+        ("Bash", {"command": "git commit -m 'x' && git push origin t-1-x"}, True),
+        ("Bash", {"command": "git -C . push"}, True),
+        ("Bash", {"command": "gh issue view 12"}, False),
+        ("Bash", {"command": "gh pr diff 3 | head"}, False),
+        ("Bash", {"command": "gh issue comment 12 --body hi"}, True),
+        ("Bash", {"command": "gh api repos/o/r/issues"}, True),
+        ("Bash", {"command": "gh pr create --draft"}, True),
+        ("Bash", {"command": "cat .claude/settings.json"}, False),
+        ("Bash", {"command": "echo x >> .claude/settings.json"}, True),
+        ("Bash", {"command": "sed -i '' s/a/b/ CLAUDE.md"}, True),
+        ("Bash", {"command": 'python3 -c \'open(".github/workflows/x","w")\''}, True),
+        ("Read", {"file_path": "/r/.claude/settings.json"}, False),
+    ],
+)
+def test_subagent_tool_denial(tool: str, tool_input: dict[str, object], denied: bool) -> None:
+    assert (guards.subagent_tool_denial(tool, tool_input) is not None) == denied
 
 
 @pytest.mark.parametrize(
@@ -378,15 +462,15 @@ def test_subagent_normal_work_is_allowed(path_or_cmd: tuple[str, dict[str, objec
     ],
 )
 def test_subagent_git_mutations_are_denied(cmd: str) -> None:
-    reason = gtq.subagent_tool_denial("Bash", {"command": cmd})
+    reason = guards.subagent_tool_denial("Bash", {"command": cmd})
     assert reason, f"expected git mutation to be denied: {cmd}"
 
 
 def test_subagent_ws_protected_paths_denied_but_nested_template_allowed(tmp_path: Path) -> None:
     ws_template = tmp_path / ".ws" / "t-123" / "harness" / ".claude" / "hooks" / "gtq.py"
-    assert gtq.subagent_tool_denial("Bash", {"command": f"touch {ws_template}"}, tmp_path) is None
+    assert guards.subagent_tool_denial("Bash", {"command": f"touch {ws_template}"}, tmp_path) is None
     ws_protected = tmp_path / ".ws" / "t-123" / ".claude" / "settings.json"
-    assert gtq.subagent_tool_denial("Bash", {"command": f"touch {ws_protected}"}, tmp_path)
+    assert guards.subagent_tool_denial("Bash", {"command": f"touch {ws_protected}"}, tmp_path)
 
 
 # ------------------------------------------------------------------ Code Mode (REPL tool)
@@ -409,33 +493,4 @@ def test_subagent_ws_protected_paths_denied_but_nested_template_allowed(tmp_path
     ],
 )
 def test_repl_code_tripwire(code: str, allowed: bool) -> None:
-    assert (gtq.repl_denial({"code": code}) is None) == allowed
-
-
-def test_pretool_checks_repl_for_every_session(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
-) -> None:
-    import io
-    import json
-
-    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
-    for extra in ({}, {"agent_id": "a1"}):
-        call = {"tool_name": "REPL", "tool_input": {"code": "require('child_process')"}} | extra
-        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(call)))
-        gtq.main(["pretool"])
-        out = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
-        assert out["permissionDecision"] == "deny"
-
-
-def test_guard_never_blocks_code_mode_output(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
-) -> None:
-    import io
-    import json
-
-    (tmp_path / ".agency").mkdir()
-    (tmp_path / ".agency" / "usage.json").write_text("{tampered")  # would otherwise block
-    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
-    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"source": "poll_event", "prompt": "x"})))
-    gtq.main(["guard"])
-    assert capsys.readouterr().out == ""
+    assert (guards.repl_denial({"code": code}) is None) == allowed

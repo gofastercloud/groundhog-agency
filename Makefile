@@ -1,4 +1,4 @@
-.PHONY: verify fmt test report
+.PHONY: verify fmt test
 
 UV ?= uv
 
@@ -11,6 +11,3 @@ verify:  ## lint, type-check and test (must be green before any PR)
 fmt:
 	$(UV) run ruff format .
 	$(UV) run ruff check --fix .
-
-report:  ## spend by agent type across all projects, last 7 days
-	python3 harness/.claude/hooks/gtq.py report --all --days 7 --by agent_type

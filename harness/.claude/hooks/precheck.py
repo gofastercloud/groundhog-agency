@@ -3,7 +3,7 @@
 
 Validates a ticket branch mechanically in a temporary worktree before spawning
 a reviewer LLM session: runs the verify command (preferring ``agent-box``),
-checks protected paths via ``gtq.diff_problems``, checks ``Expected files``
+checks protected paths via ``guards.diff_problems``, checks ``Expected files``
 scope, and scans for newly skipped or deleted tests.
 
 Stdlib only (Python 3.9+). Callable as a CLI or imported as a module.
@@ -30,12 +30,12 @@ from types import ModuleType
 HERE = Path(__file__).resolve().parent
 
 
-def _load_gtq() -> ModuleType:
-    name = "gtq_for_precheck"
+def _load_guards() -> ModuleType:
+    name = "guards_for_precheck"
     existing = sys.modules.get(name)
     if existing is not None:
         return existing
-    spec = importlib.util.spec_from_file_location(name, HERE / "gtq.py")
+    spec = importlib.util.spec_from_file_location(name, HERE / "guards.py")
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
@@ -43,7 +43,7 @@ def _load_gtq() -> ModuleType:
     return mod
 
 
-gtq = _load_gtq()
+guards = _load_guards()
 _workspace_mod: ModuleType | None = None
 
 
@@ -177,7 +177,7 @@ def _git(project: Path, *args: str, check: bool = True) -> subprocess.CompletedP
 def _resolve_base(project: Path, base: str | None) -> str:
     if base is not None:
         return _validate_ref(base, "base branch")
-    default = gtq.default_branch(project)
+    default = guards.default_branch(project)
     remote_ref = f"refs/remotes/origin/{default}"
     if _git(project, "rev-parse", "--verify", "--quiet", remote_ref, check=False).returncode == 0:
         return f"origin/{default}"
@@ -454,7 +454,7 @@ def _workspace_diff_problems(ws_diff: dict[str, object]) -> list[str]:
     changed_files = ws_diff.get("changed_files")
     if isinstance(changed_files, list):
         for path in changed_files:
-            if isinstance(path, str) and gtq.DIFF_PROTECTED_PATH.search(path):
+            if isinstance(path, str) and guards.DIFF_PROTECTED_PATH.search(path):
                 problems.append(f"protected path {path}")
     symlinks = ws_diff.get("symlinks")
     if isinstance(symlinks, list):
@@ -773,7 +773,7 @@ def run_precheck(
 
     if not blockers:
         try:
-            blockers.extend(gtq.diff_problems(project_root, base_ref, branch_ref))
+            blockers.extend(guards.diff_problems(project_root, base_ref, branch_ref))
             changed = [
                 line
                 for line in _git(

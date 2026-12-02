@@ -118,7 +118,7 @@ AGENTS_FILES: list[tuple[str, str]] = [
     ("core/skills/research/SKILL.md", ".agents/skills/research/SKILL.md"),
     ("core/skills/retro/SKILL.md", ".agents/skills/retro/SKILL.md"),
     ("core/skills/handoff/SKILL.md", ".agents/skills/handoff/SKILL.md"),
-    (".claude/hooks/dash.py", ".agents/dash.py"),
+    (".claude/hooks/guards.py", ".agents/guards.py"),
     (".claude/hooks/kb.py", ".agents/kb.py"),
     (".claude/hooks/gtq.py", ".agents/gtq.py"),
     (".claude/hooks/board.py", ".agents/board.py"),
@@ -151,10 +151,10 @@ CLAUDE_FILES: list[tuple[str, str]] = [
     ("core/skills/research/SKILL.md", ".claude/skills/research/SKILL.md"),
     ("core/skills/retro/SKILL.md", ".claude/skills/retro/SKILL.md"),
     ("core/skills/handoff/SKILL.md", ".claude/skills/handoff/SKILL.md"),
+    (".claude/hooks/guards.py", ".claude/hooks/guards.py"),
     (".claude/hooks/gtq.py", ".claude/hooks/gtq.py"),
     (".claude/hooks/board.py", ".claude/hooks/board.py"),
     (".claude/hooks/board_ui.py", ".claude/hooks/board_ui.py"),
-    (".claude/hooks/dash.py", ".claude/hooks/dash.py"),
     (".claude/hooks/kb.py", ".claude/hooks/kb.py"),
     (".claude/hooks/ops.py", ".claude/hooks/ops.py"),
     (".claude/hooks/workspace.py", ".claude/hooks/workspace.py"),
@@ -1557,8 +1557,6 @@ Next steps (run these yourself; the installer makes no network calls):
   groundhog agent-git status
   # Protect the default branch (PR required, signed commits, no force-push, no deletion):
   gh api -X POST 'repos/{{owner}}/{{repo}}/rulesets' --input '{ruleset}'
-  # Monitor (Claude Code or Codex):
-  python3 .claude/hooks/dash.py up --vendor claude   # or --vendor codex
 Then start Claude Code, Antigravity, or Codex in the repo and run: /spec <your idea>"""
 
 
@@ -1804,7 +1802,6 @@ def main(argv: list[str] | None = None) -> int:
         print(NEXT_STEPS.format(ruleset=HARNESS / "templates" / "ruleset.json"))
     else:
         print("Ready! Start Claude Code, Antigravity, or Codex in the repo and run: /spec <your idea>")
-        print("Monitor: agency-dash up --vendor claude   # or --vendor codex")
     return 2 if res.unmerged else 0
 
 
