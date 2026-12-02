@@ -350,3 +350,133 @@ def test_clean_workspace_refuses_relative_traversal_outside_dot_ws(tmp_path: Pat
     with pytest.raises(ValueError, match="outside"):
         ws.clean_workspace(repo, Path(".ws/../src"))
     assert (repo / "src" / "app.py").is_file()
+
+
+def test_create_workspace_overlays_clean_base_files_when_parent_is_dirty(tmp_path: Path) -> None:
+    ws = _load_workspace()
+    repo = _make_repo(tmp_path)
+
+    # Track STATUS.md, an executable script, and a symlink in base_commit
+    (repo / "STATUS.md").write_text("# Status\nbase state\n", encoding="utf-8")
+    exec_script = repo / "scripts" / "deploy.sh"
+    exec_script.write_text("#!/bin/sh\necho deploy\n", encoding="utf-8")
+    exec_script.chmod(0o755)
+    (repo / "app_link.py").symlink_to("src/app.py")
+    _git(repo, "add", "STATUS.md", "scripts/deploy.sh", "app_link.py")
+    _git(repo, "commit", "-qm", "add status, executable script, and symlink")
+
+    # Add an untracked gitignored cache (.venv) that must be preserved via CoW
+    (repo / ".venv").mkdir()
+    (repo / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+
+    # Dirty the parent working tree:
+    # 1. Modified tracked file (STATUS.md, unstaged)
+    (repo / "STATUS.md").write_text("# Status\nuncommitted local edit\n", encoding="utf-8")
+    # 2. Modified tracked file (src/app.py, staged)
+    (repo / "src" / "app.py").write_text("def main() -> int:\n    return 999\n", encoding="utf-8")
+    _git(repo, "add", "src/app.py")
+    # 3. Deleted tracked file (README.md, unstaged)
+    (repo / "README.md").unlink()
+    # 4. Deleted executable tracked file (scripts/deploy.sh, staged via rm)
+    _git(repo, "rm", "-q", "scripts/deploy.sh")
+    # 5. Modified symlink replaced by regular file
+    (repo / "app_link.py").unlink()
+    (repo / "app_link.py").write_text("not a symlink\n", encoding="utf-8")
+    # 6. Staged new file not in base_commit (in a new subdirectory)
+    (repo / "staged_dir").mkdir()
+    (repo / "staged_dir" / "new_staged.txt").write_text("staged only\n", encoding="utf-8")
+    _git(repo, "add", "staged_dir/new_staged.txt")
+
+    parent_status_before = _git(repo, "status", "--porcelain", "--", ".", ":!.ws")
+
+    res = ws.create_workspace(repo, 142)
+    ws_dir = Path(res["ws_dir"])
+
+    # Workspace tracked files match base_commit
+    assert (ws_dir / "STATUS.md").read_text(encoding="utf-8") == "# Status\nbase state\n"
+    assert (ws_dir / "src" / "app.py").read_text(encoding="utf-8") == "def main() -> int:\n    return 1\n"
+    assert (ws_dir / "README.md").read_text(encoding="utf-8") == "# Demo\nline 2\n"
+    ws_deploy = ws_dir / "scripts" / "deploy.sh"
+    assert ws_deploy.read_text(encoding="utf-8") == "#!/bin/sh\necho deploy\n"
+    assert ws_deploy.stat().st_mode & 0o111, "executable bit must be restored from base_commit"
+    assert (ws_dir / "app_link.py").is_symlink()
+    assert os.readlink(ws_dir / "app_link.py") == "src/app.py"
+    assert not (ws_dir / "staged_dir" / "new_staged.txt").exists()
+
+    # Untracked gitignored cache (.venv) is preserved
+    assert (ws_dir / ".venv" / "pyvenv.cfg").read_text(encoding="utf-8") == "home = /usr/bin\n"
+
+    # diff_workspace reports zero changes immediately after create_workspace
+    diff = ws.diff_workspace(repo, ws_dir)
+    assert diff["changed_files"] == []
+    assert diff["unified_diff"] == ""
+
+    # Parent working tree and index remain completely untouched
+    assert _git(repo, "status", "--porcelain", "--", ".", ":!.ws") == parent_status_before
+    assert (repo / "STATUS.md").read_text(encoding="utf-8") == "# Status\nuncommitted local edit\n"
+    assert (repo / "src" / "app.py").read_text(encoding="utf-8") == "def main() -> int:\n    return 999\n"
+    assert not (repo / "README.md").exists()
+    assert not (repo / "scripts" / "deploy.sh").exists()
+    assert not (repo / "app_link.py").is_symlink()
+    assert (repo / "staged_dir" / "new_staged.txt").read_text(encoding="utf-8") == "staged only\n"
+
+
+def test_create_workspace_with_explicit_base_ref_overlays_target_commit(tmp_path: Path) -> None:
+    ws = _load_workspace()
+    repo = _make_repo(tmp_path)
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Make a second commit on main that modifies, deletes, and adds files
+    (repo / "README.md").write_text("# Demo v2\n", encoding="utf-8")
+    (repo / "scripts" / "run.sh").unlink()
+    (repo / "later.txt").write_text("added in second commit\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "second commit")
+
+    # Also add an uncommitted edit on top of HEAD
+    (repo / "src" / "app.py").write_text("def main() -> int:\n    return 77\n", encoding="utf-8")
+    parent_status_before = _git(repo, "status", "--porcelain", "--", ".", ":!.ws")
+
+    res = ws.create_workspace(repo, 143, base=base_sha)
+    ws_dir = Path(res["ws_dir"])
+
+    assert res["base_commit"] == base_sha
+    assert (ws_dir / "README.md").read_text(encoding="utf-8") == "# Demo\nline 2\n"
+    assert (ws_dir / "scripts" / "run.sh").read_text(encoding="utf-8") == "#!/bin/sh\necho hi\n"
+    assert (ws_dir / "src" / "app.py").read_text(encoding="utf-8") == "def main() -> int:\n    return 1\n"
+    assert not (ws_dir / "later.txt").exists()
+
+    diff = ws.diff_workspace(repo, ws_dir)
+    assert diff["changed_files"] == []
+    assert diff["unified_diff"] == ""
+
+    # Parent repo remains at second commit with uncommitted edit intact
+    assert _git(repo, "status", "--porcelain", "--", ".", ":!.ws") == parent_status_before
+    assert (repo / "README.md").read_text(encoding="utf-8") == "# Demo v2\n"
+    assert (repo / "later.txt").is_file()
+    assert not (repo / "scripts" / "run.sh").exists()
+    assert (repo / "src" / "app.py").read_text(encoding="utf-8") == "def main() -> int:\n    return 77\n"
+
+
+def test_create_workspace_clean_repo_skips_blob_extraction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _load_workspace()
+    repo = _make_repo(tmp_path)
+
+    real_read_blobs = ws._read_git_blobs
+    blob_calls: list[list[str]] = []
+
+    def spy_read_blobs(project: Path, oids: object) -> dict[str, bytes]:
+        oid_list = list(oids)  # type: ignore[arg-type]
+        blob_calls.append(oid_list)
+        return real_read_blobs(project, oid_list)
+
+    monkeypatch.setattr(ws, "_read_git_blobs", spy_read_blobs)
+
+    res = ws.create_workspace(repo, 144)
+    assert blob_calls == [], "clean repo should not extract any blobs during create_workspace()"
+    ws_dir = Path(res["ws_dir"])
+    assert (ws_dir / "README.md").read_text(encoding="utf-8") == "# Demo\nline 2\n"
+    diff = ws.diff_workspace(repo, ws_dir)
+    assert diff["changed_files"] == []
