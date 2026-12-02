@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Shared command, path, credential, and git-mutation safety guards for groundhog-agency.
 
-Single source of truth imported by ``agy_hooks.py``, ``precheck.py``, and ``ops.py``.
+Single source of truth imported by ``hooks.py``, ``precheck.py``, and ``ops.py``.
 Stdlib only (Python 3.9+). Works under ``python3 -I`` isolated mode.
 """
 
@@ -17,33 +17,30 @@ from pathlib import Path
 SUBAGENT_TYPES = {"implementer", "reviewer", "scout", "researcher"}
 
 # Paths only the maintainer changes: the harness and its state, git internals, CI,
-# MCP config and the shared instructions. Implementer worktrees live under
-# .claude/worktrees/ and are excluded (a worktree's own .claude/ is not).
+# MCP config and the shared instructions.
 PROTECTED_PATH = re.compile(
-    r"(?:^|/)\.claude/(?!worktrees/)"
-    r"|(?:^|/)\.agents(?:/|$)"
+    r"(?:^|/)\.agents(?:/|$)"
     r"|(?:^|/)\.git(?:/|$)"
     r"|(?:^|/)\.github/"
     r"|(?:^|/)\.agency(?:/|$)"
     r"|(?:^|/)\.mcp\.json$"
-    r"|(?:^|/)(?:AGENTS|CLAUDE|CLAUDE\.local|STATUS)\.md$"
+    r"|(?:^|/)(?:AGENTS|STATUS)\.md$"
 )
 # Repo-relative diff paths (`git diff --name-only`): anchor root-only harness/CI/git
-# directories so template source files like `harness/.claude/hooks/gtq.py` in
-# `groundhog-agency` aren't flagged as root `.claude/` protected paths.
+# directories so template source files under `harness/` in `groundhog-agency` aren't
+# flagged as root protected paths.
 DIFF_PROTECTED_PATH = re.compile(
-    r"^\.claude/(?!worktrees/)"
-    r"|^\.agents(?:/|$)"
+    r"^\.agents(?:/|$)"
     r"|^\.git(?:/|$)"
     r"|^\.github/"
     r"|^\.agency(?:/|$)"
     r"|^\.mcp\.json$"
-    r"|^(?:AGENTS|CLAUDE|CLAUDE\.local|STATUS)\.md$"
-    r"|/(?:AGENTS|CLAUDE|CLAUDE\.local)\.md$"
+    r"|^(?:AGENTS|STATUS)\.md$"
+    r"|/AGENTS\.md$"
 )
 PROTECTED_IN_CMD = re.compile(
-    r"\.claude/(?!worktrees)|\.claude\b(?!/worktrees)|\.agents(?:/|\b)|\.git/|\.github|\.agency|\.mcp\.json"
-    r"|AGENTS\.md|CLAUDE(?:\.local)?\.md|STATUS\.md"
+    r"\.agents(?:/|\b)|\.git/|\.github|\.agency|\.mcp\.json"
+    r"|AGENTS\.md|STATUS\.md"
 )
 WRITE_IN_CMD = re.compile(
     r">|\btee\b|\bsed\s+-i"
@@ -129,7 +126,7 @@ REPL_ESCAPE = re.compile(
     re.M,
 )
 
-_WORKTREE_REL_PREFIX_RE = re.compile(r"^(?:\.worktrees|\.claude/worktrees|\.ws)/[^/]+/(.+)$")
+_WORKTREE_REL_PREFIX_RE = re.compile(r"^(?:\.worktrees|\.ws)/[^/]+/(.+)$")
 _PLAIN_PATH_TOKEN_RE = re.compile(r"^[A-Za-z0-9._/@:+-]+$")
 
 
@@ -566,12 +563,27 @@ def _git(project: Path, *args: str) -> str:
     return out.stdout
 
 
+MCP_CONFIG_HINT = (
+    "for plugin repos, use mcp_config.json referenced from plugin.json "
+    '(e.g. "mcpServers": "./mcp_config.json"), '
+    "or have the maintainer commit .mcp.json directly"
+)
+
+
+def protected_path_problem(path: str) -> str:
+    """Format a protected-path blocker message with actionable hints where applicable."""
+    norm = os.path.normpath(path.replace("\\", "/"))
+    if norm == ".mcp.json":
+        return f"protected path {path} ({MCP_CONFIG_HINT})"
+    return f"protected path {path}"
+
+
 def diff_problems(project: Path, base: str, branch: str) -> list[str]:
     """What in base...branch the orchestrator must never push without the maintainer."""
     problems: list[str] = []
     for line in _git(project, "diff", "--name-only", "--no-renames", f"{base}...{branch}").splitlines():
         if DIFF_PROTECTED_PATH.search(line):
-            problems.append(f"protected path {line}")
+            problems.append(protected_path_problem(line))
     for line in _git(project, "diff", "--summary", f"{base}...{branch}").splitlines():
         if re.search(r"mode (?:120000|160000)|mode change", line):
             problems.append(f"symlink, submodule or mode change: {line.strip()}")
