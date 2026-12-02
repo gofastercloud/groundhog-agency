@@ -868,14 +868,31 @@ def ship_install_pr(
     pr_url = _step(pr_cmd)
     if effective_policy == "human-review":
         return f"opened draft PR for human review: {pr_url}"
-    merge_cmd = [gh_bin, "pr", "merge", "--squash", "--delete-branch"]
+    merge_tail = ["--delete-branch"]
     if repo_slug:
-        merge_cmd += ["--repo", repo_slug]
+        merge_tail += ["--repo", repo_slug]
         if pr_url:
-            merge_cmd.append(pr_url)
-    _step(merge_cmd)
+            merge_tail.append(pr_url)
+    auto_merge_queued = True
+    try:
+        _step([gh_bin, "pr", "merge", "--squash", "--auto", *merge_tail])
+    except RuntimeError as exc:
+        err_lower = str(exc).lower()
+        fallback_markers = (
+            "auto merge is not allowed",
+            "auto-merge is not allowed",
+            "enablepullrequestautomerge",
+            "pull request is in clean status",
+        )
+        if any(marker in err_lower for marker in fallback_markers):
+            _step([gh_bin, "pr", "merge", "--squash", *merge_tail])
+            auto_merge_queued = False
+        else:
+            raise
     default_branch = detect_default_branch(target, git_bin)
     _step([git_bin, "switch", default_branch])
+    if auto_merge_queued:
+        return f"queued auto-merge for harness PR: {pr_url}"
     _step([git_bin, "pull", "--ff-only", "--prune"])
     return f"merged harness PR: {pr_url}"
 

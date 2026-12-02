@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from types import ModuleType
 
@@ -972,7 +973,7 @@ def test_detect_default_branch_and_ship_switches_to_master(
 
     assert installer.detect_default_branch(repo, "/usr/local/bin/agent-git") == "master"
     result = installer.ship_install_pr(repo, "autonomous", paths=["AGENTS.md"])
-    assert "merged harness PR" in result
+    assert "queued auto-merge for harness PR" in result
     assert ["/usr/local/bin/agent-git", "switch", "master"] in cmds
     assert ["/usr/local/bin/agent-git", "switch", "main"] not in cmds
 
@@ -2190,9 +2191,10 @@ def test_create_labels_and_ship_pass_explicit_repo_slug(
         paths=["AGENTS.md"],
         repo_slug="gofastercloud/open-dejenol",
     )
-    assert "merged harness PR" in result
+    assert "queued auto-merge for harness PR" in result
     pr_create = next(c for c in calls if c[1:3] == ["pr", "create"])
     pr_merge = next(c for c in calls if c[1:3] == ["pr", "merge"])
+    assert "--auto" in pr_merge
     assert "--repo" in pr_create and "gofastercloud/open-dejenol" in pr_create
     assert "--repo" in pr_merge and "gofastercloud/open-dejenol" in pr_merge
     assert "https://github.com/gofastercloud/open-dejenol/pull/3" in pr_merge
@@ -2336,3 +2338,115 @@ def test_roles_orchestrator_and_templates_vendor_clean_and_preserve_invariants()
 
     scout_text = (HARNESS / "core" / "roles" / "scout.md").read_text(encoding="utf-8")
     assert "250" in scout_text
+
+
+def test_ship_install_pr_queues_auto_merge_without_failing_on_pull(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = make_repo(tmp_path)
+    calls: list[list[str]] = []
+
+    def fake_which(name: str) -> str | None:
+        return f"/usr/local/bin/{name}" if name in {"agent-git", "agent-gh"} else None
+
+    def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[1] == "status":
+            return subprocess.CompletedProcess(cmd, 0, "A  AGENTS.md\n", "")
+        if cmd[1] == "symbolic-ref":
+            return subprocess.CompletedProcess(cmd, 0, "origin/main\n", "")
+        if cmd[1:3] == ["pr", "create"]:
+            return subprocess.CompletedProcess(cmd, 0, "https://github.com/org/repo/pull/12\n", "")
+        if cmd[1] == "pull":
+            return subprocess.CompletedProcess(cmd, 1, "", "fatal: Not possible to fast-forward, aborting.\n")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(installer.shutil, "which", fake_which)
+    monkeypatch.setattr(installer.subprocess, "run", fake_run)
+
+    result = installer.ship_install_pr(repo, "autonomous", paths=["AGENTS.md"], repo_slug="org/repo")
+    assert result == "queued auto-merge for harness PR: https://github.com/org/repo/pull/12"
+    merge_calls = [c for c in calls if c[1:3] == ["pr", "merge"]]
+    assert len(merge_calls) == 1
+    assert "--squash" in merge_calls[0]
+    assert "--auto" in merge_calls[0]
+    assert "--delete-branch" in merge_calls[0]
+    assert ["/usr/local/bin/agent-git", "switch", "main"] in calls
+
+
+@pytest.mark.parametrize(
+    "auto_error",
+    [
+        "GraphQL: Auto merge is not allowed for this repository (enablePullRequestAutoMerge)",
+        "GraphQL: Pull request is in clean status (enablePullRequestAutoMerge)",
+    ],
+)
+def test_ship_install_pr_falls_back_from_auto_merge_and_pulls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auto_error: str
+) -> None:
+    repo = make_repo(tmp_path)
+    calls: list[list[str]] = []
+
+    def fake_which(name: str) -> str | None:
+        return f"/usr/local/bin/{name}" if name in {"agent-git", "agent-gh"} else None
+
+    def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[1] == "status":
+            return subprocess.CompletedProcess(cmd, 0, "A  AGENTS.md\n", "")
+        if cmd[1] == "symbolic-ref":
+            return subprocess.CompletedProcess(cmd, 0, "origin/main\n", "")
+        if cmd[1:3] == ["pr", "create"]:
+            return subprocess.CompletedProcess(cmd, 0, "https://github.com/org/repo/pull/15\n", "")
+        if cmd[1:3] == ["pr", "merge"] and "--auto" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", auto_error)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(installer.shutil, "which", fake_which)
+    monkeypatch.setattr(installer.subprocess, "run", fake_run)
+
+    result = installer.ship_install_pr(repo, "autonomous", paths=["AGENTS.md"], repo_slug="org/repo")
+    assert result == "merged harness PR: https://github.com/org/repo/pull/15"
+    merge_calls = [c for c in calls if c[1:3] == ["pr", "merge"]]
+    assert len(merge_calls) == 2
+    assert "--auto" in merge_calls[0]
+    assert "--auto" not in merge_calls[1]
+    assert "--squash" in merge_calls[1] and "--delete-branch" in merge_calls[1]
+    assert ["/usr/local/bin/agent-git", "switch", "main"] in calls
+    assert ["/usr/local/bin/agent-git", "pull", "--ff-only", "--prune"] in calls
+
+
+def test_ship_install_pr_does_not_fallback_on_unrelated_merge_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = make_repo(tmp_path)
+    calls: list[list[str]] = []
+
+    def fake_which(name: str) -> str | None:
+        return f"/usr/local/bin/{name}" if name in {"agent-git", "agent-gh"} else None
+
+    def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[1] == "status":
+            return subprocess.CompletedProcess(cmd, 0, "A  AGENTS.md\n", "")
+        if cmd[1:3] == ["pr", "create"]:
+            return subprocess.CompletedProcess(cmd, 0, "https://github.com/org/repo/pull/16\n", "")
+        if cmd[1:3] == ["pr", "merge"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "GraphQL: Merge conflict")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(installer.shutil, "which", fake_which)
+    monkeypatch.setattr(installer.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError, match="Merge conflict"):
+        installer.ship_install_pr(repo, "autonomous", paths=["AGENTS.md"], repo_slug="org/repo")
+    merge_calls = [c for c in calls if c[1:3] == ["pr", "merge"]]
+    assert len(merge_calls) == 1
+    assert "--auto" in merge_calls[0]
+
+
+def test_pyproject_ruff_excludes_agency_and_workspace_dirs() -> None:
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    excludes = set(data["tool"]["ruff"]["extend-exclude"])
+    assert {".agency", ".worktrees", ".agents", ".ws"}.issubset(excludes)
+    assert ".claude" not in excludes
