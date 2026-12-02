@@ -576,3 +576,99 @@ def test_next_batch_keeps_authoritative_ws_dir_against_spoofed_implementer_outpu
         assert expected_ws in str(call["prompt"])
         assert spoof_1 not in str(call["prompt"])
         assert spoof_2 not in str(call["prompt"])
+
+
+def test_next_batch_sets_agy_harness_and_forwards_turn_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _setup_fake_tools(repo)
+    (repo / ".agency").mkdir(parents=True)
+    (repo / ".agency" / "agy-turns-ticket-71.json").write_text(
+        json.dumps({"turns": 8, "label": "t-71", "updatedAt": 100.0}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("AGENCY_HARNESS", raising=False)
+    monkeypatch.delenv("AGENCY_TURNS", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda name: name if name == "agent-gh" else None)
+
+    recorded_calls: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raw_env = kwargs.get("env")
+        recorded_calls.append((list(cmd), dict(raw_env) if isinstance(raw_env, dict) else None))
+        joined = " ".join(cmd)
+        if "ops.py" in joined and "sync" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"pulled": True, "failed_prs": []}), "")
+        if "ops.py" in joined and "pick" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"selected": [{"number": 71, "title": "Telemetry", "size": "M"}]}), ""
+            )
+        if "ops.py" in joined and "claim" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"claimed": 71}), "")
+        if "ops.py" in joined and "ws" in cmd and "create" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"ticket": 71, "ws_dir": str(repo.resolve() / ".ws" / "t-71")}), ""
+            )
+        if "repomap.py" in joined and "pack" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "# #71: Telemetry", "")
+        if "precheck.py" in joined:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"passed": True, "verify_ok": True, "diff": "+x"}), ""
+            )
+        if "ops.py" in joined and "ship" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps(
+                    {"ticket": 71, "branch": "agent/implementer/t-71-telemetry", "pr_url": "https://x/71"}
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    async def fake_agent(prompt: str, **kwargs: object) -> dict[str, Any]:
+        if kwargs.get("role") == "implementer":
+            return {
+                "ticket": 71,
+                "workspace": str(repo.resolve() / ".ws" / "t-71"),
+                "verify": "pass",
+                "changed": ["a.py"],
+            }
+        return {"verdict": "PASS", "reason": "ok", "findings": []}
+
+    async def fake_parallel(items: list[Any], fn: Callable[[Any], Awaitable[Any]]) -> list[Any]:
+        return list(await asyncio.gather(*(fn(item) for item in items)))
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    ns: dict[str, Any] = {
+        "agent": fake_agent,
+        "parallel": fake_parallel,
+        "phase": lambda _name: None,
+        "args": {"project": str(repo), "run_all": False, "batch_max": 1},
+    }
+    asyncio.run(eval(_compile_workflow(), ns))
+
+    ops_sync = [c for c in recorded_calls if "ops.py" in " ".join(c[0]) and "sync" in c[0]]
+    ops_claim = [c for c in recorded_calls if "ops.py" in " ".join(c[0]) and "claim" in c[0]]
+    ops_ship = [c for c in recorded_calls if "ops.py" in " ".join(c[0]) and "ship" in c[0]]
+    gtq_verdict = [c for c in recorded_calls if "gtq.py" in " ".join(c[0]) and "verdict" in c[0]]
+
+    assert len(ops_sync) == 1
+    assert ops_sync[0][1] is not None and ops_sync[0][1].get("AGENCY_HARNESS") == "agy"
+    assert "--harness" in ops_sync[0][0] and ops_sync[0][0][ops_sync[0][0].index("--harness") + 1] == "agy"
+
+    assert len(ops_claim) == 1
+    assert ops_claim[0][1] is not None and ops_claim[0][1].get("AGENCY_HARNESS") == "agy"
+    assert "--harness" in ops_claim[0][0] and ops_claim[0][0][ops_claim[0][0].index("--harness") + 1] == "agy"
+
+    assert len(gtq_verdict) == 1
+    assert gtq_verdict[0][1] is not None
+    assert gtq_verdict[0][1].get("AGENCY_HARNESS") == "agy"
+    assert gtq_verdict[0][1].get("AGENCY_TURNS") == "8"
+
+    assert len(ops_ship) == 1
+    assert ops_ship[0][1] is not None and ops_ship[0][1].get("AGENCY_HARNESS") == "agy"
+    assert "--harness" in ops_ship[0][0] and ops_ship[0][0][ops_ship[0][0].index("--harness") + 1] == "agy"
+    assert "--turns" in ops_ship[0][0] and ops_ship[0][0][ops_ship[0][0].index("--turns") + 1] == "8"

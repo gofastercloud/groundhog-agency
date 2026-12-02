@@ -785,3 +785,166 @@ def test_ship_ws_fallback_triggers_and_cleanup(
     assert out["policy"] == "human-review"
     assert out["draft"] is True
     assert out["merged_queued"] is False
+
+
+def test_ops_claim_and_ship_accept_harness_and_turns_and_read_agy_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for var in (
+        "AGENCY_HARNESS",
+        "AGENCY_TURNS",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "ANTIGRAVITY_AGENT",
+        "AGY_CONVERSATION_ID",
+        "CLAUDE_PROJECT_DIR",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDECODE",
+        "CODEX_CI",
+        "CODEX_SANDBOX",
+        "CODEX_THREAD_ID",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    ops = _load_ops()
+    agency = tmp_path / ".agency"
+    monkeypatch.setenv("AGENCY_HOME", str(agency))
+    repo = _make_repo(tmp_path)
+    _git(repo, "switch", "-qc", "agent/implementer/t-88-telemetry", "main")
+    (repo / "app.py").write_text("x = 88\n", encoding="utf-8")
+    _git(repo, "commit", "-qam", "telemetry")
+
+    (repo / ".agency").mkdir(parents=True)
+    (repo / ".agency" / "agy-turns-ticket-88.json").write_text(
+        json.dumps({"turns": 12, "label": "t-88", "updatedAt": 100.0}),
+        encoding="utf-8",
+    )
+
+    real_run = subprocess.run
+    real_which = shutil.which
+    monkeypatch.setattr(
+        ops.shutil,
+        "which",
+        lambda name: f"/usr/local/bin/{name}" if name in {"agent-git", "agent-gh"} else real_which(name),
+    )
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if Path(cmd[0]).name == "git" and cmd[1] in {"diff", "remote"}:
+            return real_run(cmd, **kwargs)  # type: ignore[arg-type]
+        name = Path(cmd[0]).name
+        if name == "agent-git" and cmd[1] == "push":
+            return _proc("")
+        if name == "agent-gh" and cmd[1:3] == ["issue", "edit"]:
+            return _proc("")
+        if name == "agent-gh" and cmd[1:3] == ["pr", "create"]:
+            return _proc("https://github.com/alice/demo-repo/pull/880\n")
+        if name == "agent-gh" and cmd[1:3] == ["pr", "merge"]:
+            return _proc("")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(ops.subprocess, "run", fake_run)
+
+    # 1. claim with explicit --harness and --turns
+    assert ops.main(["claim", "88", "--project", str(repo), "--harness", "agy", "--turns", "3"]) == 0
+    capsys.readouterr()
+
+    # 2. ship with explicit --harness and omitted --turns -> auto-reads .agency/agy-turns-ticket-88.json (12)
+    assert (
+        ops.main(
+            [
+                "ship",
+                "88",
+                "agent/implementer/t-88-telemetry",
+                "--project",
+                str(repo),
+                "--title",
+                "Telemetry ticket",
+                "--policy",
+                "autonomous",
+                "--harness",
+                "agy",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    # 3. agency-ops board --cli shows real harness and turn count
+    assert ops.main(["board", "--cli", "--agency-dir", str(agency)]) == 0
+    board_out = capsys.readouterr().out
+    assert "agy" in board_out
+    assert "12t" in board_out or "12" in board_out
+
+    board = ops._load_board()
+    assert board is not None
+    conn = board.open_db(agency_dir=agency)
+    try:
+        row = conn.execute(
+            "SELECT harness, turns FROM tickets WHERE repo_slug = ? AND ticket = ?",
+            ("alice/demo-repo", 88),
+        ).fetchone()
+        assert row == ("agy", 12)
+        ev_rows = conn.execute(
+            "SELECT event, harness, turns FROM events WHERE repo_slug = ? AND ticket = ? ORDER BY id",
+            ("alice/demo-repo", 88),
+        ).fetchall()
+        assert ev_rows == [("claimed", "agy", 3), ("shipped", "agy", 12)]
+    finally:
+        conn.close()
+
+
+def test_ops_sync_and_board_backfill_unknown_repo_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ops = _load_ops()
+    agency = tmp_path / ".agency"
+    monkeypatch.setenv("AGENCY_HOME", str(agency))
+
+    (tmp_path / "a").mkdir()
+    repo_a = _make_repo(tmp_path / "a")
+    _git(repo_a, "remote", "set-url", "origin", "git@github.com:alice/alpha-repo.git")
+    (tmp_path / "b").mkdir()
+    repo_b = _make_repo(tmp_path / "b")
+    _git(repo_b, "remote", "set-url", "origin", "git@github.com:alice/beta-repo.git")
+
+    cfg = tmp_path / "agent-git.json"
+    cfg.write_text(
+        json.dumps({"repo_policies": {"alice/alpha-repo": "human-review", "alice/beta-repo": "autonomous"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GROUNDHOG_AGENT_GIT_CONFIG", str(cfg))
+
+    board = ops._load_board()
+    assert board is not None
+    board.register_repo(repo_a, slug="alice/alpha-repo", policy="unknown", agency_dir=agency)
+    board.register_repo(repo_b, slug="alice/beta-repo", policy="unknown", agency_dir=agency)
+
+    monkeypatch.setattr(
+        ops.shutil,
+        "which",
+        lambda name: f"/usr/local/bin/{name}" if name in {"agent-git", "agent-gh"} else None,
+    )
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        bin_name = Path(cmd[0]).name
+        if bin_name == "agent-git" and cmd[1] == "pull":
+            return _proc("Already up to date.\n")
+        if bin_name == "agent-gh" and cmd[1:3] in (["pr", "list"], ["issue", "list"]):
+            return _proc("[]")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(ops.subprocess, "run", fake_run)
+
+    # 1. sync backfills repo_a from unknown -> human-review
+    assert ops.main(["sync", "--project", str(repo_a)]) == 0
+    capsys.readouterr()
+    assert board.get_repo_policy("alice/alpha-repo", agency_dir=agency) == "human-review"
+    assert board.get_repo_policy("alice/beta-repo", agency_dir=agency) == "unknown"
+
+    # 2. board --cli backfills remaining unknown repo_b -> autonomous
+    assert ops.main(["board", "--cli", "--agency-dir", str(agency)]) == 0
+    capsys.readouterr()
+    assert board.get_repo_policy("alice/beta-repo", agency_dir=agency) == "autonomous"
+
+    repos = {r["slug"]: r["policy"] for r in board.load_repos(agency_dir=agency)}
+    assert repos["alice/alpha-repo"] == "human-review"
+    assert repos["alice/beta-repo"] == "autonomous"

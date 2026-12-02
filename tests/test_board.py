@@ -499,3 +499,126 @@ def test_gtq_verdict_and_agy_preinvocation_emit_events(
         assert events[1] == ("implementing", "agy", 0, 4, "gemini-3-pro")
     finally:
         conn.close()
+
+
+def test_agency_home_isolated_by_conftest(tmp_path: Path) -> None:
+    board = _load("board_iso", BOARD_PATH)
+    resolved = board.agency_home().resolve()
+    assert resolved == (tmp_path / ".agency").resolve()
+    assert resolved != (Path.home() / ".agency").resolve()
+
+
+def test_record_event_reads_agy_turns_and_cli_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in (
+        "AGENCY_HARNESS",
+        "AGENCY_TURNS",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "ANTIGRAVITY_AGENT",
+        "AGY_CONVERSATION_ID",
+        "CLAUDE_PROJECT_DIR",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDECODE",
+        "CODEX_CI",
+        "CODEX_SANDBOX",
+        "CODEX_THREAD_ID",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    board = _load("board_turns", BOARD_PATH)
+    agency = tmp_path / ".agency"
+    repo = _make_repo(tmp_path / "repo", slug="alice/turns-repo")
+    repo_agency = repo / ".agency"
+    repo_agency.mkdir(parents=True)
+    (repo_agency / "agy-turns-ticket-55.json").write_text(
+        json.dumps({"turns": 7, "label": "t-55", "updatedAt": 100.0}),
+        encoding="utf-8",
+    )
+
+    # Reading turns automatically from <project>/.agency/agy-turns-ticket-55.json
+    assert board.read_ticket_turns(repo, 55) == 7
+    assert (
+        board.record_event(
+            repo_slug="alice/turns-repo",
+            ticket=55,
+            event="shipped",
+            harness="agy",
+            project=repo,
+            agency_dir=agency,
+        )
+        is True
+    )
+
+    # Refuses symlinked turn files
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"turns": 99}), encoding="utf-8")
+    (repo_agency / "agy-turns-ticket-56.json").symlink_to(outside)
+    assert board.read_ticket_turns(repo, 56) is None
+
+    # Reads conversation-scoped turn file when ANTIGRAVITY_CONVERSATION_ID matches
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-abc-123")
+    (repo_agency / "agy-turns-conv-conv-abc-123.json").write_text(
+        json.dumps({"turns": 11, "label": "session conv-abc-123", "updatedAt": 200.0}),
+        encoding="utf-8",
+    )
+    assert board.read_ticket_turns(repo, 57) == 11
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+
+    # CLI record subcommand supports --harness and --turns
+    rc = board.main(
+        [
+            "record",
+            "--repo",
+            "alice/turns-repo",
+            "--ticket",
+            "58",
+            "--event",
+            "shipped",
+            "--harness",
+            "agy",
+            "--turns",
+            "9",
+            "--agency-dir",
+            str(agency),
+        ]
+    )
+    assert rc == 0
+
+    # AGENCY_TURNS env fallback when turns is omitted
+    monkeypatch.setenv("AGENCY_HARNESS", "agy")
+    monkeypatch.setenv("AGENCY_TURNS", "6")
+    assert board.record_event(repo_slug="alice/turns-repo", ticket=59, event="review_pass", agency_dir=agency)
+
+    conn = board.open_db(agency_dir=agency)
+    try:
+        rows = {
+            r[0]: (r[1], r[2])
+            for r in conn.execute(
+                "SELECT ticket, harness, turns FROM tickets WHERE repo_slug = ?",
+                ("alice/turns-repo",),
+            ).fetchall()
+        }
+        assert rows[55] == ("agy", 7)
+        assert rows[58] == ("agy", 9)
+        assert rows[59] == ("agy", 6)
+    finally:
+        conn.close()
+
+
+def test_mark_repo_synced_and_register_repo_preserve_and_backfill_policy(tmp_path: Path) -> None:
+    board = _load("board_policy", BOARD_PATH)
+    agency = tmp_path / ".agency"
+    repo = _make_repo(tmp_path / "polrepo", slug="alice/pol-repo")
+
+    board.register_repo(repo, slug="alice/pol-repo", policy="unknown", agency_dir=agency)
+    assert board.get_repo_policy("alice/pol-repo", agency_dir=agency) == "unknown"
+
+    # mark_repo_synced with a real policy backfills DB and repos.json
+    assert board.mark_repo_synced("alice/pol-repo", repo, policy="human-review", agency_dir=agency) is True
+    assert board.get_repo_policy("alice/pol-repo", agency_dir=agency) == "human-review"
+
+    # Re-registering with policy="unknown" preserves existing real policy in both repos.json and DB
+    entry = board.register_repo(repo, slug="alice/pol-repo", policy="unknown", agency_dir=agency)
+    assert entry["policy"] == "human-review"
+    assert board.get_repo_policy("alice/pol-repo", agency_dir=agency) == "human-review"
+    repos = board.load_repos(agency_dir=agency)
+    assert repos[0]["policy"] == "human-review"
