@@ -478,3 +478,90 @@ def test_create_workspace_clean_repo_skips_blob_extraction(
     assert (ws_dir / "README.md").read_text(encoding="utf-8") == "# Demo\nline 2\n"
     diff = ws.diff_workspace(repo, ws_dir)
     assert diff["changed_files"] == []
+
+
+def test_create_workspace_prunes_untracked_non_ignored_files_and_preserves_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _load_workspace()
+    repo = _make_repo(tmp_path)
+
+    # Untracked non-ignored files and symlinks at root, in tracked dir, and in untracked dir
+    (repo / "scratch.txt").write_text("do not leak\n", encoding="utf-8")
+    (repo / "src" / "temp_helper.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "untracked_dir").mkdir()
+    (repo / "untracked_dir" / "leak.txt").write_text("nested leak\n", encoding="utf-8")
+    (repo / "untracked_link.txt").symlink_to("README.md")
+    (repo / "untracked_dir_link").symlink_to("src")
+
+    # Gitignored caches that MUST be preserved (including inside untracked_dir)
+    (repo / ".venv").mkdir()
+    (repo / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (repo / "untracked_dir" / "keep.pyc").write_bytes(b"\x00\x01cached")
+    (repo / "src" / "__pycache__").mkdir()
+    (repo / "src" / "__pycache__" / "app.cpython-312.pyc").write_bytes(b"\x00\x02pyc")
+
+    real_read_blobs = ws._read_git_blobs
+    blob_calls: list[list[str]] = []
+
+    def spy_read_blobs(project: Path, oids: object) -> dict[str, bytes]:
+        oid_list = list(oids)  # type: ignore[arg-type]
+        blob_calls.append(oid_list)
+        return real_read_blobs(project, oid_list)
+
+    monkeypatch.setattr(ws, "_read_git_blobs", spy_read_blobs)
+    parent_status_before = _git(repo, "status", "--porcelain", "--", ".", ":!.ws")
+
+    res = ws.create_workspace(repo, 191)
+    ws_dir = Path(res["ws_dir"])
+
+    # No tracked diff => blob extraction is still skipped
+    assert blob_calls == []
+
+    # Untracked non-ignored files/symlinks do not leak into ws_dir
+    assert not (ws_dir / "scratch.txt").exists()
+    assert not (ws_dir / "src" / "temp_helper.py").exists()
+    assert not (ws_dir / "untracked_dir" / "leak.txt").exists()
+    assert not (ws_dir / "untracked_link.txt").is_symlink()
+    assert not (ws_dir / "untracked_dir_link").is_symlink()
+
+    # Gitignored caches remain preserved in ws_dir
+    assert (ws_dir / ".venv" / "pyvenv.cfg").read_text(encoding="utf-8") == "home = /usr/bin\n"
+    assert (ws_dir / "untracked_dir" / "keep.pyc").read_bytes() == b"\x00\x01cached"
+    assert (ws_dir / "src" / "__pycache__" / "app.cpython-312.pyc").read_bytes() == b"\x00\x02pyc"
+
+    # diff_workspace reports zero changes
+    diff = ws.diff_workspace(repo, ws_dir)
+    assert diff["changed_files"] == []
+    assert diff["unified_diff"] == ""
+
+    # Project working tree remains completely untouched
+    assert _git(repo, "status", "--porcelain", "--", ".", ":!.ws") == parent_status_before
+    assert (repo / "scratch.txt").read_text(encoding="utf-8") == "do not leak\n"
+    assert (repo / "src" / "temp_helper.py").read_text(encoding="utf-8") == "x = 1\n"
+    assert (repo / "untracked_dir" / "leak.txt").read_text(encoding="utf-8") == "nested leak\n"
+    assert (repo / "untracked_link.txt").is_symlink()
+    assert (repo / "untracked_dir_link").is_symlink()
+    assert (repo / "src" / "app.py").is_file()
+
+
+def test_create_workspace_prunes_untracked_when_empty_parent_dir_removed_and_keeps_cached_rm(
+    tmp_path: Path,
+) -> None:
+    ws = _load_workspace()
+    repo = _make_repo(tmp_path)
+
+    # Purely untracked subdir with no ignored files should be pruned cleanly
+    (repo / "temp_only" / "nested").mkdir(parents=True)
+    (repo / "temp_only" / "nested" / "junk.txt").write_text("junk\n", encoding="utf-8")
+    # Tracked file removed from index via `git rm --cached` remains in base_commit
+    _git(repo, "rm", "-q", "--cached", "README.md")
+
+    res = ws.create_workspace(repo, 192)
+    ws_dir = Path(res["ws_dir"])
+
+    assert not (ws_dir / "temp_only").exists()
+    assert (ws_dir / "README.md").read_text(encoding="utf-8") == "# Demo\nline 2\n"
+    diff = ws.diff_workspace(repo, ws_dir)
+    assert diff["changed_files"] == []
+    assert (repo / "temp_only" / "nested" / "junk.txt").is_file()
