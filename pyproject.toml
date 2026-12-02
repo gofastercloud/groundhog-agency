@@ -1,7 +1,7 @@
 [project]
 name = "groundhog-agency"
 version = "0.2.0"
-description = "A vendor-agnostic, cost-aware autonomous software agency harness for Groundhog (Claude Code, Antigravity, Codex)"
+description = "A minimal, standalone, runtime-neutral autonomous software agency harness for Groundhog"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
