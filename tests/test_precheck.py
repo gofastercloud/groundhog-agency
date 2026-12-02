@@ -736,3 +736,12 @@ def test_fetch_ticket_metadata_parses_body_and_allow_test_deletion_label(
     assert note is None
     assert body is not None and "tests/test_old.py" in body
     assert "allow-test-deletion" in labels
+
+
+def test_workspace_diff_problems_hints_mcp_config_for_dot_mcp_json() -> None:
+    precheck = _load()
+    problems = precheck._workspace_diff_problems({"changed_files": [".mcp.json", "mcp_config.json"]})
+    assert len(problems) == 1
+    assert problems[0].startswith("protected path .mcp.json (")
+    assert "mcp_config.json" in problems[0]
+    assert "plugin.json" in problems[0]

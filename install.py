@@ -120,7 +120,7 @@ BIN_WRAPPERS: tuple[tuple[str, Path], ...] = (
     ("agency-ops", HARNESS / "tools" / "ops.py"),
     ("agency-kb", HARNESS / "tools" / "kb.py"),
     ("agency-gtq", HARNESS / "tools" / "gtq.py"),
-    ("agency-board", HARNESS / "tools" / "board.py"),
+    ("agency-board", HARNESS / "tools" / "board_ui.py"),
     ("agency-install", HERE / "install.py"),
 )
 BIN_WRAPPER_MARKER = "# Managed by groundhog-agency"

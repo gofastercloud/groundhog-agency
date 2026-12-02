@@ -491,7 +491,7 @@ def _workspace_diff_problems(ws_diff: dict[str, object]) -> list[str]:
     if isinstance(changed_files, list):
         for path in changed_files:
             if isinstance(path, str) and guards.DIFF_PROTECTED_PATH.search(path):
-                problems.append(f"protected path {path}")
+                problems.append(guards.protected_path_problem(path))
     symlinks = ws_diff.get("symlinks")
     if isinstance(symlinks, list):
         for path in symlinks:
