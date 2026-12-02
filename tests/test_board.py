@@ -622,3 +622,28 @@ def test_mark_repo_synced_and_register_repo_preserve_and_backfill_policy(tmp_pat
     assert board.get_repo_policy("alice/pol-repo", agency_dir=agency) == "human-review"
     repos = board.load_repos(agency_dir=agency)
     assert repos[0]["policy"] == "human-review"
+
+
+def test_read_ticket_turns_falls_back_to_freshest_recent_conv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    board = _load("board_recent_conv", BOARD_PATH)
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
+    monkeypatch.delenv("AGY_CONVERSATION_ID", raising=False)
+    repo = _make_repo(tmp_path / "recent_repo", slug="alice/recent-repo")
+    repo_agency = repo / ".agency"
+    repo_agency.mkdir()
+    now = board.datetime.now(board.timezone.utc).timestamp()
+    (repo_agency / "agy-turns-conv-older.json").write_text(
+        json.dumps({"turns": 12, "label": "session older", "updatedAt": now - 300.0}),
+        encoding="utf-8",
+    )
+    (repo_agency / "agy-turns-conv-freshest.json").write_text(
+        json.dumps({"turns": 31, "label": "session freshest", "updatedAt": now - 10.0}),
+        encoding="utf-8",
+    )
+    (repo_agency / "agy-turns-conv-stale.json").write_text(
+        json.dumps({"turns": 99, "label": "session stale", "updatedAt": now - 10000.0}),
+        encoding="utf-8",
+    )
+    assert board.read_ticket_turns(repo, 11) == 31
