@@ -1,5 +1,8 @@
 # groundhog-agency
 
+> [!NOTE]
+> **Archived:** This repository has been retired and archived. Development has stopped and no further updates or releases are planned.
+
 A standalone, runtime-neutral autonomous software-agency harness for Groundhog.
 
 It runs with plain `git` and `gh` using Python 3.9+ stdlib only (no external runtime dependencies). When [Groundhog](https://github.com/gofastercloud/groundhog) is installed, it uses Groundhog's `agent-git` and `agent-gh` GitHub App broker and offline `agent-box` containers.
